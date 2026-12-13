@@ -36,6 +36,7 @@ from beyin_v3_projections import (EXTERNAL_REASON_PREFIX, _receipt_harness, exte
                                   LAST_SYNC_WARNINGS_ROW, RECEIPT_VIEW_SOURCES_ROW, UNREADABLE_SOURCES_ROW)
 from beyin_v3_preferences import read as read_preferences
 from beyin_v3_secret_health import OutsideSecretRefused, record as record_redactions, refusal
+from beyin_v3_timed import contract_error
 from beyin_v3_note_metadata import NoteReplacementRefused, atomic_note, staged_note
 from beyin_v3_notes import (NoteConflict, locked as note_locked, _unlinked, _fsync_parent,
                             validate_source_name, refuse_unicode_alias,
@@ -1035,6 +1036,20 @@ class SyncEngine:
         dead = resolve_supersedes(records)[1]
         return {'dead_count': len(dead), 'dead': dead[:20], 'truncated': len(dead) > 20}
 
+    def timed_health(self) -> dict:
+        """Report invalid timed metadata from the current index."""
+        invalid = []
+        count = 0
+        with self.store._connect() as db:
+            for (payload,) in db.execute('SELECT payload FROM records ORDER BY id'):
+                record = json.loads(payload)
+                reason = contract_error(record)
+                if reason is not None:
+                    count += 1
+                    if len(invalid) < 20:
+                        invalid.append({'source': record.get('source'), 'reason': reason})
+        return {'invalid_count': count, 'invalid': invalid, 'truncated': count > len(invalid)}
+
     def _scan(self, cache=None, receipt_views=(), alias_identities=()):
         """Read every source. With sync's signature cache, an unchanged indexed source is not read
         and its value in the returned records is None: sync keeps that record as indexed."""
@@ -1166,11 +1181,15 @@ class SyncEngine:
                                          'write the intended character instead') from None
                     for reason in privacy_warnings:
                         warnings.append({'source': relative, 'kind': 'privacy_frontmatter', 'reason': reason})
+                    timed_reason = contract_error(record)
+                    if timed_reason is not None:
+                        warnings.append({'source': relative, 'kind': 'timed_preference', 'reason': timed_reason})
                     if record['id'] in records:
                         duplicate.add(record['id'])
                     source_ids[relative] = record['id']
                     records[record['id']] = record
-                    if cache is not None and not privacy_warnings:
+                    # Re-read these notes so every sync reports their frontmatter warnings.
+                    if cache is not None and not privacy_warnings and timed_reason is None:
                         cache.read(relative, st, record['id'])
                 except (ValueError, OSError, UnicodeError, RecursionError) as exc:
                     # Whatever this source's bytes cause stays this source's warning; deeply
@@ -1716,8 +1735,7 @@ class SyncEngine:
                 # A receipt hidden by a directory mtime that did not move surfaces as a view
                 # conflict; the next sync then rescans receipts/ in full.
                 db.execute("DELETE FROM metadata WHERE key='receipt_scan_signature'")
-            # Numbered copy, missing-receipt-source, and privacy-frontmatter normalization warnings are
-            # informational (the source is safely indexed as private); they don't degrade the sync status.
+            # Informational warnings describe sources that the scan could still index.
             degraded_warnings = [w for w in warnings if not is_informational_sync_warning(w)]
             sync_status = 'conflict' if conflicts else 'degraded' if degraded_warnings else 'succeeded'
             actionable_warnings = [w for w in degraded_warnings if is_actionable_sync_warning(w)]

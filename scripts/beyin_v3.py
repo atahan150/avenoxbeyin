@@ -2914,13 +2914,12 @@ def main(argv=None, return_result=False, outside_check=True):
                       **done}
             for filename in ("hook-health.json", "hook-error.json", "receipt-gaps.json"):
                 result[filename] = doctor_state_json(state / filename, damaged)
-            # A note kept private through a non-standard spelling (#963) is named by `sync`, where the
-            # user fixes it; doctor output reaches agents, so it carries only the count, not the path.
+            # Apply the same privacy filter as other copies of sync warnings.
             last_sync = (result["hook-health.json"] or {}).get("sync") if isinstance(result["hook-health.json"], dict) else None
             if isinstance(last_sync, dict) and isinstance(last_sync.get("warnings"), list):
                 kept, withheld = engine.agent_sync_warnings(last_sync["warnings"])
+                last_sync["warnings"] = kept
                 if withheld:
-                    last_sync["warnings"] = kept
                     last_sync["privacy_frontmatter_count"] = withheld
             try:  # information only (#1085): whether Hermes can serve the local CLI/TUI
                 local_context = json.loads((state / 'hermes-local-context.json').read_text(encoding='utf-8'))
@@ -3261,6 +3260,13 @@ def main(argv=None, return_result=False, outside_check=True):
                     result['supersedes'] = load_sync().reader(store).supersedes_health()
             except Exception as exc:
                 result['supersedes'] = {'status': 'unavailable', 'error': type(exc).__name__}
+            # Invalid timed metadata is advisory and leaves the source in the index.
+            result['timed_preferences'] = {'invalid_count': 0, 'invalid': [], 'truncated': False}
+            try:
+                if store is not None:
+                    result['timed_preferences'] = load_sync().reader(store).timed_health()
+            except Exception as exc:
+                result['timed_preferences'] = {'status': 'unavailable', 'error': type(exc).__name__}
             # Information only: a note's own review_at date has come; never raises the doctor status.
             try:
                 if store is not None:

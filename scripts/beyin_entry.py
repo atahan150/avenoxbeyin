@@ -866,7 +866,8 @@ def unreadable_notes_lines(result):
             w for w in (raw or [])
             if isinstance(w, dict)
             and not str(w.get('reason', '')).startswith('possible file sync copy')
-            and w.get('kind') not in ('missing_receipt_source', 'receipt_view', 'privacy_frontmatter')
+            and w.get('kind') not in ('missing_receipt_source', 'receipt_view', 'privacy_frontmatter',
+                                      'timed_preference')
             and w.get('reason') not in ('manual receipt view edit preserved', 'untracked receipt view preserved')
         ]
         count = len(items)
