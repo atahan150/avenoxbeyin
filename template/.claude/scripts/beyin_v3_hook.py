@@ -2097,6 +2097,7 @@ def main(*, grant_origin=None):
                 except Exception:
                     pass
             usage_records = []
+            dedupe_records, forget_ids, dedupe_receipt = [], (), None
 
             def record_usage(records):
                 if not records and fb_hint:
@@ -2153,9 +2154,9 @@ def main(*, grant_origin=None):
                                                  query, receipt, warning, project=project, report=report,
                                                  rules_project=rules_project, ambient_snapshot=not native_start,
                                                  **timed_read)
-                    return rendered, report.get('related_records', [])
+                    return rendered, report.get('related_records', []), report.get('related_forget_ids', ())
 
-                text, usage_records = render_opening(limit)
+                text, usage_records, forget_ids = render_opening(limit)
                 if own_notice and own_card in text:
                     # The opening already shows the whole card: draw it again without the copy's
                     # reserved room, so the copy never costs the opening (#1409). Keep the first
@@ -2164,15 +2165,16 @@ def main(*, grant_origin=None):
                     # and without the copy the session would lose its open step.
                     kept = notice
                     notice = notice.replace(own_notice, '', 1)
-                    roomy, roomy_records = render_opening(limit)
+                    roomy, roomy_records, roomy_forget_ids = render_opening(limit)
                     if own_card in roomy and client_rebudget(args.harness, limit, notice + roomy) is None:
                         text, usage_records = roomy, roomy_records
+                        forget_ids = roomy_forget_ids
                     else:
                         notice = kept
                 smaller = client_rebudget(args.harness, limit, notice + text)
                 if smaller is not None and smaller < limit:
                     limit = smaller
-                    text, usage_records = render_opening(limit)
+                    text, usage_records, forget_ids = render_opening(limit)
                     if client_rebudget(args.harness, limit, notice + text) is not None:
                         # Protected sections can change the Unicode ratio after a
                         # render. Bound further work by bisecting integer budgets:
@@ -2180,22 +2182,25 @@ def main(*, grant_origin=None):
                         # and none once half the hook budget is spent (the best fitting
                         # render so far stays). Keep a measured fitting rendering, never
                         # trim its tail to make the rules/handoff disappear at the client guard.
-                        low, high, fitting, fitting_records = 0, limit, '', []
+                        low, high, fitting, fitting_records, fitting_forget_ids = 0, limit, '', [], ()
                         while high - low > 1 and time.monotonic() - started < HOOK_BUDGET / 2:
                             trial = (low + high) // 2
-                            candidate, candidate_records = render_opening(trial)
+                            candidate, candidate_records, candidate_forget_ids = render_opening(trial)
                             if client_rebudget(args.harness, trial, notice + candidate) is None:
                                 low, fitting, fitting_records = trial, candidate, candidate_records
+                                fitting_forget_ids = candidate_forget_ids
                             else:
                                 high = trial
                         if low:
                             limit, text, usage_records = low, fitting, fitting_records
+                            forget_ids = fitting_forget_ids
                         else:
                             # No fitting render before the deadline (or a notice alone
                             # over the cap). Clip only vetted rendered text, without
                             # another source read, reserving a complete omission marker.
                             text = fit_opening_overflow(args.harness, notice + text, opening_limit)
                             notice, limit, usage_records = '', opening_limit, []
+                            forget_ids = ()
             else:
                 if query and project is None:
                     from beyin_v3_bridge import working_directory
@@ -2342,16 +2347,11 @@ def main(*, grant_origin=None):
                                     and len(notice) + len(prefix) + len(suffix.lstrip("\n")) <= limit)
                 if receipt_only:
                     text = prefix + suffix.lstrip("\n")
-                if dedupe_enabled and (delivered.get("records") or receipt_only):
-                    try:
-                        from beyin_v3_dedupe import record_delivered
-                        # Only a receipt the client is shown in full counts as delivered.
-                        shown = bool(suffix) and fit_client(args.harness, (notice + text)[:limit]).endswith(suffix.lstrip("\n"))
-                        record_delivered(state, args.harness, topic_session, delivered["records"],
-                                         receipt=receipt if shown else None)
-                    except Exception:
-                        pass
                 usage_records = delivered.get("records", [])
+                if dedupe_enabled and (usage_records or receipt_only):
+                    dedupe_records = usage_records
+                    forget_ids = [r["id"] for r in getattr(delivered, "replaced", {}).values()]
+                    dedupe_receipt = suffix
                 try:
                     # Records held back as already delivered this session still anchor the topic (#363).
                     if duplicates:
@@ -2375,7 +2375,17 @@ def main(*, grant_origin=None):
                 # A roomy opening already shows the whole card; dropping the copy only shortens it.
                 notice = notice.replace(own_notice, '', 1)
             shown = fit_client(args.harness, (notice + text)[:limit])
-            record_usage(usage_records if shown == notice + text else [])
+            complete = shown == notice + text
+            shown_receipt = bool(dedupe_receipt and shown.endswith(dedupe_receipt.lstrip("\n")))
+            if dedupe_enabled and ((complete and (dedupe_records or forget_ids)) or shown_receipt):
+                try:
+                    from beyin_v3_dedupe import record_delivered
+                    record_delivered(state, args.harness, topic_session, dedupe_records if complete else [],
+                                     receipt=receipt if shown_receipt else None,
+                                     forget_ids=forget_ids if complete else ())
+                except Exception:
+                    pass
+            record_usage(usage_records if complete else [])
             remember_notice(shown)
             output = output_context(args.harness, event, shown)
             print(json.dumps(output))

@@ -1095,6 +1095,35 @@ def preference_scope_value(record: dict, scopes: dict | None) -> str | None:
     return "project:" + project
 
 
+def override_links(candidates: list[dict], eligible: list[dict], scopes: dict | None,
+                   superseded: frozenset = frozenset()) -> dict[str, str]:
+    """Resolve explicit links from read-gated timed candidates to permanent preferences."""
+    targets = {unicodedata.normalize("NFC", r[_timed.OVERRIDE_KEY]): []
+               for r in candidates if isinstance(r.get(_timed.OVERRIDE_KEY), str)
+               and r.get("preference_scope") is not None}
+    if not targets:
+        return {}
+    for record in eligible:
+        source = record.get("source")
+        if not isinstance(source, str):
+            continue
+        source = unicodedata.normalize("NFC", source)
+        if source in targets:
+            targets[source].append(record)
+    permanent = {path: matches[0] for path, matches in targets.items() if len(matches) == 1
+                 and matches[0].get("kind") == "preference" and not _timed.is_timed(matches[0])
+                 and matches[0]["id"] not in superseded}
+    links = {}
+    for record in candidates:
+        path = record.get(_timed.OVERRIDE_KEY)
+        target = permanent.get(unicodedata.normalize("NFC", path)) if isinstance(path, str) else None
+        if target is not None:
+            scope = preference_scope_value(target, scopes)
+            if scope is not None and scope == record.get("preference_scope"):
+                links[record["id"]] = target["id"]
+    return links
+
+
 class _TimedRead:
     """The instant and lazily loaded project scopes for one timed-preference read."""
 
@@ -2167,7 +2196,7 @@ class MemoryStore:
                 kwargs["now"] = _timed.utc_now()  # reuse this instant if passage retrieval falls back
             timed_project = kwargs.get("timed_project", MANUAL_READ)
             # Share the lazy scope lookup with the note-level fallback.
-            kwargs["timed_project"] = _TimedRead(self.vault_root, kwargs["now"], timed_project)
+            kwargs["timed_project"] = self._timed_read(kwargs["now"], timed_project)
             try:
                 if _MODULE_DIR not in sys.path:
                     sys.path.insert(0, _MODULE_DIR)
@@ -2835,6 +2864,11 @@ class MemoryStore:
         from beyin_v3_homepages import project_records
         return project_records(self, records, self._records() if available is None else available)
 
+    def _timed_read(self, now=None, timed_project=MANUAL_READ):
+        if isinstance(timed_project, _TimedRead):
+            return timed_project
+        return _TimedRead(self.vault_root, now, timed_project)
+
     def _eligible(self, audience="internal", project=None, rejected_only=False, records=None,
                   max_read=None, *, now=None, timed_project=MANUAL_READ, timed_gate=True):
         """Visibility, trust, project and source-freshness gates shared by every retrieval path.
@@ -2856,8 +2890,7 @@ class MemoryStore:
         allowed = {"public"} if audience == "public" else {"public", "internal"} if audience == "internal" else {"public", "internal", "private"}
         timed_read = None
         if timed_gate and not rejected_only:
-            timed_read = (timed_project if isinstance(timed_project, _TimedRead)
-                          else _TimedRead(self.vault_root, now, timed_project))
+            timed_read = self._timed_read(now, timed_project)
         scopes = None
         if project is not None:
             scopes = timed_read.project_scopes() if timed_read else read_project_scopes(self.vault_root)
@@ -2938,6 +2971,8 @@ class MemoryStore:
             raise ValueError("also requires a nonempty alternate for explicit local context")
         if term_dictionary and (type(term_dictionary) is not bool or not explicit or strict or snapshot):
             raise ValueError("term_dictionary requires explicit non-strict local context")
+        if timed_gate:
+            timed_project = self._timed_read(now, timed_project)
         records = self._records()
         eligible, stale_count = self._eligible(audience, project, records=records, now=now,
                                               timed_project=timed_project, timed_gate=timed_gate)
@@ -3007,14 +3042,18 @@ class MemoryStore:
             cache.save()
         if candidate_only:
             return [record for _, record in ranked[:limit]]
+        ranked_records = [record for _, record in ranked]
+        overrides = {}
+        if timed_gate and any(_timed.OVERRIDE_KEY in r for r in ranked_records):
+            overrides = override_links(ranked_records, eligible, timed_project.project_scopes(), superseded)
         if list_mode:
             scored = [dict(record, score=round(float(weight), 3)) for weight, record in ranked]
             result = pack_list_context(scored, limit=limit, budget_chars=budget_chars, stale_count=stale_count,
-                                       query=query, project=project, terms=terms)
+                                       query=query, project=project, terms=terms, overrides=overrides)
         else:
-            result = pack_context([record for _, record in ranked], limit, budget_chars, stale_count,
+            result = pack_context(ranked_records, limit, budget_chars, stale_count,
                                   query=query, project=project, share=share,
-                                  scores=[score for score, _ in ranked])
+                                  scores=[score for score, _ in ranked], overrides=overrides)
         diagnostics = [(primary_query, primary_typos, "corrected_terms")]
         if multi:
             diagnostics.append((also, alternate_typos, "also_corrected_terms"))
@@ -3309,6 +3348,8 @@ class PackedContext(dict):
     re-pack for the hook envelope from the originals instead of clipping a clip, and a
     source dropped there returns its share to the better sources. `wider` holds the wider
     version of a record (see pack_widened) that a later pack may use if its budget has room.
+    `overrides` links timed preferences to permanent ones, and `replaced` holds the
+    permanent sources that may return if a smaller envelope cannot deliver the timed choice.
     """
     sources = ()
     wider = {}
@@ -3318,6 +3359,8 @@ class PackedContext(dict):
     project = None
     share = "top"
     scores = None
+    overrides = {}
+    replaced = {}
 
 
 def _locate_matching_passage(text, query, project=None):
@@ -3513,7 +3556,7 @@ def _list_snippet(text, query=None, max_chars=LIST_SNIPPET_CHARS, project=None, 
 
 
 def pack_list_context(records, limit=20, budget_chars=8000, stale_count=0, query=None, project=None,
-                      *, snippet_chars=LIST_SNIPPET_CHARS, terms=None):
+                      *, snippet_chars=LIST_SNIPPET_CHARS, terms=None, overrides=None):
     """Pack compact candidate records up to `limit` independently of full-text `budget_chars` (#974).
 
     Heavy index bookkeeping and redundant top-level citations are omitted because every record
@@ -3524,12 +3567,22 @@ def pack_list_context(records, limit=20, budget_chars=8000, stale_count=0, query
         raise ValueError("invalid budget")
     if type(snippet_chars) is not int or snippet_chars <= 0:
         raise ValueError("invalid snippet budget")
+    if not overrides:
+        return _pack_list_once(records, limit, budget_chars, stale_count, query, project, snippet_chars, terms)
+    query = _override_inputs(query, overrides)
+    terms = _override_inputs(terms, overrides)
+    return _settle(records, overrides, lambda arranged: _pack_list_once(
+        arranged, limit, budget_chars, stale_count, query, project, snippet_chars, terms))
+
+
+def _pack_list_once(records, limit, budget_chars, stale_count, query, project, snippet_chars, terms):
     selected, sources = [], []
     used, clipped_any = 0, False
     for record in records[:limit]:
         raw_text = record.get("text", "")
         match_terms = terms[record["id"]] if isinstance(terms, dict) else terms
-        snippet, snippet_clipped = _list_snippet(raw_text, query=query, max_chars=snippet_chars,
+        wording = query[record["id"]] if isinstance(query, dict) else query
+        snippet, snippet_clipped = _list_snippet(raw_text, query=wording, max_chars=snippet_chars,
                                                  project=project, terms=match_terms)
         is_truncated = bool(snippet_clipped or record.get("text_truncated"))
         score_raw = record.get("score")
@@ -3579,8 +3632,78 @@ def _without_preference_override(record):
     return {key: value for key, value in record.items() if key != _timed.OVERRIDE_KEY}
 
 
+def _override_inputs(values, overrides):
+    """Keep the target's own query evidence when available; inherit it for a restored target."""
+    if not isinstance(values, dict):
+        return values
+    values = dict(values)
+    for timed_id, permanent_id in overrides.items():
+        if timed_id in values:
+            values.setdefault(permanent_id, values[timed_id])
+    return values
+
+
+def _settle(records, overrides, pack_once):
+    """Try each group's ranked timed alternatives, then restore the permanent candidate."""
+    positions = {r["id"]: i for i, r in enumerate(records)}
+    by_id = {r["id"]: r for r in records}
+    groups = {}
+    for record in records:
+        ident = record["id"]
+        if ident in overrides:
+            groups.setdefault(overrides[ident], []).append(ident)
+    choices = dict.fromkeys(groups, 0)
+    while True:
+        drop, place, active = set(), {}, {}
+        for permanent_id, timed_ids in groups.items():
+            drop.update(timed_ids)
+            drop.add(permanent_id)
+            choice = choices[permanent_id]
+            if choice < len(timed_ids):
+                timed_id = timed_ids[choice]
+                position = min(positions.get(permanent_id, len(records)), positions[timed_id])
+                place[position] = by_id[timed_id]
+                active[permanent_id] = timed_id
+            elif permanent_id in by_id:
+                place[positions[permanent_id]] = by_id[permanent_id]
+        arranged = [place.get(i, r) for i, r in enumerate(records) if i in place or r["id"] not in drop]
+        packed = pack_once(arranged)
+        shown = {r["id"] for r in packed["records"]}
+        failed = [permanent_id for permanent_id, timed_id in active.items() if timed_id not in shown]
+        if not failed:
+            packed.overrides = overrides
+            packed.replaced = {timed_id: by_id[permanent_id] for permanent_id, timed_id in active.items()
+                               if permanent_id in by_id}
+            return packed
+        for permanent_id in failed:
+            choices[permanent_id] += 1
+
+
 def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None, project=None,
-                 share="top", scores=None, list_mode=False):
+                 share="top", scores=None, list_mode=False, *, overrides=None):
+    """Pack ranked records with any eligible timed alternatives."""
+    if type(limit) is not int or limit < 0 or type(budget_chars) is not int or budget_chars < 0 or type(list_mode) is not bool:
+        raise ValueError("invalid budget")
+    if list_mode:
+        return pack_list_context(records, limit=limit, budget_chars=budget_chars, stale_count=stale_count,
+                                 query=query, project=project, overrides=overrides)
+    if share not in CONTEXT_SHARE_MODES:
+        raise ValueError("share must be 'top' or 'balanced'")
+    if scores is not None and len(scores) != len(records):
+        raise ValueError("scores must match records length")
+    if not overrides:
+        return _pack_once(records, limit, budget_chars, stale_count, query, project, share, scores)
+    scores_by_id = {r["id"]: score for r, score in zip(records, scores)} if scores is not None else None
+    query = _override_inputs(query, overrides)
+
+    def pack_once(arranged):
+        aligned = [scores_by_id[r["id"]] for r in arranged] if scores_by_id is not None else None
+        return _pack_once(arranged, limit, budget_chars, stale_count, query, project, share, aligned)
+
+    return _settle(records, overrides, pack_once)
+
+
+def _pack_once(records, limit, budget_chars, stale_count, query, project, share, scores):
     """Pack successfully delivered sources, not a prefix of attempted candidates.
 
     An oversized metadata record cannot consume a source slot. Text may be clipped,
@@ -3604,15 +3727,6 @@ def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None,
     Reservations are exact serialized sizes, JSON escaping included, so an admitted
     source is never dropped later and one long note can no longer starve the rest.
     """
-    if type(limit) is not int or limit < 0 or type(budget_chars) is not int or budget_chars < 0 or type(list_mode) is not bool:
-        raise ValueError("invalid budget")
-    if list_mode:
-        return pack_list_context(records, limit=limit, budget_chars=budget_chars, stale_count=stale_count,
-                                 query=query, project=project)
-    if share not in CONTEXT_SHARE_MODES:
-        raise ValueError("share must be 'top' or 'balanced'")
-    if scores is not None and len(scores) != len(records):
-        raise ValueError("scores must match records length")
     if share == "balanced":
         admitted, reserved = [], 0
         for idx, record in enumerate(records):
@@ -3630,8 +3744,7 @@ def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None,
         if (scores is not None and len(admitted) >= 2
                 and (not isinstance(query, dict) or query[admitted[0][0]["id"]] == query[admitted[1][0]["id"]])
                 and _dominant_top_score(admitted[0][4], admitted[1][4])):
-            return pack_context(records, limit, budget_chars, stale_count,
-                                query=query, project=project, share="top")
+            return _pack_once(records, limit, budget_chars, stale_count, query, project, "top", scores)
         spare = budget_chars - reserved
         # Iterative water-filling over remaining text room above each record's floor:
         # short notes saturate cleanly and redistribute unused characters to longer notes.
@@ -3666,8 +3779,7 @@ def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None,
         # one loses the window top mode keeps for it, so balanced behaves as top instead.
         if any(item[3] < item[2] and item[3] < _clipped_size(item[0], item[1], BALANCED_MIN_TEXT)
                for item in admitted):
-            return pack_context(records, limit, budget_chars, stale_count,
-                                query=query, project=project, share="top")
+            return _pack_once(records, limit, budget_chars, stale_count, query, project, "top", scores)
     else:
         admitted, reserved, protected = [], 0, 0
         for idx, record in enumerate(records):
@@ -3724,7 +3836,7 @@ def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None,
 
 
 def pack_widened(records, wider, limit=5, budget_chars=8000, stale_count=0, *, extensions=None,
-                 query=None, project=None, share="top", scores=None, list_mode=False):
+                 query=None, project=None, share="top", scores=None, list_mode=False, overrides=None):
     """pack_context, then each wholly delivered record may take its wider version (id -> record)
     from the room every record left over, in rank order.
 
@@ -3738,9 +3850,9 @@ def pack_widened(records, wider, limit=5, budget_chars=8000, stale_count=0, *, e
         raise ValueError("invalid budget")
     if list_mode:
         return pack_list_context(records, limit=limit, budget_chars=budget_chars, stale_count=stale_count,
-                                 query=query, project=project)
+                                 query=query, project=project, overrides=overrides)
     packed = pack_context(records, limit, budget_chars, stale_count, query=query, project=project,
-                          share=share, scores=scores)
+                          share=share, scores=scores, overrides=overrides)
     widened, spare, chosen = False, budget_chars - packed["used_chars"], list(records)
     whole = {r["id"] for r, s in zip(packed["records"], packed.sources) if r["text"] == s["text"]}
     for position, record in enumerate(records):
@@ -3756,7 +3868,7 @@ def pack_widened(records, wider, limit=5, budget_chars=8000, stale_count=0, *, e
                 break
     if widened:
         packed = pack_context(chosen, limit, budget_chars, stale_count, query=query, project=project,
-                              share=share, scores=scores)
+                              share=share, scores=scores, overrides=overrides)
     # Optional source/section context spends only what the existing passage
     # policy left over. Reserve every source's original second passage first;
     # a rich first source must not displace a later source's answering passage.
@@ -3773,8 +3885,9 @@ def pack_widened(records, wider, limit=5, budget_chars=8000, stale_count=0, *, e
                     break
         if extended:
             prior = packed
-            packed = pack_context(chosen, len(chosen), budget_chars, stale_count, query=query, project=project,
+            packed = pack_context(chosen, len(chosen), budget_chars, stale_count, query=prior.query, project=project,
                                   share=prior.share, scores=prior.scores)
+            packed.overrides, packed.replaced = prior.overrides, prior.replaced
             packed['omitted_count'] = prior['omitted_count']
             packed['truncated'] = packed['truncated'] or bool(prior['omitted_count'])
     by_id = {r["id"]: r for r in records}
@@ -3860,6 +3973,21 @@ def render_context(context, budget_chars, prefix="", suffix=""):
     sources = getattr(context, "sources", ())
     if len(sources) == len(records) and all(s["id"] == r["id"] for s, r in zip(sources, records)):
         records = list(sources)  # re-clip the envelope from the originals, not from a clip
+    ctx_scores = getattr(context, "scores", None)
+    if ctx_scores is not None and len(ctx_scores) != len(records):
+        ctx_scores = None
+    overrides = getattr(context, "overrides", {})
+    replaced = getattr(context, "replaced", {})
+    if replaced:
+        expanded, scores = [], []
+        for i, record in enumerate(records):
+            fallback = replaced.get(record["id"])
+            expanded.append(record)
+            if fallback is not None:
+                expanded.append(fallback)
+            if ctx_scores is not None:
+                scores.extend([ctx_scores[i]] * (2 if fallback is not None else 1))
+        records, ctx_scores = expanded, scores if ctx_scores is not None else None
     full = {r["id"]: r for r in records}
     wider = getattr(context, "wider", {})
     extensions = getattr(context, "extensions", {})
@@ -3883,15 +4011,13 @@ def render_context(context, budget_chars, prefix="", suffix=""):
     ctx_share = getattr(context, "share", "top")
     if ctx_share not in CONTEXT_SHARE_MODES:
         ctx_share = "top"
-    ctx_scores = getattr(context, "scores", None)
-    if ctx_scores is not None and len(ctx_scores) != len(records):
-        ctx_scores = None
     available = max(0, budget_chars - len(prefix))
     payload_budget = available
     while True:
         packed = pack_widened(records, wider_views, len(records), payload_budget, context.get("stale_count", 0),
                               extensions=extension_views, query=getattr(context, "query", None),
-                              project=getattr(context, "project", None), share=ctx_share, scores=ctx_scores)
+                              project=getattr(context, "project", None), share=ctx_share, scores=ctx_scores,
+                              overrides=overrides)
         packed["omitted_count"] += context.get("omitted_count", 0)
         packed["truncated"] = packed["truncated"] or bool(context.get("truncated"))
         packed.update(extra)
@@ -3906,12 +4032,14 @@ def render_context(context, budget_chars, prefix="", suffix=""):
             delivered.sources = tuple(full[s["id"]] for s in packed.sources)  # a re-render keeps identities
             delivered.wider = dict(wider)
             delivered.extensions = dict(extensions)
-            delivered.query = getattr(context, "query", None)
-            delivered.project = getattr(context, "project", None)
+            delivered.query, delivered.project = packed.query, packed.project
             delivered.share = packed.share
             delivered.scores = packed.scores
-            delivered.evidence = {r['id']: getattr(context, 'evidence', {})[r['id']]
-                                  for r in delivered['records'] if r['id'] in getattr(context, 'evidence', {})}
+            delivered.overrides = packed.overrides
+            delivered.replaced = {ident: full[r["id"]] for ident, r in packed.replaced.items()}
+            evidence = getattr(context, "evidence", {})
+            proof_ids = {r["id"] for r in delivered["records"]} | {r["id"] for r in delivered.replaced.values()}
+            delivered.evidence = {ident: evidence[ident] for ident in proof_ids if ident in evidence}
             return prefix + text + tail, delivered
         if payload_budget == 0:
             # A nonsensically small budget cannot carry even an empty envelope.

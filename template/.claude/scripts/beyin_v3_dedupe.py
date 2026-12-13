@@ -218,11 +218,21 @@ def drop_delivered(state, harness, session, context, now=None):
         return context, []
     kept = type(context)(context)
     kept['records'] = novel
+    held = {id(r) for r in duplicates}
+    kept_indices = [i for i, r in enumerate(records) if id(r) not in held]
     sources = getattr(context, 'sources', ())
     if len(sources) == len(records):
-        held = {id(r) for r in duplicates}
-        kept.sources = tuple(s for s, r in zip(sources, records) if id(r) not in held)
+        kept.sources = tuple(sources[i] for i in kept_indices)
+    scores = getattr(context, 'scores', None)
+    if scores is not None and len(scores) == len(records):
+        kept.scores = tuple(scores[i] for i in kept_indices)
     kept_ids = {r.get('id') for r in novel if isinstance(r, dict)}
+    if hasattr(context, 'replaced'):
+        kept.replaced = {ident: r for ident, r in context.replaced.items() if ident in kept_ids}
+        kept_ids.update(r['id'] for r in kept.replaced.values())
+    for name in ('query', 'project', 'share', 'overrides'):
+        if hasattr(context, name):
+            setattr(kept, name, getattr(context, name))
     # Every per-record attribute travels with its kept record (#530, #574): the
     # final envelope repacks from these, so a dropped record must not take a
     # retained record's second passage, extensions or evidence ranges with it.
@@ -261,23 +271,31 @@ def learning_delivered(state, harness, session, now=None):
     return _read_ledger(_session_file(state, harness, session), now=now)[3]
 
 
-def record_delivered(state, harness, session, records, now=None, receipt=None, notice=None, *, learning=False):
+def record_delivered(state, harness, session, records, now=None, receipt=None, notice=None, *, learning=False,
+                     forget_ids=()):
     """Update the session delivery ledger with newly delivered records and, when the turn
     showed them, the receipt and notice keys.
 
     Records and receipts are recorded only when context-dedupe is enabled; session notices
     are always recorded so they stay once-per-session even when dedupe is off (#960). Fail open.
+    A delivered timed preference forgets every remembered window of its permanent target.
     """
     if not is_enabled(state):
-        records, receipt = [], None
+        records, receipt, forget_ids = [], None, ()
     receipt = receipt_key(receipt) if isinstance(receipt, str) and receipt else None
     notice = receipt_key(notice) if isinstance(notice, str) and notice else None
-    if not records and receipt is None and notice is None and not learning:
+    if not records and not forget_ids and receipt is None and notice is None and not learning:
         return
     now = time.time() if now is None else now
     path = _session_file(state, harness, session, create=True)
     if path is None:
         return
+    previous = None
+    if forget_ids:
+        try:
+            previous = path.stat(follow_symlinks=False)
+        except OSError:
+            pass
     existing, delivered_receipt, delivered_notice, delivered_learning = _read_ledger(path, now=now)
     changed = ((receipt is not None and receipt != delivered_receipt)
                or (notice is not None and notice != delivered_notice) or (learning and not delivered_learning))
@@ -292,7 +310,11 @@ def record_delivered(state, harness, session, records, now=None, receipt=None, n
         windows = ([w for w in windows if w != window] + [window])[-MAX_WINDOWS:]
         existing[r['id']] = {'sha': r['source_sha256'], 'windows': windows}
         changed = True
-    if not changed:
+    forgotten = False
+    for ident in forget_ids:
+        if existing.pop(ident, None) is not None:
+            forgotten = True
+    if not (changed or forgotten):
         return
     for rid in list(existing)[:max(0, len(existing) - MAX_RECORDS)]:
         del existing[rid]
@@ -336,7 +358,14 @@ def record_delivered(state, harness, session, records, now=None, receipt=None, n
             handle.write('\n')
         os.replace(temporary, path)
     except (OSError, ValueError):
-        pass
+        # An obsolete P entry would hide the preference again after T expires.
+        # Invalidate only the old ledger, never another hook's replacement.
+        if forgotten and previous is not None:
+            try:
+                if os.path.samestat(previous, path.stat(follow_symlinks=False)):
+                    path.unlink(missing_ok=True)
+            except OSError:
+                pass
     finally:
         if temporary and os.path.exists(temporary):
             try:

@@ -10,13 +10,14 @@ import stat
 import tempfile
 import threading
 import time
+import unicodedata
 
 import beyin_v3_jev_client as client
 import beyin_v3_timed as timed
 from beyin_v3_projects import timed_read_options
 from beyin_v3_secrets import redact
 from beyin_v3 import (MANUAL_READ, PackedContext, _scope_folder_exists, _scope_key, _scope_path, _status_allowed,
-                      effective_visibility, pack_context, pack_widened)
+                      effective_visibility, override_links, pack_context, pack_widened)
 
 
 AUTO_CONTEXT_AUDIT_FILE = 'jev-auto-context-audit.json'
@@ -461,7 +462,7 @@ def advise_context(store, query, *, project, audience='internal', statuses=None,
         raise ValueError('advisor_requires_explicit_project')
     if audience not in ('public', 'internal'):
         raise ValueError('advisor_private_audience_not_supported')
-    params = dict(project=project, audience=audience, statuses=statuses)
+    params = dict(project=project, audience=audience, statuses=statuses, now=timed.utc_now())
     result = store.retrieve(query, **params, limit=limit, budget_chars=budget_chars)
     mode = client.inspect_config(store.state_dir)
     if not mode['valid'] or mode['mode'] == 'off' or 'context' not in mode.get('features', []):
@@ -504,7 +505,7 @@ def advise_context(store, query, *, project, audience='internal', statuses=None,
         result['jev'] = _clear({'mode': mode['mode']}, 'source_or_dependency_changed')
         return result
     advice = _packaged(store, query, cards, project, before, facets, mode, transport,
-                       source_guard=_source_guard(store, records, project))
+                       source_guard=_source_guard(store, records, project, now=params['now']))
     current = store.candidates(query, **params, limit=MANUAL_POOL)
     if before != _signature(current) or not _fresh(store, records):
         result = store.retrieve(query, **params, limit=limit, budget_chars=budget_chars)
@@ -518,7 +519,10 @@ def advise_context(store, query, *, project, audience='internal', statuses=None,
             groups.append(sorted([r for r in remote if scores.get(r['id'], 0) >= 1.0],
                                  key=lambda r: (-scores.get(r['id'], 0), r['id'])))
         ranked = _interleave([_interleave(groups), local_only])
-        result = pack_context(ranked, limit, budget_chars, result.get('stale_count', 0))
+        overrides = getattr(result, 'overrides', {})
+        ranked = _with_fallbacks(ranked, overrides, getattr(result, 'replaced', {}))
+        result = pack_context(ranked, limit, budget_chars, result.get('stale_count', 0),
+                              overrides=overrides)
     result['jev'] = advice
     return result
 
@@ -567,6 +571,21 @@ def _unclipped(context):
     if len(sources) == len(records) and all(s['id'] == r['id'] for s, r in zip(sources, records)):
         return list(sources)
     return records
+
+
+def _with_fallbacks(ranked, overrides, replaced):
+    """Keep local fallbacks attached to choices the advisor passes on for delivery."""
+    if not replaced:
+        return ranked
+    present = {r['id'] for r in ranked}
+    result = []
+    for record in ranked:
+        result.append(record)
+        fallback = replaced.get(record['id'])
+        if fallback is not None and fallback['id'] == overrides.get(record['id']) and fallback['id'] not in present:
+            result.append(fallback)
+            present.add(fallback['id'])
+    return result
 
 
 def _card_heading(head, limit, overlap):
@@ -873,8 +892,12 @@ def auto_context(store, harness, query, context, *, budget_chars, timeout_cap=2.
                              source_versions={k: _signature([r])[r['id']] for k, r in keys.items()},
                              transport=transport, timeout_cap=wait,
                              source_guard=_source_guard(store, records, project, **timed_read))
-    # Reapply index-only permissions/scope/supersession too, even on transport failure.
-    current = _eligible(store, project, ids={r['id'] for r in records}, **timed_read)
+    # Reapply permissions/scope/supersession too, even on transport failure.
+    paths = {unicodedata.normalize('NFC', r[timed.OVERRIDE_KEY]) for r in records if timed.OVERRIDE_KEY in r}
+    fresh_index = store._records() if paths else None
+    if paths:
+        timed_read['timed_project'] = store._timed_read(**timed_read)
+    current = _eligible(store, project, ids={r['id'] for r in records}, records=fresh_index, **timed_read)
     surviving = [current[r['id']] for r in records if r['id'] in current]
     if before != _signature(surviving) or not _fresh(store, records):
         if left() <= 0:
@@ -959,14 +982,29 @@ def auto_context(store, harness, query, context, *, budget_chars, timeout_cap=2.
     ranked_remote = sorted([r for r in keep if allowed(r)],
                            key=lambda r: (-by_record.get(r['id'], 0), r['id']))
     ranked_local = [r for r in keep if not allowed(r) and r['id'] in known]
-    packed = pack_widened(_interleave([ranked_remote, ranked_local]), wider, AUTO_LIMIT, budget_chars,
-                          extensions=extensions)
+    ranked = _interleave([ranked_remote, ranked_local])
+    overrides = {}
+    if paths and any(timed.OVERRIDE_KEY in r for r in ranked):
+        # The advisor may rescue a T whose target was outside its pool. Resolve
+        # against all eligible spellings of the target and recheck local fallbacks.
+        targets = [r for r in fresh_index if unicodedata.normalize('NFC', r['source']) in paths]
+        eligible_targets, _ = store._eligible('internal', project, records=targets, **timed_read)
+        overrides = override_links(ranked, eligible_targets, timed_read['timed_project'].project_scopes(),
+                                   store._superseded_ids(fresh_index))
+        target_versions = _signature(eligible_targets)
+        replaced = {ident: r for ident, r in getattr(context, 'replaced', {}).items()
+                    if target_versions.get(r['id']) == _signature([r])[r['id']]}
+        ranked = _with_fallbacks(ranked, overrides, replaced)
+    packed = pack_widened(ranked, wider, AUTO_LIMIT, budget_chars, extensions=extensions, overrides=overrides)
     selected_ids = {r['id'] for r in packed['records']}
     # Report delivered membership changes, not pre-budget model intentions.
     result = PackedContext(context, **packed)
     result.sources, result.wider = packed.sources, packed.wider  # the final envelope repacks from these
     result.extensions = packed.extensions
-    result.evidence = {ident: evidence[ident] for ident in selected_ids if ident in evidence}
+    result.overrides, result.replaced = packed.overrides, packed.replaced
+    result.query, result.project, result.share, result.scores = packed.query, packed.project, packed.share, packed.scores
+    proof_ids = selected_ids | {r['id'] for r in packed.replaced.values()}
+    result.evidence = {ident: evidence[ident] for ident in proof_ids if ident in evidence}
     result['jev'] = dict(dropped=len(known - selected_ids), added=len(selected_ids - known))
     return result
 

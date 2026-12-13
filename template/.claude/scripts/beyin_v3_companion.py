@@ -2567,16 +2567,27 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
     retrieval_used = 0
     retrieval_cap = retrieval_share if companion_clipped else remaining
     uncut = getattr(ranked, 'sources', ())  # retrieval's copies before it cut a record to its share
+    replaced = getattr(ranked, 'replaced', {})
+    related_forget_ids = []
     for record in ranked.get('records', []):
         if record['source'] in used:
             continue
-        label = f'\n[Related source: {one_line(record["source"])}{timed.timed_label(record)}]\n'
-        room = min(budget - len(text) - len(extra) - len(label), retrieval_cap - retrieval_used - len(label))
-        if room > 40:
-            addition = label + clip(inert_retrieved(record, uncut), room)
+        fallback = replaced.get(record['id'])
+        alternatives = (record, fallback) if fallback is not None else (record,)
+        for candidate in alternatives:
+            if candidate['source'] in used:
+                continue
+            label = f'\n[Related source: {one_line(candidate["source"])}{timed.timed_label(candidate)}]\n'
+            room = min(budget - len(text) - len(extra) - len(label), retrieval_cap - retrieval_used - len(label))
+            if room <= 40:
+                continue
+            addition = label + clip(inert_retrieved(candidate, uncut), room)
             extra += addition
-            related_records.append(record)
+            related_records.append(candidate)
             retrieval_used += len(addition)
+            if fallback is not None and candidate is record:
+                related_forget_ids.append(fallback['id'])
+            break
     # The receipt comes with its whole header, which names the source and calls it a historical
     # claim (#147), plus some body; a narrower room goes back to the companion sources instead.
     receipt_head = receipt.find('):\n') + 3 if receipt else 0
@@ -2630,6 +2641,8 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
         report['project_rules'] = project_rules
     if report is not None and extra:
         report['related_records'] = related_records
+        if related_forget_ids:
+            report['related_forget_ids'] = related_forget_ids
     return text + extra
 
 
