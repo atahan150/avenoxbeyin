@@ -121,6 +121,9 @@ class ReadGateTest(Vault):
                     result = read()
                 clock.assert_called_once_with()
                 self.assertEqual(self.ids(result), {'t', 'k'})
+        with mock.patch.object(timed, 'utc_now', return_value=BEFORE) as clock:
+            self.store.due_tasks_context(today='2026-12-13')
+        clock.assert_called_once_with()
 
     def test_strict_fallback_reuses_sampled_now_and_scopes(self):
         (self.vault / runtime.PROJECT_SCOPES_FILE).write_text(

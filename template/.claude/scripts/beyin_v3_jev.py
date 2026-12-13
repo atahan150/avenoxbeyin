@@ -1002,8 +1002,9 @@ def auto_context(store, harness, query, context, *, budget_chars, timeout_cap=2.
     result.sources, result.wider = packed.sources, packed.wider  # the final envelope repacks from these
     result.extensions = packed.extensions
     result.overrides, result.replaced = packed.overrides, packed.replaced
+    result.alternatives = packed.alternatives
     result.query, result.project, result.share, result.scores = packed.query, packed.project, packed.share, packed.scores
-    proof_ids = selected_ids | {r['id'] for r in packed.replaced.values()}
+    proof_ids = selected_ids | packed.fallback_ids()
     result.evidence = {ident: evidence[ident] for ident in proof_ids if ident in evidence}
     result['jev'] = dict(dropped=len(known - selected_ids), added=len(selected_ids - known))
     return result

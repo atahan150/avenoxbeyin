@@ -17,7 +17,8 @@ CLI = ROOT / 'scripts/beyin_v3.py'
 HOOK = ROOT / 'template/.claude/scripts/beyin_v3_hook.py'
 NOW = datetime(2026, 12, 13, 21, tzinfo=timezone.utc)
 BAD_SOURCE = 'p/bad.md'
-BAD_UNTIL = '2026-12-14'
+# A real date without a time, distinct from the current date in the session header.
+BAD_UNTIL = '2000-02-29'
 VALID_UNTIL = '2026-12-14T01:00:00+03:00'
 INVALID = {'source': BAD_SOURCE, 'reason': timed.REASON_UNTIL}
 WARNING = dict(INVALID, kind='timed_preference')
@@ -119,6 +120,39 @@ class TimedWarningsTest(Vault):
             for forbidden in (BAD_SOURCE, BAD_UNTIL, timed.REASON_UNTIL):
                 self.assertNotIn(forbidden, json.dumps(payload))
 
+    def test_owner_human_warnings_are_bounded_and_informational(self):
+        entry = load_entry()
+        for i in range(21):
+            self.write_bad(f'p/bad-{i:02}.md')
+        sync = self.engine.sync()
+        doctor = self.doctor()
+        for command, result in (('sync', sync), ('doctor', doctor)):
+            with self.subTest(command=command):
+                message = entry.human_result(result, command)
+                self.assertEqual(message.count('p/bad-'), 3)
+                self.assertIn('+18', message)
+                self.assertIn('bitiş zamanı geçersiz', message)
+                self.assertNotIn(BAD_UNTIL, message)
+        self.assertEqual(sync['status'], 'succeeded')
+        self.assertEqual(doctor['sync_status'], 'succeeded')
+        self.assertEqual(entry.doctor_attention_count(doctor),
+                         entry.doctor_attention_count(dict(doctor, timed_preferences={})))
+
+    def test_human_warnings_do_not_echo_unknown_reasons_or_control_characters(self):
+        entry = load_entry()
+        item = dict(WARNING, source='p/bad\n\x1b\u202e' + 'x' * 250, reason='raw-input')
+        for command, result in (('sync', {'warnings': [item]}),
+                                ('doctor', {'timed_preferences': {'invalid_count': 1, 'invalid': [item]}})):
+            with self.subTest(command=command):
+                message = entry.human_result(result, command)
+                self.assertIn('p/bad', message)
+                for hidden in ('raw-input', 'p/bad\n', '\x1b', '\u202e', 'x' * 161):
+                    self.assertNotIn(hidden, message)
+        unavailable = {'status': 'unavailable', 'error': 'raw-input'}
+        message = entry.human_result({'timed_preferences': unavailable}, 'doctor')
+        self.assertIn('Süreli tercihler denetlenemedi', message)
+        self.assertNotIn('raw-input', message)
+
     def test_timed_counts_coalesce_without_inflating_privacy_frontmatter_count(self):
         self.write_bad()
         self.write_bad('p/private.md', 'private: true\n')
@@ -126,6 +160,8 @@ class TimedWarningsTest(Vault):
         self.assert_timed_warnings(result, [WARNING, dict(WARNING, source='p/private.md')])
         self.assertEqual(runtime.agent_sync_warnings(result['warnings']),
                          ([{'kind': 'timed_preference', 'count': 2}], 1))
+        counted, _ = runtime.agent_sync_warnings(result['warnings'])
+        self.assertEqual(runtime.agent_sync_warnings(counted), (counted, 0))
 
     def test_doctor_lists_from_index_at_call_time(self):
         empty = {'invalid_count': 0, 'invalid': [], 'truncated': False}
@@ -170,6 +206,7 @@ class TimedWarningsTest(Vault):
         self.assertEqual(result['supersedes_issues'], [
             {'id': 'temp', 'source': 'p/timed.md', 'value': 'p/old.md', 'reason': timed.REASON_SUPERSEDES},
         ])
+        self.assertIn('süreli tercih başka bir notu emekli edemez', load_entry().human_result(result, 'sync'))
         self.assertEqual(self.reader.timed_health(), {'invalid_count': 0, 'invalid': [], 'truncated': False})
         self.assertEqual({r['id'] for r in self.store.retrieve('Marti tema', now=NOW)['records']},
                          {'old', 'temp'})

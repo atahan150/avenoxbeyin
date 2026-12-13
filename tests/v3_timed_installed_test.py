@@ -6,7 +6,7 @@ import tempfile
 import time
 import unittest
 
-from v3_package_helpers import install, isolated_env, run_python, snapshot
+from v3_package_helpers import inherited_env, install, isolated_env, run_python, snapshot
 
 
 QUERY = 'calibration bucket color'
@@ -112,3 +112,19 @@ class InstalledTimedPreferenceTest(unittest.TestCase):
         self.assertEqual(doctor['timed_preferences']['invalid_count'], 1)
         self.assertEqual(doctor['timed_preferences']['invalid'], [{'source': INVALID, 'reason': REASON}])
         self.assertEqual(snapshot(self.vault / 'notes'), note_hashes)
+
+    def test_installed_human_diagnostics(self):
+        path = self.vault / INVALID
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(f'---\nkind: preference\npreference_until: {BAD_UNTIL}\n---\n{QUERY}.\n', encoding='utf-8')
+        original = snapshot(self.vault)
+        for command in ('sync', 'doctor'):
+            with self.subTest(command=command):
+                result = run_python(self.vault / 'beyin.py', ['--human', command], self.vault,
+                                    inherited_env(**self.env))
+                self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', 'replace'))
+                text = result.stdout.decode('utf-8')
+                self.assertIn(INVALID, text)
+                self.assertIn('bitiş zamanı geçersiz', text)
+                self.assertNotIn(BAD_UNTIL, text)
+        self.assertEqual(snapshot(self.vault), original)

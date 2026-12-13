@@ -308,6 +308,34 @@ def privacy_frontmatter_lines(result):
     return lines
 
 
+def timed_preference_lines(issues, count=0):
+    """Owner diagnostics only. Never print arbitrary reason text or the invalid value."""
+    issues = [item for item in issues if isinstance(item, dict) and isinstance(item.get('source'), str)]
+    count = max(count if type(count) is int else 0, len(issues))
+    if not count:
+        return []
+    import beyin_v3_timed as timed
+    reasons = {
+        timed.REASON_KIND: 'süre yalnızca tercih notlarında kullanılabilir',
+        timed.REASON_UNTIL: 'bitiş zamanı geçersiz',
+        timed.REASON_OVERRIDE: 'geçici olarak değiştirilecek notun yolu geçersiz',
+        timed.REASON_OVERRIDE_UNTIMED: 'geçici değişiklik için bitiş zamanı gerekiyor',
+        timed.REASON_SELF: 'not kendisine işaret ediyor',
+    }
+    lines = [f'Süreli tercihler (bilgi) — {count} not bağlama alınmadı.']
+    for issue in issues[:3]:
+        source = plain_text(issue['source'])
+        if len(source) > 160:
+            source = source[:157] + '...'
+        reason = issue.get('reason')
+        label = reasons.get(reason) if isinstance(reason, str) else None
+        lines.append('  - ' + source + ' (' + (label or 'süre bilgisi geçersiz') + ')')
+    more = count - min(len(issues), 3)
+    if more:
+        lines.append(f'+{more} not daha.')
+    return lines
+
+
 def supersedes_lines(issues, count):
     """Present existing sync/doctor findings only; do not guess or remember a target."""
     issues = issues or []
@@ -320,6 +348,7 @@ def supersedes_lines(issues, count):
         return text[:157] + '...' if len(text) > 160 else text
 
     reasons = {'ambiguous supersedes reference': 'birden fazla notla eşleşiyor',
+               'a timed preference cannot supersede another note': 'süreli tercih başka bir notu emekli edemez',
                'unresolved supersedes reference': 'hedef bulunamadı',
                'supersedes reference points to the note itself': 'notun kendisine işaret ediyor',
                'supersedes reference is part of a cycle': 'döngünün parçası'}
@@ -1553,6 +1582,11 @@ def human_result(result, command, installed_version=None):
                          (' ve ' + str(more) + ' tane daha' if more > 0 else '') + '.')
         supersedes = result.get('supersedes') or {}
         lines += supersedes_lines(supersedes.get('dead'), supersedes.get('dead_count'))
+        timed = result.get('timed_preferences') or {}
+        if timed.get('status') == 'unavailable':
+            lines.append('Süreli tercihler denetlenemedi (bilgi).')
+        else:
+            lines += timed_preference_lines(timed.get('invalid') or [], timed.get('invalid_count'))
         boundary_report = result.get('boundary') or {}
         boundary_lines = {
             'parent_obsidian_index': 'Kök sınırı (bilgi): üst klasörde de bir .obsidian var; Obsidian üst klasörü açıp bu kasayı alt klasör sayabilir.',
@@ -1950,6 +1984,9 @@ def human_result(result, command, installed_version=None):
             message = '\n'.join([message] + index_exclusion_lines(result.get('index_exclusions'), pruned=True) +
                                 (sync_copy_lines(result) if command == 'sync' else []) +
                                 (privacy_frontmatter_lines(result) if command == 'sync' else []) +
+                                (timed_preference_lines(w for w in result.get('warnings') or []
+                                                        if isinstance(w, dict) and w.get('kind') == 'timed_preference')
+                                 if command == 'sync' else []) +
                                 supersedes_lines(result.get('supersedes_issues'), result.get('supersedes_issue_count')))
     if isinstance(result.get('evidence'), dict):
         # Receipt evidence (#967): the status word, so a terminal does not hide a partial or claim-only receipt.

@@ -17,7 +17,7 @@ if _MODULE_DIR not in sys.path:
     sys.path.insert(0, _MODULE_DIR)
 
 import beyin_v3_timed as timed  # noqa: E402
-from beyin_v3 import MANUAL_READ  # noqa: E402
+from beyin_v3 import MANUAL_READ, _without_preference_override, delivery_choices  # noqa: E402
 from beyin_v3_projects import timed_read_options  # noqa: E402
 from beyin_v3_timed import one_line  # noqa: E402
 
@@ -2568,14 +2568,11 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
     retrieval_cap = retrieval_share if companion_clipped else remaining
     uncut = getattr(ranked, 'sources', ())  # retrieval's copies before it cut a record to its share
     overrides = getattr(ranked, 'overrides', {})
-    replaced = getattr(ranked, 'replaced', {})
     related_forget_ids = []
     for record in ranked.get('records', []):
         if record['source'] in used:
             continue
-        fallback = replaced.get(record['id'])
-        alternatives = (record, fallback) if fallback is not None else (record,)
-        for candidate in alternatives:
+        for candidate, _ in delivery_choices(ranked, record):
             if candidate['source'] in used:
                 continue
             label = f'\n[Related source: {one_line(candidate["source"])}{timed.timed_label(candidate)}]\n'
@@ -2584,7 +2581,7 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
                 continue
             addition = label + clip(inert_retrieved(candidate, uncut), room)
             extra += addition
-            related_records.append(candidate)
+            related_records.append(_without_preference_override(candidate))
             retrieval_used += len(addition)
             if candidate['id'] in overrides:
                 related_forget_ids.append(overrides[candidate['id']])

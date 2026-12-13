@@ -358,7 +358,8 @@ def agent_sync_warnings(warnings):
         if kind == "privacy_frontmatter":
             withheld += 1
         elif kind == "timed_preference":
-            timed_count += 1
+            count = warning.get("count")
+            timed_count += count if type(count) is int and count > 0 else 1
         elif kind == "privacy_refused":
             kept.append({key: value for key, value in warning.items() if key != "source"})
         else:
@@ -3350,6 +3351,7 @@ class PackedContext(dict):
     version of a record (see pack_widened) that a later pack may use if its budget has room.
     `overrides` links timed preferences to permanent ones, and `replaced` holds the
     permanent sources that may return if a smaller envelope cannot deliver the timed choice.
+    `alternatives` holds the remaining ranked timed records and their scores for that retry.
     """
     sources = ()
     wider = {}
@@ -3361,6 +3363,20 @@ class PackedContext(dict):
     scores = None
     overrides = {}
     replaced = {}
+    alternatives = {}
+
+    def fallback_ids(self):
+        return ({r["id"] for r in self.replaced.values()} |
+                {r["id"] for group in self.alternatives.values() for r, _ in group})
+
+
+def delivery_choices(context, record, score=None):
+    """Retry only the selected group's remaining matches, then its original target."""
+    yield record, score
+    yield from getattr(context, "alternatives", {}).get(record["id"], ())
+    fallback = getattr(context, "replaced", {}).get(record["id"])
+    if fallback is not None:
+        yield fallback, score
 
 
 def _locate_matching_passage(text, query, project=None):
@@ -3643,7 +3659,7 @@ def _override_inputs(values, overrides):
     return values
 
 
-def _settle(records, overrides, pack_once):
+def _settle(records, overrides, pack_once, scores_by_id=None):
     """Try each group's ranked timed alternatives, then restore the permanent candidate."""
     positions = {r["id"]: i for i, r in enumerate(records)}
     by_id = {r["id"]: r for r in records}
@@ -3674,6 +3690,13 @@ def _settle(records, overrides, pack_once):
             packed.overrides = overrides
             packed.replaced = {timed_id: by_id[permanent_id] for permanent_id, timed_id in active.items()
                                if permanent_id in by_id}
+            packed.alternatives = {}
+            for target, winner in active.items():
+                remaining = groups[target][choices[target] + 1:]
+                if remaining:
+                    packed.alternatives[winner] = tuple(
+                        (by_id[ident], scores_by_id[ident] if scores_by_id else None)
+                        for ident in remaining)
             return packed
         for permanent_id in failed:
             choices[permanent_id] += 1
@@ -3700,7 +3723,7 @@ def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None,
         aligned = [scores_by_id[r["id"]] for r in arranged] if scores_by_id is not None else None
         return _pack_once(arranged, limit, budget_chars, stale_count, query, project, share, aligned)
 
-    return _settle(records, overrides, pack_once)
+    return _settle(records, overrides, pack_once, scores_by_id)
 
 
 def _pack_once(records, limit, budget_chars, stale_count, query, project, share, scores):
@@ -3888,6 +3911,7 @@ def pack_widened(records, wider, limit=5, budget_chars=8000, stale_count=0, *, e
             packed = pack_context(chosen, len(chosen), budget_chars, stale_count, query=prior.query, project=project,
                                   share=prior.share, scores=prior.scores)
             packed.overrides, packed.replaced = prior.overrides, prior.replaced
+            packed.alternatives = prior.alternatives
             packed['omitted_count'] = prior['omitted_count']
             packed['truncated'] = packed['truncated'] or bool(prior['omitted_count'])
     by_id = {r["id"]: r for r in records}
@@ -3977,16 +4001,13 @@ def render_context(context, budget_chars, prefix="", suffix=""):
     if ctx_scores is not None and len(ctx_scores) != len(records):
         ctx_scores = None
     overrides = getattr(context, "overrides", {})
-    replaced = getattr(context, "replaced", {})
-    if replaced:
+    if getattr(context, "replaced", {}) or getattr(context, "alternatives", {}):
         expanded, scores = [], []
         for i, record in enumerate(records):
-            fallback = replaced.get(record["id"])
-            expanded.append(record)
-            if fallback is not None:
-                expanded.append(fallback)
-            if ctx_scores is not None:
-                scores.extend([ctx_scores[i]] * (2 if fallback is not None else 1))
+            score = ctx_scores[i] if ctx_scores is not None else None
+            for candidate, weight in delivery_choices(context, record, score):
+                expanded.append(candidate)
+                scores.append(weight)
         records, ctx_scores = expanded, scores if ctx_scores is not None else None
     full = {r["id"]: r for r in records}
     wider = getattr(context, "wider", {})
@@ -4037,8 +4058,11 @@ def render_context(context, budget_chars, prefix="", suffix=""):
             delivered.scores = packed.scores
             delivered.overrides = packed.overrides
             delivered.replaced = {ident: full[r["id"]] for ident, r in packed.replaced.items()}
+            delivered.alternatives = {
+                ident: tuple((full[r["id"]], score) for r, score in group)
+                for ident, group in packed.alternatives.items()}
             evidence = getattr(context, "evidence", {})
-            proof_ids = {r["id"] for r in delivered["records"]} | {r["id"] for r in delivered.replaced.values()}
+            proof_ids = {r["id"] for r in delivered["records"]} | delivered.fallback_ids()
             delivered.evidence = {ident: evidence[ident] for ident in proof_ids if ident in evidence}
             return prefix + text + tail, delivered
         if payload_budget == 0:

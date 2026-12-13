@@ -1033,7 +1033,7 @@ def context_for(store, harness, query, project=None, audience="internal", status
     ranked_overrides = {r["id"]: overrides[r["id"]] for r in records if r["id"] in overrides}
     packed = pack_widened(records, wider, limit, budget_chars, stale_count, extensions=extensions,
                           overrides=ranked_overrides)
-    delivered_ids = {r['id'] for r in packed['records']} | {r['id'] for r in packed.replaced.values()}
+    delivered_ids = {r['id'] for r in packed['records']} | packed.fallback_ids()
     packed.evidence = {ident: evidence[ident] for ident in delivered_ids}
     return packed
 

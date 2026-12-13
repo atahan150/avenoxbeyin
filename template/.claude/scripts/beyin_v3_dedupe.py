@@ -229,7 +229,8 @@ def drop_delivered(state, harness, session, context, now=None):
     kept_ids = {r.get('id') for r in novel if isinstance(r, dict)}
     if hasattr(context, 'replaced'):
         kept.replaced = {ident: r for ident, r in context.replaced.items() if ident in kept_ids}
-        kept_ids.update(r['id'] for r in kept.replaced.values())
+        kept.alternatives = {ident: group for ident, group in context.alternatives.items() if ident in kept_ids}
+        kept_ids.update(kept.fallback_ids())
     for name in ('query', 'project', 'share', 'overrides'):
         if hasattr(context, name):
             setattr(kept, name, getattr(context, name))

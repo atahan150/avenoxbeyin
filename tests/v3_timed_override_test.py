@@ -101,6 +101,58 @@ class OverrideTest(Vault):
         limit = self.ids(ordinary).index('k') + 1
         self.assertIn('t2', self.ids(self.strict(now=BEFORE, limit=limit)))
 
+    def test_smaller_envelope_retries_ranked_timed_choices_before_permanent(self):
+        self.temporary(facts=LARGE_FACTS)
+        self.temporary('t2', T2)
+        for read in (self.store.retrieve, self.strict):
+            with self.subTest(route=read.__name__):
+                ctx = read(QUERY, now=BEFORE, budget_chars=BIG, limit=1)
+                self.assertEqual(self.ids(ctx), ['t1'])
+                roomy, first = runtime.render_context(ctx, BIG)
+                self.assertNotIn(T2, roomy)
+                text, second = runtime.render_context(first, SMALL)
+                self.assertEqual(self.ids(second), ['t2'])
+                self.assertEqual(second.sources[0]['preference_override'], TARGET)
+                self.assertEqual(second.replaced['t2']['id'], 'k')
+                self.assertLessEqual(len(text), SMALL)
+                for hidden in (TARGET, T1, 'preference_override'):
+                    self.assertNotIn(hidden, text)
+                if read == self.strict:
+                    self.assertIn('t2', second.evidence)
+
+    def test_timed_alternative_preserves_score_without_pulling_in_unranked_target(self):
+        self.temporary(facts=LARGE_FACTS)
+        self.temporary('t2', T2)
+        by_id = {r['id']: r for r in self.store.candidates(QUERY, now=BEFORE)}
+        ranked = runtime.pack_context([by_id['t1'], by_id['t2']], limit=1, budget_chars=BIG,
+                                      scores=[4.0, 1.5], overrides={'t1': 'k', 't2': 'k'})
+        self.assertEqual(self.ids(ranked), ['t1'])
+        text, delivered = runtime.render_context(ranked, SMALL)
+        self.assertEqual(self.ids(delivered), ['t2'])
+        self.assertEqual(delivered.scores, (1.5,))
+        self.assertEqual(delivered.replaced, {})
+        self.assertNotIn(TARGET, text)
+
+    def test_opening_retries_shorter_timed_label(self):
+        self.note('Companion/Core.md', '# Kimlik\n\nSentetik yoldaş.')
+        self.note('Companion/Kurallar.md', '# Kurallar\n\n- Sentetik kaynakları kullan.')
+        long_source = 'p/longer-timed-source.md'
+        self.temporary(source=long_source)
+        self.temporary('t2', T2)
+        ctx = self.strict(now=BEFORE)
+        self.assertEqual(self.ids(ctx), ['t1'])
+        with mock.patch.object(self.store, 'context_for', return_value={'records': []}):
+            base = self.opening()
+        label = f'\n[Related source: {long_source} | until {FUTURE} | scope global]\n'
+        with mock.patch.object(self.store, 'context_for', return_value=ctx):
+            report = {}
+            tight = companion.context(self.store, len(base) + len(label) + 40, 'synthetic', 'claude', QUERY,
+                                      now=BEFORE, report=report)
+        self.assertIn(f'[Related source: {T2} | until {FUTURE} | scope global]', tight)
+        self.assertNotIn(TARGET, tight)
+        self.assertNotIn('preference_override', json.dumps(report['related_records']))
+        self.assertEqual(report['related_forget_ids'], ['k'])
+
     def test_t_not_fitting_keeps_p_in_render_and_opening(self):
         self.temporary(facts=LARGE_FACTS)
         ctx = self.strict(now=BEFORE, budget_chars=BIG)

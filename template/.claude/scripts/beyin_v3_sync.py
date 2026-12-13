@@ -1907,7 +1907,10 @@ class SyncEngine:
                 if issue:
                     raise ValueError(issue)
                 self._canonical_refs(metadata)
-            self.store._validate(dict(metadata, source=record['source'], text=body))
+            from beyin_v3 import check_timed_write
+            candidate = dict(metadata, source=record['source'], text=body)
+            check_timed_write(candidate)
+            self.store._validate(candidate)
             intended = render(metadata, body)
             self._intent(record['source'], record['source_sha256'], intended, 'task')
         result = self.sync()

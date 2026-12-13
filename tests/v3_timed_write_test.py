@@ -17,7 +17,6 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'template/.claude/scripts'))
 sys.path.insert(0, str(ROOT / 'tests'))
-import beyin_v3 as runtime  # noqa: E402
 import beyin_v3_mutation as mutation  # noqa: E402
 import beyin_v3_sync  # noqa: E402
 import beyin_v3_timed as timed  # noqa: E402
@@ -144,6 +143,18 @@ class TimedWriteTest(Vault):
         self.engine.sync()
         self.assertEqual(len(self.stored_ids()), 1)
 
+    def test_managed_task_update_refuses_hand_written_timed_fields(self):
+        path = self.vault / 'tasks/hand.md'
+        path.parent.mkdir()
+        meta = dict(id='hand', kind='task', revision=1, status='active', preference_until=FUTURE)
+        path.write_text(f'---\n{json.dumps(meta)}\n---\nSentetik görev.\n', encoding='utf-8')
+        original = path.read_bytes()
+        self.engine.sync()
+        self.assertEqual(self.stored_ids(), ['hand'])
+        with self.assertRaisesRegex(ValueError, re.escape(timed.REASON_KIND)):
+            self.engine.update_task('hand', 1, {'status': 'waiting'})
+        self.assertEqual(path.read_bytes(), original)
+
 
 class BatchIngestTest(Vault):
     def setUp(self):
@@ -196,6 +207,33 @@ class BatchIngestTest(Vault):
 
 
 class QueueTest(Vault):
+    def test_queue_refuses_cli_flag_at_both_levels(self):
+        mutation.set_enabled(self.state, True)
+        for payload in (
+            {'text': 'Koyu.', 'until_today': True, 'metadata': {'kind': 'preference'}},
+            {'text': 'Koyu.', 'until_today': False},
+            {'text': 'Koyu.', 'metadata': {'kind': 'preference', 'until_today': True}},
+            {'text': 'Koyu.', 'metadata': {'kind': 'preference', 'until_today': None}},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaisesRegex(ValueError, re.escape(UNTIL_TODAY)):
+                    mutation.enqueue_mutation(self.state, 'note_create', 'notes/q.md', payload, vault=self.vault)
+        self.assertEqual(mutation.list_mutations(self.state), [])
+
+    def test_replay_revalidates_old_flag_entries_before_writing(self):
+        mutation.set_enabled(self.state, True)
+        # Simulate old queue entries, bypassing today's admission check.
+        for name in ('top', 'nested'):
+            payload = {'text': 'Koyu.', 'metadata': {'kind': 'preference'}}
+            (payload if name == 'top' else payload['metadata'])['until_today'] = True
+            mutation._enqueue_mutation(self.state, 'note_create', f'notes/{name}.md', payload)
+        result = mutation.replay_mutations(self.vault, self.state, self.engine)
+        self.assertEqual((result['failed'], result['applied']), (2, 0))
+        self.assertEqual([m['error'] for m in mutation.list_mutations(self.state, status='failed')],
+                         ['ValueError: ' + UNTIL_TODAY] * 2)
+        self.assertFalse(list(self.vault.rglob('*.md')))
+        self.assertEqual(self.stored_ids(), [])
+
     def test_queue_refuses_before_enqueue(self):
         mutation.set_enabled(self.state, True)
         bad = {'text': 'Koyu.', 'metadata': {'kind': 'preference', 'preference_until': '2026-12-14'}}
@@ -205,6 +243,8 @@ class QueueTest(Vault):
         good = {'text': 'Koyu.', 'metadata': {'kind': 'preference', 'preference_until': FUTURE}}
         mutation.enqueue_mutation(self.state, 'note_create', 'notes/q.md', good, vault=self.vault)
         self.assertEqual(len(mutation.list_mutations(self.state)), 1)
+        self.assertEqual(mutation.replay_mutations(self.vault, self.state, self.engine)['applied'], 1)
+        self.assertIn(FUTURE, (self.vault / 'notes/q.md').read_text(encoding='utf-8'))
 
 
 if __name__ == '__main__':
