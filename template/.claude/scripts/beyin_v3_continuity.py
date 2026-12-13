@@ -12,7 +12,8 @@ import tempfile
 import time
 import unicodedata
 
-from beyin_v3 import HARNESSES, STOPWORDS, CONTEXT_MARKER, _tokens, pack_context
+from beyin_v3 import HARNESSES, STOPWORDS, CONTEXT_MARKER, MANUAL_READ, _tokens, pack_context
+from beyin_v3_projects import timed_read_options
 
 TTL_SECONDS = 1200
 MAX_SESSIONS = 128
@@ -101,7 +102,7 @@ def _read(path, now):
         return None
 
 
-def _current(store, saved):
+def _current(store, saved, timed_now=None, timed_project=MANUAL_READ):
     if any(not isinstance(ref, dict) or not isinstance(ref.get('id'), str)
            or not ref['id'] for ref in saved['refs']):
         return []
@@ -120,7 +121,8 @@ def _current(store, saved):
     # superseder still retires its target, and the default retired-status filter. The
     # previous whole-vault snapshot hashed every source to look up at most MAX_REFS ids,
     # and in a vault over its 10M-character packing budget could drop a valid anchor.
-    eligible, _ = store._eligible('internal', saved['project'], records=[r for r in indexed if r['id'] in ids])
+    eligible, _ = store._eligible('internal', saved['project'], records=[r for r in indexed if r['id'] in ids],
+                                  **timed_read_options(timed_now, timed_project))
     superseded = store._superseded_ids(indexed)
     from beyin_v3_passage import pool, settings
     eligible = pool(store, eligible, exclude=settings(store.state_dir)['exclude'], superseded=superseded)
@@ -159,7 +161,8 @@ def _restore(record, ref):
     return excerpt, reference(record, spans, 'continuity')
 
 
-def resolve(store, harness, session, query, local, *, budget_chars, project=None, now=None):
+def resolve(store, harness, session, query, local, *, budget_chars, project=None, now=None,
+            timed_now=None, timed_project=MANUAL_READ):
     """Return (context, inherited). No provider import, raw prompt persistence or writes."""
     now = time.time() if now is None else now
     terms = _tokens(query) - STOPWORDS
@@ -176,7 +179,7 @@ def resolve(store, harness, session, query, local, *, budget_chars, project=None
     if not plain and (not continuation or (terms & DEICTIC and _literal_object(query))):
         return local, False
     try:
-        records = _current(store, saved)
+        records = _current(store, saved, timed_now=timed_now, timed_project=timed_project)
     except (ValueError, OSError):
         return local, False
     if not records:

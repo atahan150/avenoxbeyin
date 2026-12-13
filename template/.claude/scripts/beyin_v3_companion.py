@@ -17,6 +17,8 @@ if _MODULE_DIR not in sys.path:
     sys.path.insert(0, _MODULE_DIR)
 
 import beyin_v3_timed as timed  # noqa: E402
+from beyin_v3 import MANUAL_READ  # noqa: E402
+from beyin_v3_projects import timed_read_options  # noqa: E402
 from beyin_v3_timed import one_line  # noqa: E402
 
 NAMES = ('Core.md', 'Soul.md', 'Kurallar.md', 'Last-Session.md', 'Threads.md', 'Journal.md')
@@ -1812,7 +1814,7 @@ def own_handoff_card(text, short, limit=OWN_CARD_LIMIT):
     return card + '\n'
 
 
-def compact_card_notice(store, session_id):
+def compact_card_notice(store, session_id, *, now=None, timed_project=MANUAL_READ):
     """(notice, card) with this session's own handoff card for a post-compaction SessionStart.
 
     The card comes from the same gated, source-verified snapshot the opening reads: a private,
@@ -1825,7 +1827,8 @@ def compact_card_notice(store, session_id):
     if target is None:
         return '', ''
     snapshot = store.source_snapshot(['Last-Session.md'], budget_chars=200000,
-                                     source_directory=target.relative_to(store.vault_root).as_posix())
+                                     source_directory=target.relative_to(store.vault_root).as_posix(),
+                                     **timed_read_options(now, timed_project))
     if not snapshot['records']:
         return '', ''
     record = snapshot['records'][0]
@@ -1834,7 +1837,8 @@ def compact_card_notice(store, session_id):
     if span is None:
         return '', ''
     card = own_handoff_card(record['text'], short)
-    return OWN_CARD_HEADER.format(source=record['source']) + card + '\n', span
+    source = one_line(record['source']) + timed.timed_label(record)
+    return OWN_CARD_HEADER.format(source=source) + card + '\n', span
 
 
 THREAD_FIELD = re.compile(
@@ -2095,7 +2099,7 @@ ROUTING_CARDS = tuple(dict.fromkeys(
     for name in ('INDEKS.md', 'İNDEKS.md', 'Indeks.md', 'İndeks.md', 'indeks.md') for form in ('NFC', 'NFD')))
 
 
-def knowledge_map(store, *, now=None):
+def knowledge_map(store, *, now=None, timed_project=MANUAL_READ):
     """The opening's knowledge map: knowledge/INDEKS.md when it is indexed, current and not
     private, else knowledge/index.md under the same gates; None when neither qualifies.
 
@@ -2109,7 +2113,8 @@ def knowledge_map(store, *, now=None):
     except OSError:
         cards = []
     records = store.source_snapshot([*cards, 'index.md'], source_directory='knowledge',
-                                    budget_chars=4000 * (1 + len(cards)), now=now)['records']
+                                    budget_chars=4000 * (1 + len(cards)),
+                                    **timed_read_options(now, timed_project))['records']
     return records[0] if records else None  # records keep the requested order: a card comes first
 
 
@@ -2128,7 +2133,7 @@ def receipt_header(session):
     return f'Receipt session={session}; now={now}; '
 
 
-def project_rule_record(store, rules_project, budget=200000, *, now=None):
+def project_rule_record(store, rules_project, budget=200000, *, now=None, timed_project=MANUAL_READ):
     """Return the first current rule source selected by the opening's existing precedence."""
     if rules_project and isinstance(rules_project, str) and rules_project.strip():
         proj_clean = rules_project.strip()
@@ -2169,7 +2174,7 @@ def project_rule_record(store, rules_project, budget=200000, *, now=None):
                             project_snapshot = store.source_snapshot(
                                 [p_name], source_directory=p_rel, budget_chars=budget,
                                 text_transform=lambda name, text: without_v2_window(text),
-                                now=now)
+                                **timed_read_options(now, timed_project))
                             for record in project_snapshot['records']:
                                 if record['text'].strip():
                                     return record
@@ -2179,7 +2184,7 @@ def project_rule_record(store, rules_project, budget=200000, *, now=None):
 
 
 def context(store, budget, session, harness, query='', receipt='', warning='', project=None, report=None,
-            rules_project=None, loaded=None, *, ambient_snapshot=True, now=None):
+            rules_project=None, loaded=None, *, ambient_snapshot=True, now=None, timed_project=MANUAL_READ):
     """Budget actual displayed text, not repeated JSON metadata; never cut a record header.
 
     A dict passed as report receives the Kurallar.md share (#374) and the retrieved
@@ -2190,6 +2195,7 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
     if not (isinstance(rules_project, str) and rules_project.strip()):
         rules_project = project
     now = timed.utc_now() if now is None else now
+    timed_read = timed_read_options(now, timed_project)
     target = directory(store.vault_root)
     hygiene_line = ''
     if target is not None:
@@ -2207,7 +2213,7 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
     snapshot = store.source_snapshot(NAMES, budget_chars=200000,
                                      source_directory=target.relative_to(store.vault_root).as_posix(),
                                      text_transform=lambda name, text: excerpt(name, text, project=rules_project),
-                                     now=now)
+                                     **timed_read)
     records = snapshot['records']
     notice = ''
     missing = snapshot['missing_sources']
@@ -2228,7 +2234,7 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
         return label
 
     sections = [(section_label(r), r['text'], Path(r['source']).name) for r in records]
-    project_record = project_rule_record(store, rules_project, now=now)
+    project_record = project_rule_record(store, rules_project, **timed_read)
     if project_record:
         sections.append((section_label(project_record), project_record['text'], 'Kurallar.md'))
     all_persons = person_sources(store.vault_root, target=target)
@@ -2240,7 +2246,7 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
             p_rel = p_file.relative_to(store.vault_root.resolve()).parent.as_posix()
             p_snapshot = store.source_snapshot(
                 [p_file.name], source_directory=p_rel, budget_chars=2000,
-                text_transform=lambda name, text: excerpt_person(text), now=now)
+                text_transform=lambda name, text: excerpt_person(text), **timed_read)
             for record in p_snapshot['records']:
                 # A person note is not a companion source: its lines never read as a label.
                 body = inert_labels(record['text']).strip()
@@ -2509,7 +2515,7 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
     text, rules, project_rules, opening_files = companion(available)
     extra = ''
     related_records = []
-    index = knowledge_map(store, now=now)
+    index = knowledge_map(store, **timed_read)
     shown_map = set()  # map sources retrieval must not repeat below
     if index:
         label = f'\n[Knowledge map: {one_line(index["source"])}{timed.timed_label(index)}]\n'
@@ -2535,16 +2541,16 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
     if query:
         retrieval_budget = min(remaining, retrieval_share) if companion_clipped else remaining
         ranked = store.context_for(harness, query, project=project, budget_chars=max(0, retrieval_budget - 100),
-                                   now=now)
+                                   **timed_read)
     elif remaining > 200:
         if ambient_snapshot and not companion_clipped:
             ranked = store.snapshot_context(project=project, budget_chars=min(1500, max(0, remaining - 100)),
-                                            now=now)
+                                            **timed_read)
         else:
             due_fn = getattr(store, 'due_tasks_context', None)
             if due_fn is not None:
                 ranked = due_fn(project=project, budget_chars=min(1500, max(0, remaining - 100)),
-                                now=now)
+                                **timed_read)
             else:
                 ranked = {'records': []}
     else:

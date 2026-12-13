@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unicodedata
 
+from beyin_v3 import MANUAL_READ
+
 try:
     from beyin_v3_preferences import read_settings_bytes
 except ImportError:  # a 3.25.1 beyin_v3_preferences.py beside this file (interrupted update, rollback)
@@ -468,6 +470,49 @@ def is_project_parent_folder(name: str, vault_root=None) -> bool:
     )
 
 
+def trusted_project(vault, payload: dict, harness: str) -> str | None:
+    """Resolve identity from the explicit payload or a configured vault folder."""
+    project = payload.get("project")
+    if isinstance(project, str) and project.strip():
+        return project
+
+    from beyin_v3_bridge import working_directory
+
+    current = working_directory(payload, harness)
+    try:
+        root = Path(vault).resolve(strict=True)
+        if current is None or not current.is_relative_to(root) or not current.is_dir():
+            return None
+        scopes = read_project_scopes(root)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+    if scopes is None:
+        return None
+
+    target = _scope_key(current.relative_to(root).as_posix())
+
+    def contains(folder):
+        return folder == target or target.startswith(folder + "/")
+
+    matches = [(folder, name) for folder, name in scopes.get("folders", ()) if contains(folder)]
+    if not matches:
+        return None
+    folder, name = matches[0]  # read_project_scopes orders the longest match first.
+    if len(matches) > 1 and len(matches[1][0]) == len(folder):
+        return None
+    if any(len(key) >= len(folder) and contains(key) for key in scopes.get("blocked", ())):
+        return None
+    return name
+
+
+def timed_read_options(now, timed_project):
+    """Leave the manual default to the store, including an engine loaded under another name."""
+    options = {"now": now}
+    if timed_project is not MANUAL_READ:
+        options["timed_project"] = timed_project
+    return options
+
+
 def resolve_active_project(vault, cwd):
     """Resolve the active project name from the current working directory.
     Matches .beyin-projects.json rules and standard/discovered project folders.
@@ -532,10 +577,11 @@ def resolve_active_project(vault, cwd):
     return None
 
 
-def _project_rule_triggers(store, query):
+def _project_rule_triggers(store, query, *, now=None, timed_project=MANUAL_READ):
     """Read opted-in triggers only from current, agent-visible Markdown rule records."""
     from beyin_v3 import _status_allowed
     from beyin_v3_recap import source_filter
+    timed_read = timed_read_options(now, timed_project)
     allowed = None
     superseded = None
     with store._connect() as db:
@@ -565,7 +611,7 @@ def _project_rule_triggers(store, query):
             if record['id'] in superseded:
                 continue
             snapshot = store.source_snapshot([path.name], source_directory=path.parent.as_posix(),
-                                             budget_chars=2048)
+                                             budget_chars=2048, **timed_read)
             if any(item['source'] == source for item in snapshot['records']):
                 matched.add(folder)
     return matched
@@ -577,7 +623,8 @@ def _query_mentions(key, query):
     return len(key) >= 3 and re.search(r'(?<![\w\-])' + re.escape(key) + r'(?![\w\-])', query)
 
 
-def resolve_project_from_query(vault, query, *, store=None, require_trigger=False):
+def resolve_project_from_query(vault, query, *, store=None, require_trigger=False,
+                               now=None, timed_project=MANUAL_READ):
     """Detect if the query explicitly mentions a known project scope from the vault.
     Returns the canonical project name if exactly one known project is mentioned,
     or None if ambiguous (multiple mentioned) or none mentioned.
@@ -594,7 +641,7 @@ def resolve_project_from_query(vault, query, *, store=None, require_trigger=Fals
     if store is not None:
         import sqlite3
         try:
-            trigger_folders = _project_rule_triggers(store, q_folded)
+            trigger_folders = _project_rule_triggers(store, q_folded, now=now, timed_project=timed_project)
         except (ValueError, OSError, sqlite3.Error):
             pass  # An unavailable index cannot disable explicit project-name matching.
     if require_trigger and not trigger_folders:

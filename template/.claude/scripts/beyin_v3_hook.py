@@ -27,6 +27,7 @@ if __name__ == "__main__" and sys.path and not getattr(sys.flags, "safe_path", F
         sys.path.append(_folder)
     del _guarded, _folder, _first
 import argparse
+from datetime import datetime, timezone
 import errno
 import hashlib
 import json
@@ -1997,6 +1998,11 @@ def main(*, grant_origin=None):
             query = "" if native_start else prompt_text(payload)
             project = payload.get('project')
             project = project if isinstance(project, str) and project.strip() else None
+            from beyin_v3_projects import trusted_project
+            now = time.time()
+            timed_now = datetime.fromtimestamp(now, timezone.utc)
+            timed_project = trusted_project(vault, payload, args.harness)
+            timed_read = dict(now=timed_now, timed_project=timed_project)
             session = hashlib.sha256(str(payload.get('session_id', 'unknown')).encode()).hexdigest()[:24]
             if pending:
                 warning = ('V3 source sync is still running; this context comes from the previous index. '
@@ -2115,7 +2121,7 @@ def main(*, grant_origin=None):
                 # through the opening's own gated snapshot and never costs the opening.
                 try:
                     from beyin_v3_companion import compact_card_notice
-                    own_notice, own_card = compact_card_notice(store, payload.get('session_id'))
+                    own_notice, own_card = compact_card_notice(store, payload.get('session_id'), **timed_read)
                     notice += own_notice
                 except Exception:
                     own_notice, own_card = '', ''
@@ -2133,7 +2139,7 @@ def main(*, grant_origin=None):
                         rules_project = None
                     if rules_project is None and query:
                         try:
-                            rules_project = resolve_project_from_query(vault, query, store=store)
+                            rules_project = resolve_project_from_query(vault, query, store=store, **timed_read)
                         except Exception:
                             rules_project = None
                 # Local import syntax cannot prove client delivery. Keep the normal
@@ -2145,7 +2151,8 @@ def main(*, grant_origin=None):
                     report = {}
                     rendered = companion_context(store, max(0, budget - len(notice)), session, args.harness,
                                                  query, receipt, warning, project=project, report=report,
-                                                 rules_project=rules_project, ambient_snapshot=not native_start)
+                                                 rules_project=rules_project, ambient_snapshot=not native_start,
+                                                 **timed_read)
                     return rendered, report.get('related_records', [])
 
                 text, usage_records = render_opening(limit)
@@ -2195,11 +2202,14 @@ def main(*, grant_origin=None):
                     from beyin_v3_companion import clip, project_rule_record
                     from beyin_v3_projects import resolve_active_project, resolve_project_from_query
                     try:
-                        triggered = resolve_project_from_query(vault, query, store=store, require_trigger=True)
+                        triggered = resolve_project_from_query(vault, query, store=store, require_trigger=True,
+                                                               **timed_read)
                         if triggered and resolve_active_project(vault, working_directory(payload, args.harness)) in (None, triggered):
-                            rule = project_rule_record(store, triggered)
+                            rule = project_rule_record(store, triggered, **timed_read)
                             if rule:
-                                label = f"Project rules [{rule['source']}]\n"
+                                from beyin_v3_timed import one_line, timed_label
+                                source = one_line(rule['source']) + timed_label(rule)
+                                label = f"Project rules [{source}]\n"
                                 room = min(limit // 3, limit - len(notice)) - len(label) - 1
                                 if room > 0:
                                     notice += label + clip(rule['text'], room) + '\n'
@@ -2211,7 +2221,8 @@ def main(*, grant_origin=None):
                 context, inherited = {"records": []}, False
                 try:
                     context, inherited = resolve(store, args.harness, topic_session, query, context,
-                                                 budget_chars=limit, project=project)
+                                                 budget_chars=limit, project=project, now=now,
+                                                 timed_now=timed_now, timed_project=timed_project)
                 except (ValueError, OSError):
                     pass  # Optional local continuity cannot break basic retrieval.
                 # A known directory change can veto a scoped continuation.
@@ -2249,7 +2260,7 @@ def main(*, grant_origin=None):
                     if not skip_search:
                         try:
                             context = store.context_for(args.harness, query, project=project,
-                                                        budget_chars=limit, strict=True)
+                                                        budget_chars=limit, strict=True, **timed_read)
                         except (ValueError, OSError):
                             pass
                 # Vague continuations use current local references, not remote transcripts.
@@ -2260,7 +2271,7 @@ def main(*, grant_origin=None):
                         try:
                             from beyin_v3_jev import auto_context
                             context = auto_context(store, args.harness, query, context, budget_chars=limit,
-                                                   timeout_cap=min(2.0, remaining), project=project)
+                                                   timeout_cap=min(2.0, remaining), project=project, **timed_read)
                         except Exception:
                             pass  # an advisor failure must never cost the local context
                 # Opt-in abstention (#909): matches that hold too few of the prompt's terms are
@@ -2351,7 +2362,7 @@ def main(*, grant_origin=None):
                         anchored = delivered
                     remember(store, args.harness, topic_session, query,
                              anchored,
-                             inherited=inherited)
+                             inherited=inherited, now=now)
                 except (ValueError, OSError):
                     pass
                 if not usage_records and not receipt_only and not abstained:
