@@ -2071,7 +2071,8 @@ class SyncEngine:
             'for other Markdown files use note-edit with expected_sha256: null and content'
         )
 
-    def note_create(self, source, text, metadata=None, idempotency_key=None, evidence_refs=None):
+    def note_create(self, source, text, metadata=None, idempotency_key=None, evidence_refs=None, *,
+                    until_today=False, now=None):
         if _MODULE_DIR not in sys.path:
             sys.path.insert(0, _MODULE_DIR)
         if not isinstance(text, str) or not text.strip() or (metadata is not None and not isinstance(metadata, dict)):
@@ -2124,16 +2125,26 @@ class SyncEngine:
         # Refused before the note lock and any journal: an invalid timed contract writes nothing.
         if 'until_today' in metadata:
             raise ValueError('until_today is a command-line flag (--until-today)')
+        if until_today and 'preference_until' in metadata:
+            raise ValueError('--until-today cannot be combined with preference_until')
+
         from beyin_v3 import check_timed_write
+        from beyin_v3_notes import (_idempotency_path, _journal_idempotency, _replay_idempotency,
+                                    _request_digest, _seal_idempotency)
+        request = {'operation': 'note-create', 'source': source, 'text': text, 'metadata': metadata}
+        fingerprint = None
+        if until_today:
+            # Bind the key to the flag. The clock-derived value may differ on a retry.
+            from beyin_v3_timed import next_local_day_start, utc_now
+            fingerprint = _request_digest(dict(request, until_today=True))
+            metadata['preference_until'] = next_local_day_start(now if now is not None else utc_now())
         check_timed_write(dict(metadata, source=source, supersedes=supersedes))
         if metadata.get('kind') == 'task':
             raise ValueError('use task-create for new tasks')
         if metadata.get('generated') or metadata.get('kind') == 'receipt':
             raise ValueError('managed note kinds require their dedicated command')
-        from beyin_v3_notes import (_idempotency_path, _journal_idempotency, _replay_idempotency,
-                                    _request_digest, _seal_idempotency)
-        fingerprint = _request_digest({'operation': 'note-create', 'source': source,
-                                       'text': text, 'metadata': metadata})
+        if fingerprint is None:
+            fingerprint = _request_digest(request)
         text, redacted = self._protect(text)
         metadata, meta_redacted = self._protect_metadata(metadata)
         redacted += meta_redacted
@@ -2150,6 +2161,8 @@ class SyncEngine:
             path = self._check_note_create_path(source)
             idempotency_file = None
             journal = {'status': 'succeeded', 'source': source, 'sha256': _hash(intended)}
+            if 'preference_until' in metadata:
+                journal['preference_until'] = metadata['preference_until']
             if idempotency_key is not None:
                 idempotency_file = _idempotency_path(folder, idempotency_key)
                 replay = _replay_idempotency(self, idempotency_file, source, fingerprint, path, refs)
@@ -2181,6 +2194,8 @@ class SyncEngine:
                                'warnings': warnings, 'conflicts': result['conflicts'],
                                'source_sync': {'status': result['status'], 'warnings': warnings,
                                                'conflicts': result['conflicts']}}
+            if 'preference_until' in journal:
+                created_details['preference_until'] = journal['preference_until']
             if withheld:
                 created_details['source_sync']['privacy_frontmatter_count'] = withheld
             if idempotency_file:

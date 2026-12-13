@@ -5,8 +5,11 @@ fixed strings; the offending raw value is never part of any message.
 """
 from __future__ import annotations
 
+import calendar
 from datetime import datetime, timedelta, timezone
+from math import floor
 import re
+import time
 import unicodedata
 
 UNTIL_KEY = "preference_until"
@@ -28,6 +31,39 @@ _INSTANT = re.compile(
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def next_local_day_start(now: datetime) -> str:
+    """Return the first instant of the next local date as an exact timestamp.
+
+    A forward minute scan handles a skipped or repeated midnight. A clock rollback
+    can make the local date non-monotonic. Offsets with seconds are written in UTC.
+    """
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    try:
+        ts = floor(now.timestamp())
+        today = time.localtime(ts)[:3]
+        first = ts - ts % 60 + 60
+        for moment in range(first, first + 50 * 3600 + 1, 60):
+            local = time.localtime(moment)
+            if local[:3] <= today:
+                continue
+            # An offset with seconds can put the boundary between UTC minute ticks.
+            for second in range(max(ts + 1, moment - 59), moment):
+                earlier = time.localtime(second)
+                if earlier[:3] > today:
+                    moment, local = second, earlier
+                    break
+            offset = getattr(local, "tm_gmtoff", None)
+            if offset is None:
+                offset = calendar.timegm(local) - moment
+            zone = timezone(timedelta(seconds=offset)) if offset % 60 == 0 and offset else timezone.utc
+            result = datetime.fromtimestamp(moment, zone).isoformat(timespec="seconds")
+            return result.replace("+00:00", "Z") if zone is timezone.utc else result
+    except (OverflowError, OSError) as error:  # beyond the platform's time range
+        raise ValueError("no local day start available") from error
+    raise ValueError("no local day start within 50 hours")
 
 
 def parse_instant(value: object) -> datetime | None:

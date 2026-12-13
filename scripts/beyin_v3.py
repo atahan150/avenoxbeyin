@@ -2146,6 +2146,8 @@ def parser(note_namespace=None, is_json=False, embedded=True):
     ingest.add_argument("--file", default="-", help="JSON input path, or - for stdin")
     note = sub.add_parser("note-create", help="Create a semantic Markdown source without overwriting")
     note.add_argument("--file", default="-", help="JSON {source, text, metadata}")
+    note.add_argument("--until-today", action="store_true",
+                      help="Set preference_until to the start of the next local day")
     note.add_argument("--idempotency-key", help="Optional retry key (1-128 of A-Z a-z 0-9 _ -), bound to this exact request")
     note.add_argument("--evidence-ref", action="append", dest="evidence_refs", help="Existing vault source path backing the note; repeatable")
     note_read = sub.add_parser("note-read", help="Read a human Markdown source and its byte SHA-256")
@@ -3701,6 +3703,8 @@ def main(argv=None, return_result=False, outside_check=True):
             result = sync.note_edit(note_request(args.file, args, request_json))
         elif args.command == "note-create":
             payload = note_request(args.file, args, request_json)
+            if "until_today" in payload:
+                raise ValueError("until_today is a command-line flag (--until-today)")
             source = payload.get("source")
             if not isinstance(source, str) or not source.strip():
                 raise ValueError("note-create requires 'source' (string path)")
@@ -3710,7 +3714,8 @@ def main(argv=None, return_result=False, outside_check=True):
                 raise ValueError("note-create 'metadata' must be a JSON object")
             result = sync.note_create(source, body, metadata,
                                       idempotency_key=payload.get("idempotency_key"),
-                                      evidence_refs=payload.get("evidence_refs"))
+                                      evidence_refs=payload.get("evidence_refs"),
+                                      until_today=args.until_today)
         elif args.command == "homepage-create":
             _ensure_scripts_path()
             from beyin_v3_homepages import create
