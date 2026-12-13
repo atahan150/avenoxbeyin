@@ -2350,7 +2350,8 @@ def main(*, grant_origin=None):
                 usage_records = delivered.get("records", [])
                 if dedupe_enabled and (usage_records or receipt_only):
                     dedupe_records = usage_records
-                    forget_ids = [r["id"] for r in getattr(delivered, "replaced", {}).values()]
+                    overrides = getattr(delivered, "overrides", {})
+                    forget_ids = [overrides[r["id"]] for r in usage_records if r["id"] in overrides]
                     dedupe_receipt = suffix
                 try:
                     # Records held back as already delivered this session still anchor the topic (#363).

@@ -325,6 +325,33 @@ class OverrideTest(Vault):
         self.assertNotIn('k', dedupe._read_ledger(ledger)[0])
         self.assertEqual(self.prompt(session, AFTER), ['k'])
 
+    def test_override_from_another_query_restores_target_in_same_session(self):
+        self.note('Companion/Core.md', '# Kimlik\n\nSentetik yoldaş.')
+        self.note('Companion/Kurallar.md', '# Kurallar\n\n- Sentetik kaynakları kullan.')
+        self.temporary('t2', T2)
+        ranked = self.strict('turuncu', now=BEFORE)
+        self.assertEqual(self.ids(ranked), ['t2'])
+        self.assertEqual(ranked.overrides, {'t2': 'k'})
+        self.assertEqual(ranked.replaced, {})
+
+        dedupe.save_settings(self.state, True)
+        for opening in (False, True):
+            with self.subTest(opening=opening):
+                session = f'synthetic-cross-query-{opening}'
+                ledger = dedupe._session_file(self.state, 'claude', session)
+                self.assertEqual(self.prompt(session, BEFORE - timedelta(seconds=1), 'mavi'), ['k'])
+                self.assertIn('k', dedupe._read_ledger(ledger)[0])
+                if opening:
+                    with mock.patch.object(companion, 'relevant', return_value=True):
+                        text = self.hook_text(session, BEFORE, 'turuncu')
+                    self.assertIn(f'[Related source: {T2} | until {FUTURE} | scope global]', text)
+                    self.assertNotIn(TARGET, text)
+                else:
+                    self.assertEqual(self.prompt(session, BEFORE, 'turuncu'), ['t2'])
+                active_ledger = dedupe._read_ledger(ledger)[0]
+                self.assertEqual(self.prompt(session, AFTER, 'mavi'), ['k'])
+                self.assertNotIn('k', active_ledger)
+
     def test_filtering_a_duplicate_keeps_scores_and_fallback(self):
         self.temporary(facts=LARGE_FACTS)
         self.note('p/seen.md', 'Marti tema için eski bir örnek.', id='seen')
@@ -353,16 +380,16 @@ class OverrideTest(Vault):
             dedupe.record_delivered(self.state, 'claude', session, [], forget_ids=['k'])
         self.assertEqual(dedupe.filter_novel(self.state, 'claude', session, [record]), ([record], []))
 
-    def prompt(self, session, now):
-        text = self.hook_text(session, now)
+    def prompt(self, session, now, query=QUERY):
+        text = self.hook_text(session, now, query)
         if not text:
             return []
         envelope, _ = json.JSONDecoder().raw_decode(text[text.index('{'):])
         return self.ids(envelope)
 
-    def hook_text(self, session, now):
+    def hook_text(self, session, now, query=QUERY):
         payload = json.dumps(dict(hook_event_name='UserPromptSubmit', session_id=session,
-                                  cwd=str(self.vault), prompt=QUERY))
+                                  cwd=str(self.vault), prompt=query))
         argv = ['hook', '--vault', str(self.vault), '--state', str(self.state), '--harness', 'claude']
         with (
             mock.patch.dict('os.environ', {'BEYIN_V3_NO_SPAWN': '1'}),

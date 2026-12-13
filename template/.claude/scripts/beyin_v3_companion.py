@@ -2567,6 +2567,7 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
     retrieval_used = 0
     retrieval_cap = retrieval_share if companion_clipped else remaining
     uncut = getattr(ranked, 'sources', ())  # retrieval's copies before it cut a record to its share
+    overrides = getattr(ranked, 'overrides', {})
     replaced = getattr(ranked, 'replaced', {})
     related_forget_ids = []
     for record in ranked.get('records', []):
@@ -2585,8 +2586,8 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
             extra += addition
             related_records.append(candidate)
             retrieval_used += len(addition)
-            if fallback is not None and candidate is record:
-                related_forget_ids.append(fallback['id'])
+            if candidate['id'] in overrides:
+                related_forget_ids.append(overrides[candidate['id']])
             break
     # The receipt comes with its whole header, which names the source and calls it a historical
     # claim (#147), plus some body; a narrower room goes back to the companion sources instead.
