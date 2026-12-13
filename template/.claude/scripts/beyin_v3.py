@@ -42,6 +42,9 @@ if _MODULE_DIR not in sys.path:
 
 import beyin_v3_timed as _timed  # noqa: E402  (stdlib-only; bound now, while the folder is importable)
 
+# Manual reads filter by time alone. None is the automatic project's unscoped case.
+MANUAL_READ = object()
+
 # Frontmatter keys other tools write instead of updated_at, in precedence order.
 RECENCY_ALIASES = ("updated", "modified", "last_modified", "date_modified")
 
@@ -1041,6 +1044,7 @@ def read_project_scopes(vault_root):
 # record_scope result for a folder named only by a skipped scope entry: equal to no project
 # and never None, so it can neither join a project nor the shared scope.
 BLOCKED_SCOPE = object()
+_UNREAD_SCOPES = object()
 
 
 def record_scope(record, scopes):
@@ -1059,6 +1063,38 @@ def record_scope(record, scopes):
         if source.startswith(folder + "/"):
             return name if len(folder) > blocked else BLOCKED_SCOPE
     return BLOCKED_SCOPE if blocked >= 0 else None
+
+
+class _TimedRead:
+    """The instant and lazily loaded project scopes for one timed-preference read."""
+
+    def __init__(self, vault_root, now, project):
+        self.vault_root = vault_root
+        self.now = _timed.utc_now() if now is None else now
+        self.project = project
+        self.scopes = _UNREAD_SCOPES
+
+    def project_scopes(self):
+        if self.scopes is _UNREAD_SCOPES:
+            try:
+                self.scopes = read_project_scopes(self.vault_root)
+            except ValueError:
+                if self.project is MANUAL_READ:
+                    raise
+                self.scopes = BLOCKED_SCOPE
+        return self.scopes
+
+    def allows(self, record):
+        state = _timed.timed_state(record, self.now)
+        if state in ("expired", "invalid"):
+            return False
+        if state != "active" or self.project is MANUAL_READ:
+            return True
+        scopes = self.project_scopes()
+        if scopes is BLOCKED_SCOPE:
+            return False
+        scope = record.get("project") if scopes is None else record_scope(record, scopes)
+        return scope is not BLOCKED_SCOPE and (scope is None or scope == self.project)
 
 
 def workspace_read_grant(record, project, scopes):
@@ -2089,6 +2125,12 @@ class MemoryStore:
 
     def context_for(self, harness, query, **kwargs):
         if kwargs.get("strict") is True and self.STRICT_PASSAGES and not kwargs.get("list_mode"):
+            if kwargs.get("now") is None:
+                kwargs["now"] = _timed.utc_now()  # reuse this instant if passage retrieval falls back
+            timed_project = kwargs.get("timed_project", MANUAL_READ)
+            if timed_project is not MANUAL_READ:
+                # Share the lazy scope lookup with the note-level fallback.
+                kwargs["timed_project"] = _TimedRead(self.vault_root, kwargs["now"], timed_project)
             try:
                 if _MODULE_DIR not in sys.path:
                     sys.path.insert(0, _MODULE_DIR)
@@ -2331,13 +2373,16 @@ class MemoryStore:
             db.execute("INSERT OR IGNORE INTO receipts VALUES (?,?)", (event_id, payload))
         return dict(event, id=event_id, status="succeeded")
 
-    def retrieve(self, query, project=None, audience="internal", statuses=None, limit=5, budget_chars=8000, strict=False, today=None, explicit=False, share="top", list_mode=False, also=None, near_name=False, term_dictionary=False):
+    def retrieve(self, query, project=None, audience="internal", statuses=None, limit=5,
+                 budget_chars=8000, strict=False, today=None, explicit=False, share="top", list_mode=False,
+                 also=None, near_name=False, term_dictionary=False, *, now=None, timed_project=MANUAL_READ):
         # explicit=True is the `beyin.py context` command: see the unscoped explicit rules below.
         return self._retrieve(query, project, audience, statuses, limit, budget_chars, strict=strict, today=today,
                               explicit=explicit, share=share, list_mode=list_mode, also=also, near_name=near_name,
-                              term_dictionary=term_dictionary)
+                              term_dictionary=term_dictionary, now=now, timed_project=timed_project)
 
-    def candidates(self, query, project=None, audience="internal", statuses=None, limit=32, strict=False, today=None):
+    def candidates(self, query, project=None, audience="internal", statuses=None, limit=32,
+                   strict=False, today=None, *, now=None, timed_project=MANUAL_READ, timed_gate=True):
         """Bounded eligible candidates before any final context packing.
 
         Callers must build separately bounded provider cards and pack final output.
@@ -2346,15 +2391,20 @@ class MemoryStore:
         if type(limit) is not int or not 0 <= limit <= 128:
             raise ValueError("candidate limit must be 0..128")
         return self._retrieve(query, project, audience, statuses, limit, 0,
-                              strict=strict, candidate_only=True, today=today)
+                              strict=strict, candidate_only=True, today=today, now=now,
+                              timed_project=timed_project, timed_gate=timed_gate)
 
-    def snapshot_context(self, audience="internal", budget_chars=6000, limit=5, project=None, today=None):
+    def snapshot_context(self, audience="internal", budget_chars=6000, limit=5, project=None,
+                         today=None, *, now=None, timed_project=MANUAL_READ):
         """Explicit bounded current-state snapshot; normal empty queries abstain."""
         return self._retrieve("", project=project, audience=audience, statuses=("active", "waiting", "inbox"),
-                              limit=limit, budget_chars=budget_chars, snapshot=True, today=today)
+                              limit=limit, budget_chars=budget_chars, snapshot=True, today=today,
+                              now=now, timed_project=timed_project)
 
-    def due_tasks_context(self, audience="internal", budget_chars=1500, limit=5, project=None, today=None):
+    def due_tasks_context(self, audience="internal", budget_chars=1500, limit=5, project=None,
+                          today=None, *, now=None, timed_project=MANUAL_READ):
         """Bounded due task snapshot when ambient snapshot is skipped."""
+        now = _timed.utc_now() if now is None else now
         if audience not in ("public", "internal", "private"):
             raise ValueError("invalid audience")
         today_iso = str(today)[:10] if today else date.today().isoformat()
@@ -2368,12 +2418,14 @@ class MemoryStore:
         if not records:
             return pack_context([], limit, budget_chars)
         superseded = self._superseded_ids()
-        eligible, stale_count = self._eligible(audience=audience, project=project, records=records)
+        eligible, stale_count = self._eligible(audience=audience, project=project, records=records,
+                                              now=now, timed_project=timed_project)
         due_records = [r for r in eligible if r["id"] not in superseded]
         due_records.sort(key=lambda r: (str(r.get("due_at", ""))[:10], r.get("id", "")))
         return pack_context(due_records, limit, budget_chars, stale_count)
 
-    def source_snapshot(self, source_names, audience="internal", budget_chars=3000, source_directory=None, text_transform=None):
+    def source_snapshot(self, source_names, audience="internal", budget_chars=3000, source_directory=None,
+                        text_transform=None, *, now=None, timed_project=MANUAL_READ):
         """Return a bounded, source-verified continuity set in requested order."""
         if (not isinstance(source_names, (list, tuple)) or
                 not all(isinstance(name, str) and name and "/" not in name and "\\" not in name
@@ -2382,6 +2434,7 @@ class MemoryStore:
             raise ValueError("invalid source snapshot request")
         if audience not in ("public", "internal", "private"):
             raise ValueError("invalid audience")
+        timed_read = _TimedRead(self.vault_root, now, timed_project)
         allowed = {"public"} if audience == "public" else {"public", "internal"} if audience == "internal" else {"public", "internal", "private"}
         # Decode only rows that can match; the full Python gates below still decide.
         # Markdown-owned records: sync writes markdown_sources(id, source) in the same
@@ -2412,6 +2465,8 @@ class MemoryStore:
             if sensitive_source(record.get("source")):
                 continue
             if effective_visibility(record) not in allowed or _untrusted(record) or _rejected_inference(record):
+                continue
+            if not timed_read.allows(record):
                 continue
             source = record.get("source", "")
             if source_directory is not None and Path(source).parent.as_posix() != source_directory:
@@ -2739,15 +2794,16 @@ class MemoryStore:
         from beyin_v3_homepages import project_records
         return project_records(self, records, self._records() if available is None else available)
 
-    def _eligible(self, audience="internal", project=None, rejected_only=False, records=None, max_read=None):
+    def _eligible(self, audience="internal", project=None, rejected_only=False, records=None,
+                  max_read=None, *, now=None, timed_project=MANUAL_READ, timed_gate=True):
         """Visibility, trust, project and source-freshness gates shared by every retrieval path.
 
-        rejected_only inverts the rejection gate alone, for rejected_matches: the same
-        scope applies to history that is looked up but never delivered. records lets a
+        rejected_only selects rejected matches without applying the timed gate: the same
+        explicit scope applies to history that is looked up but never delivered. records lets a
         caller narrow the returned set. Homepage dependencies are resolved against
         the full index, never just that subset. Ordinary subsets need no table scan.
-        max_read bounds the bytes the freshness gate reads in total; past it the gate
-        raises ReadBudgetExceeded instead of returning a partial answer.
+        The web views opt out of the timed gate. max_read bounds the bytes the freshness
+        gate reads in total. Past it, the gate raises ReadBudgetExceeded.
         """
         if audience not in ("public", "internal", "private"):
             raise ValueError("invalid audience")
@@ -2757,8 +2813,13 @@ class MemoryStore:
         else:
             records = self._homepage_policy(records)
         allowed = {"public"} if audience == "public" else {"public", "internal"} if audience == "internal" else {"public", "internal", "private"}
-        # Read only for an explicit project: the per-turn hook path passes none.
-        scopes = read_project_scopes(self.vault_root) if project is not None else None
+        timed_read = None
+        if timed_gate and not rejected_only:
+            timed_read = (timed_project if isinstance(timed_project, _TimedRead)
+                          else _TimedRead(self.vault_root, now, timed_project))
+        scopes = None
+        if project is not None:
+            scopes = timed_read.project_scopes() if timed_read else read_project_scopes(self.vault_root)
         eligible = []
         stale_count = 0
         remaining = max_read
@@ -2768,8 +2829,14 @@ class MemoryStore:
                 continue
             if effective_visibility(record) not in allowed or _untrusted(record) or _rejected_inference(record) != rejected_only:
                 continue
+            if timed_read is not None and not timed_read.allows(record):
+                continue
             if project is not None:
-                if scopes is None:
+                if scopes is BLOCKED_SCOPE:
+                    # A broken map can grant no folder or workspace membership.
+                    if record.get("project") != project:
+                        continue
+                elif scopes is None:
                     if record.get("project") != project and not workspace_read_grant(record, project, scopes):
                         continue
                 else:
@@ -2810,7 +2877,12 @@ class MemoryStore:
             return set()
         return resolve_supersedes(records)[0]
 
-    def _retrieve(self, query, project=None, audience="internal", statuses=None, limit=5, budget_chars=8000, snapshot=False, strict=False, candidate_only=False, today=None, explicit=False, share="top", list_mode=False, also=None, near_name=False, term_dictionary=False):
+    def _retrieve(self, query, project=None, audience="internal", statuses=None, limit=5,
+                  budget_chars=8000, snapshot=False, strict=False, candidate_only=False, today=None,
+                  explicit=False, share="top", list_mode=False, also=None, near_name=False, term_dictionary=False,
+                  *, now=None, timed_project=MANUAL_READ, timed_gate=True):
+        if timed_gate and now is None:
+            now = _timed.utc_now()
         if audience not in ("public", "internal", "private"):
             raise ValueError("invalid audience")
         if (not isinstance(query, str) or type(limit) is not int or limit < 0
@@ -2824,7 +2896,8 @@ class MemoryStore:
         if term_dictionary and (type(term_dictionary) is not bool or not explicit or strict or snapshot):
             raise ValueError("term_dictionary requires explicit non-strict local context")
         records = self._records()
-        eligible, stale_count = self._eligible(audience, project, records=records)
+        eligible, stale_count = self._eligible(audience, project, records=records, now=now,
+                                              timed_project=timed_project, timed_gate=timed_gate)
         superseded = self._superseded_ids(records)
         allowed_statuses = _allowed_statuses(statuses)
         if strict:

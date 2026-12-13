@@ -272,7 +272,7 @@ class Core:
         record = self._row(store, ident) if isinstance(ident, str) else None
         if not record or record.get('kind') != 'task':
             return None
-        eligible, _ = store._eligible('internal', records=[record])
+        eligible, _ = store._eligible('internal', records=[record], timed_gate=False)
         return eligible[0] if eligible and record['id'] not in store._superseded_ids() else None
 
     def tasks(self):
@@ -280,7 +280,7 @@ class Core:
         records = store._records()
         superseded = store._superseded_ids(records)
         tasks = [record for record in records if record.get('kind') == 'task' and record['id'] not in superseded]
-        eligible, stale = store._eligible('internal', records=tasks)
+        eligible, stale = store._eligible('internal', records=tasks, timed_gate=False)
         from beyin_v3 import _is_closed_task, _status_word
         order = {status: index for index, status in enumerate(self.statuses)}
         # Cut closed tasks before open ones, including open tasks with a custom status.
@@ -296,7 +296,7 @@ class Core:
         query = _line(query, 200)
         if len(query) < 2:
             return {'sonuclar': []}
-        found = self.store().candidates(query, audience='internal', limit=SEARCH_LIMIT)
+        found = self.store().candidates(query, audience='internal', limit=SEARCH_LIMIT, timed_gate=False)
         return {'sonuclar': [{'id': r['id'], 'baslik': _title(r), 'kaynak': r.get('source'),
                               'tur': _text(r.get('kind')), 'durum': _text(r.get('status')),
                               'ozet': _snippet(r.get('text'), query)} for r in found]}
@@ -304,7 +304,7 @@ class Core:
     def record(self, ident):
         store = self.store()
         record = self._row(store, ident) if isinstance(ident, str) and ident else None
-        eligible, _ = store._eligible('internal', records=[record]) if record else ([], 0)
+        eligible, _ = store._eligible('internal', records=[record], timed_gate=False) if record else ([], 0)
         if not eligible or record['id'] in store._superseded_ids():
             raise WebError(404, 'Kayıt bulunamadı ya da bu görünümde gösterilmiyor')
         text = str(eligible[0].get('text') or '')
@@ -334,7 +334,7 @@ class Core:
         store = self.store()
         records = store._records()
         superseded = store._superseded_ids(records)
-        eligible, _ = store._eligible('internal', records=records)
+        eligible, _ = store._eligible('internal', records=records, timed_gate=False)
         eligible = [record for record in eligible if record['id'] not in superseded]
         by_source = {record['source']: record['id'] for record in eligible if record.get('source')}
 

@@ -31,7 +31,7 @@ import time
 import unicodedata
 
 from beyin_v3 import (
-    HARNESSES, MIN_CONTEXT_TEXT, STOPWORDS, _allowed_statuses, _fold, _json,
+    HARNESSES, MANUAL_READ, MIN_CONTEXT_TEXT, STOPWORDS, _allowed_statuses, _fold, _json,
     _name_match_score, _query_compounds, _query_roots, _status_allowed,
     _strict_terms, _tokens, pack_context, pack_widened,
 )
@@ -946,7 +946,7 @@ def _named_request(index, candidates, query, terms, ignored, floor, adjustments)
 
 
 def context_for(store, harness, query, project=None, audience="internal", statuses=None, limit=5,
-                budget_chars=8000, strict=True, today=None):
+                budget_chars=8000, strict=True, today=None, *, now=None, timed_project=MANUAL_READ):
     """Strict per-turn context from passages. Same result shape as MemoryStore.retrieve."""
     if harness not in HARNESSES:
         raise ValueError("unsupported harness")
@@ -960,7 +960,8 @@ def context_for(store, harness, query, project=None, audience="internal", status
         statuses = [statuses]
     config = settings(store.state_dir)
     records = store._records()
-    eligible, stale_count = store._eligible(audience, project, records=records)
+    eligible, stale_count = store._eligible(audience, project, records=records, now=now,
+                                            timed_project=timed_project)
     candidates = pool(store, eligible, statuses, config["exclude"], superseded=store._superseded_ids(records), strict_keep=config.get("strict_keep", ()))
     store._passage_index = None  # an earlier pass's index must not outlive a failed build
     # passages.json is derived data, written atomically and ignored when stale or unwritable. A read-only
