@@ -27,6 +27,21 @@ _INSTANT = re.compile(
     r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})"
     r"(?:\.([0-9]{1,6}))?(Z|([+-])([0-9]{2}):([0-9]{2}))"
 )
+_ONE_LINE = str.maketrans(dict.fromkeys('\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029', ' '))
+
+
+def one_line(text: str) -> str:
+    """Keep a value within a single line of a label."""
+    return text.translate(_ONE_LINE)
+
+
+def timed_label(record: dict) -> str:
+    """Return the complete expiry and scope suffix for a delivered preference."""
+    until = record.get(UNTIL_KEY)
+    scope = record.get("preference_scope")
+    if not scope or parse_instant(until) is None:
+        return ""
+    return f" | until {until} | scope {one_line(scope)}"
 
 
 def utc_now() -> datetime:

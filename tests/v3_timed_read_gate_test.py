@@ -189,9 +189,11 @@ class ReadGateTest(Vault):
             json.dumps({'folders': {'p': 'Marti'}}), encoding='utf-8')
         self.timed('t2', 'Marti sunumunda sarı tema kullan.', 'p/t2.md', UNTIL)
         with mock.patch.object(runtime, 'read_project_scopes', wraps=runtime.read_project_scopes) as read:
-            self.assertEqual(self.ids(self.store.retrieve(QUERY, now=BEFORE)), {'t', 't2', 'k'})
             self.assertEqual(self.ids(self.store.retrieve(QUERY, now=NOW, timed_project='Marti')), {'k'})
             read.assert_not_called()
+            self.assertEqual(self.ids(self.store.retrieve(QUERY, now=BEFORE)), {'t', 't2', 'k'})
+            read.assert_called_once_with(self.vault)  # explicit delivery labels need the scope too
+            read.reset_mock()
             self.assertEqual(self.ids(self.store.retrieve(QUERY, now=BEFORE, timed_project='Marti')),
                              {'t', 't2', 'k'})
             read.assert_called_once_with(self.vault)
@@ -211,7 +213,7 @@ class ReadGateTest(Vault):
                 for name, read in self.routes(now=BEFORE, timed_project='Marti').items():
                     with self.subTest(route=name):
                         self.assertEqual(self.ids(read()), {'k'})
-                self.assertEqual(self.ids(self.store.retrieve(QUERY, now=BEFORE)), {'t', 'k'})
+                self.assertEqual(self.ids(self.store.retrieve(QUERY, now=BEFORE)), {'k'})
         self.ingest('explicit', 'Marti sunumunda yeşil tema kullan.', 'p/explicit.md', project='Marti')
         with self.assertRaises(ValueError):
             self.store.retrieve(QUERY, now=BEFORE, project='Marti')
@@ -227,7 +229,7 @@ class ReadGateTest(Vault):
         except (OSError, NotImplementedError):
             return  # the malformed and blocked files above still exercise the closed gate
         self.assertEqual(self.ids(self.store.retrieve(QUERY, now=BEFORE, timed_project='Marti')), {'k', 'explicit'})
-        self.assertEqual(self.ids(self.store.retrieve(QUERY, now=BEFORE)), {'t', 'k', 'explicit'})
+        self.assertEqual(self.ids(self.store.retrieve(QUERY, now=BEFORE)), {'k', 'explicit'})
 
     def test_missing_scope_file_uses_record_project_and_keeps_global_preferences(self):
         self.timed('scoped', 'Marti sunumunda amber tema kullan.', 'p/scoped.md', UNTIL, project='Marti')

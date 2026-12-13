@@ -11,6 +11,14 @@ import stat
 import sys
 import unicodedata
 
+# The evaluator can load this module by path before the runtime sets up sibling imports.
+_MODULE_DIR = str(Path(__file__).resolve().parent)
+if _MODULE_DIR not in sys.path:
+    sys.path.insert(0, _MODULE_DIR)
+
+import beyin_v3_timed as timed  # noqa: E402
+from beyin_v3_timed import one_line  # noqa: E402
+
 NAMES = ('Core.md', 'Soul.md', 'Kurallar.md', 'Last-Session.md', 'Threads.md', 'Journal.md')
 IDENTITY = {'Core.md', 'Soul.md'}
 FLOORS = {'Kurallar.md': .4, 'Last-Session.md': .15, 'Threads.md': .12, 'Core.md': .08}
@@ -1610,7 +1618,6 @@ CLIP_MARKER = '\n[truncated: read source]\n'
 # summary or a file name must not print a line of that shape, or its text reads as a second,
 # product-labelled section (a forged rules section). str.splitlines() honours all of these
 # breaks; an invisible or blank lead or trail still reads as a bare label line.
-_BREAKS = '\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029'
 _BREAK_CLASS = r'\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029'
 # Characters a reader does not see, as a static class (no per-call Unicode scan): controls other
 # than the breaks, every format character (Cf, Unicode 16), the default-ignorable blocks
@@ -1649,7 +1656,6 @@ _LABEL_LINE = re.compile(
     rf'(?=[\[<](?!\[)[^{_BREAK_CLASS}]*\]{_LEAD}(?:[{_BREAK_CLASS}]|\Z)|'
     + '|'.join(_phrase_pattern(phrase) for phrase in _HEADER_LINES) + ')'
     r'.')
-_ONE_LINE = str.maketrans(dict.fromkeys(_BREAKS, ' '))
 
 
 def inert_labels(text):
@@ -1682,11 +1688,6 @@ def inert_retrieved(record, sources=()):
         if isinstance(original, str) and head in original and text not in original:
             return inert_labels(head) + _RETRIEVAL_CUT
     return inert_labels(text)
-
-
-def one_line(text):
-    """A value printed inside a one-line label (a source path, a person fact), never a new line."""
-    return text.translate(_ONE_LINE)
 
 
 def _omitted_section(total_chars, budget):
@@ -2094,7 +2095,7 @@ ROUTING_CARDS = tuple(dict.fromkeys(
     for name in ('INDEKS.md', 'İNDEKS.md', 'Indeks.md', 'İndeks.md', 'indeks.md') for form in ('NFC', 'NFD')))
 
 
-def knowledge_map(store):
+def knowledge_map(store, *, now=None):
     """The opening's knowledge map: knowledge/INDEKS.md when it is indexed, current and not
     private, else knowledge/index.md under the same gates; None when neither qualifies.
 
@@ -2108,7 +2109,7 @@ def knowledge_map(store):
     except OSError:
         cards = []
     records = store.source_snapshot([*cards, 'index.md'], source_directory='knowledge',
-                                    budget_chars=4000 * (1 + len(cards)))['records']
+                                    budget_chars=4000 * (1 + len(cards)), now=now)['records']
     return records[0] if records else None  # records keep the requested order: a card comes first
 
 
@@ -2127,7 +2128,7 @@ def receipt_header(session):
     return f'Receipt session={session}; now={now}; '
 
 
-def project_rule_record(store, rules_project, budget=200000):
+def project_rule_record(store, rules_project, budget=200000, *, now=None):
     """Return the first current rule source selected by the opening's existing precedence."""
     if rules_project and isinstance(rules_project, str) and rules_project.strip():
         proj_clean = rules_project.strip()
@@ -2167,7 +2168,8 @@ def project_rule_record(store, rules_project, budget=200000):
                             p_rel = candidate.relative_to(store.vault_root.resolve()).parent.as_posix()
                             project_snapshot = store.source_snapshot(
                                 [p_name], source_directory=p_rel, budget_chars=budget,
-                                text_transform=lambda name, text: without_v2_window(text))
+                                text_transform=lambda name, text: without_v2_window(text),
+                                now=now)
                             for record in project_snapshot['records']:
                                 if record['text'].strip():
                                     return record
@@ -2177,7 +2179,7 @@ def project_rule_record(store, rules_project, budget=200000):
 
 
 def context(store, budget, session, harness, query='', receipt='', warning='', project=None, report=None,
-            rules_project=None, loaded=None, *, ambient_snapshot=True):
+            rules_project=None, loaded=None, *, ambient_snapshot=True, now=None):
     """Budget actual displayed text, not repeated JSON metadata; never cut a record header.
 
     A dict passed as report receives the Kurallar.md share (#374) and the retrieved
@@ -2187,6 +2189,7 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
     do not establish client delivery, so every source keeps its normal gates and budget."""
     if not (isinstance(rules_project, str) and rules_project.strip()):
         rules_project = project
+    now = timed.utc_now() if now is None else now
     target = directory(store.vault_root)
     hygiene_line = ''
     if target is not None:
@@ -2203,7 +2206,8 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
         return clip(header + 'Multiple companion directories: read the user-selected identity sources.\n', budget)
     snapshot = store.source_snapshot(NAMES, budget_chars=200000,
                                      source_directory=target.relative_to(store.vault_root).as_posix(),
-                                     text_transform=lambda name, text: excerpt(name, text, project=rules_project))
+                                     text_transform=lambda name, text: excerpt(name, text, project=rules_project),
+                                     now=now)
     records = snapshot['records']
     notice = ''
     missing = snapshot['missing_sources']
@@ -2216,11 +2220,17 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
         notice += 'Missing/unavailable companion sources: ' + ', '.join(missing) + '.\n'
     if snapshot['stale_excluded']:
         notice += 'Changed companion sources excluded; read current files.\n'
-    sections = [(f'\n[{one_line(r["source"])}]\n', r['text'], Path(r['source']).name)
-                for r in records]
-    project_record = project_rule_record(store, rules_project)
+    section_sources = {}
+
+    def section_label(record):
+        label = f'\n[{one_line(record["source"])}{timed.timed_label(record)}]\n'
+        section_sources[label] = record['source']
+        return label
+
+    sections = [(section_label(r), r['text'], Path(r['source']).name) for r in records]
+    project_record = project_rule_record(store, rules_project, now=now)
     if project_record:
-        sections.append((f"\n[{one_line(project_record['source'])}]\n", project_record['text'], 'Kurallar.md'))
+        sections.append((section_label(project_record), project_record['text'], 'Kurallar.md'))
     all_persons = person_sources(store.vault_root, target=target)
     person_count = 0
     for p_file in all_persons:
@@ -2230,7 +2240,7 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
             p_rel = p_file.relative_to(store.vault_root.resolve()).parent.as_posix()
             p_snapshot = store.source_snapshot(
                 [p_file.name], source_directory=p_rel, budget_chars=2000,
-                text_transform=lambda name, text: excerpt_person(text))
+                text_transform=lambda name, text: excerpt_person(text), now=now)
             for record in p_snapshot['records']:
                 # A person note is not a companion source: its lines never read as a label.
                 body = inert_labels(record['text']).strip()
@@ -2245,7 +2255,7 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
                                 body = f'{body}\n[Bilgiler: {" · ".join(fact_items)}]'
                     except Exception:
                         pass
-                    sections.append((f"\n[{one_line(record['source'])}]\n", clip(body, 400), 'Kisi.md'))
+                    sections.append((section_label(record), clip(body, 400), 'Kisi.md'))
                     person_count += 1
         except (ValueError, OSError):
             pass
@@ -2261,7 +2271,9 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
     if fixed > budget:
         if report is not None:
             report['files'] = omitted_opening_files()
-        return clip(header + notice + 'Read companion files: ' + ', '.join(r['source'] for r in records), budget)
+        permanent_sources = [r['source'] for r in records if timed.UNTIL_KEY not in r]
+        fallback = 'Read companion files: ' + ', '.join(permanent_sources) if permanent_sources else ''
+        return clip(header + notice + fallback, budget)
     floors = dict(FLOORS)
     opened = {name for _, _, name in sections}
     if 'Soul.md' in opened and 'Core.md' not in opened:
@@ -2315,7 +2327,7 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
 
     def correction_counts(label):
         from beyin_v3_writelog import connect_log, source_key
-        source = label.strip()[1:-1]
+        source = section_sources[label]
         if source not in repeated_by_source:
             counts = {}
             try:
@@ -2452,7 +2464,7 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
                     rules = entry
                     rules_report = rules
                 else:
-                    entry['source'] = label.strip().strip('[]').strip()
+                    entry['source'] = section_sources[label]
                     project_rules.append(entry)
                     rules_report = entry
             if omitted:
@@ -2497,10 +2509,10 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
     text, rules, project_rules, opening_files = companion(available)
     extra = ''
     related_records = []
-    index = knowledge_map(store)
+    index = knowledge_map(store, now=now)
     shown_map = set()  # map sources retrieval must not repeat below
     if index:
-        label = f'\n[Knowledge map: {one_line(index["source"])}]\n'
+        label = f'\n[Knowledge map: {one_line(index["source"])}{timed.timed_label(index)}]\n'
         room = budget - len(text)
         allowance = min(600, room // 3)
         if not companion_clipped:
@@ -2522,24 +2534,22 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
     retrieval_share = max(0, budget - int(budget * .83) - len(extra))
     if query:
         retrieval_budget = min(remaining, retrieval_share) if companion_clipped else remaining
-        ranked = store.context_for(harness, query, project=project, budget_chars=max(0, retrieval_budget - 100))
+        ranked = store.context_for(harness, query, project=project, budget_chars=max(0, retrieval_budget - 100),
+                                   now=now)
     elif remaining > 200:
         if ambient_snapshot and not companion_clipped:
-            ranked = store.snapshot_context(project=project, budget_chars=min(1500, max(0, remaining - 100)))
+            ranked = store.snapshot_context(project=project, budget_chars=min(1500, max(0, remaining - 100)),
+                                            now=now)
         else:
             due_fn = getattr(store, 'due_tasks_context', None)
             if due_fn is not None:
-                ranked = due_fn(project=project, budget_chars=min(1500, max(0, remaining - 100)))
+                ranked = due_fn(project=project, budget_chars=min(1500, max(0, remaining - 100)),
+                                now=now)
             else:
                 ranked = {'records': []}
     else:
         ranked = {'records': []}
-    used = {r['source'] for r in records}
-    used |= shown_map
-    for label, _, _ in sections:
-        clean = label.strip()
-        if clean.startswith('[') and clean.endswith(']'):
-            used.add(clean[1:-1].strip())
+    used = set(section_sources.values()) | shown_map
     if not query:
         # The unqueried opening stays within the person notes shown above; a person note the
         # prompt itself matches is still retrieval's to show.
@@ -2554,7 +2564,7 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
     for record in ranked.get('records', []):
         if record['source'] in used:
             continue
-        label = f'\n[Related source: {one_line(record["source"])}]\n'
+        label = f'\n[Related source: {one_line(record["source"])}{timed.timed_label(record)}]\n'
         room = min(budget - len(text) - len(extra) - len(label), retrieval_cap - retrieval_used - len(label))
         if room > 40:
             addition = label + clip(inert_retrieved(record, uncut), room)
@@ -2620,7 +2630,8 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
 def opening_report(store, budget, receipt=''):
     """Read-only (#374, #916): Kurallar.md and per-file opening shares from a single render."""
     report = {}
-    rendered = context(store, budget, '0' * 24, 'claude', receipt=receipt, report=report)
+    now = timed.utc_now()
+    rendered = context(store, budget, '0' * 24, 'claude', receipt=receipt, report=report, now=now)
     rules = report.get('Kurallar.md')
     if rules is None:
         target = directory(store.vault_root)
@@ -2628,7 +2639,7 @@ def opening_report(store, budget, receipt=''):
             # Use the same privacy, trust and freshness gates; never infer rules from
             # other stale companions or read excluded content into the diagnostic.
             snapshot = store.source_snapshot(['Kurallar.md'], budget_chars=0,
-                                             source_directory=target.relative_to(store.vault_root).as_posix())
+                                             source_directory=target.relative_to(store.vault_root).as_posix(), now=now)
             if snapshot['stale_excluded']:
                 rules = {'stale': True}
     files = report.get('files') or {}
@@ -2813,6 +2824,7 @@ def project_rules_opening(store, budget, receipt='', max_projects=50, report=Non
     there are (total) and how many were measured (checked), so a cut is never silent."""
     results = []
     store = _SharedOpeningStore(store)
+    now = timed.utc_now()
     counted = {}
     candidates = _project_rule_candidates(store.vault_root, store.state_dir, max_projects=max_projects, report=counted)
     if report is not None:
@@ -2822,7 +2834,8 @@ def project_rules_opening(store, budget, receipt='', max_projects=50, report=Non
         measured = False
         for project_name in project_names:
             report = {}
-            context(store, budget, '0' * 24, 'claude', receipt=receipt, rules_project=project_name, report=report)
+            context(store, budget, '0' * 24, 'claude', receipt=receipt, rules_project=project_name,
+                    report=report, now=now)
             matched = next((item for item in (report.get('project_rules') or []) if item.get('source') == source), None)
             if matched is not None:
                 measured = True
@@ -2830,7 +2843,7 @@ def project_rules_opening(store, budget, receipt='', max_projects=50, report=Non
                     results.append(dict(matched, project=project_name, status='clipped'))
                     break
         if not measured:
-            snapshot = store.source_snapshot([p_name], budget_chars=0, source_directory=p_rel)
+            snapshot = store.source_snapshot([p_name], budget_chars=0, source_directory=p_rel, now=now)
             if snapshot['stale_excluded']:
                 results.append({'project': project_names[0], 'source': source, 'status': 'stale'})
     return results

@@ -42,7 +42,7 @@ if _MODULE_DIR not in sys.path:
 
 import beyin_v3_timed as _timed  # noqa: E402  (stdlib-only; bound now, while the folder is importable)
 
-# Manual reads filter by time alone. None is the automatic project's unscoped case.
+# Manual reads can inspect any resolved scope. None is the unscoped automatic case.
 MANUAL_READ = object()
 
 # Frontmatter keys other tools write instead of updated_at, in precedence order.
@@ -1081,6 +1081,20 @@ def record_scope(record, scopes):
     return BLOCKED_SCOPE if blocked >= 0 else None
 
 
+def preference_scope_value(record: dict, scopes: dict | None) -> str | None:
+    """Resolve the display scope without allowing a project name to break a label."""
+    if scopes is BLOCKED_SCOPE:
+        return None
+    project = record_scope(record, scopes if scopes is not None else {"folders": ()})
+    if project is BLOCKED_SCOPE:
+        return None
+    if project is None:
+        return "global"
+    if any(ch in "[]\u2028\u2029" or unicodedata.category(ch).startswith("C") for ch in project):
+        return None
+    return "project:" + project
+
+
 class _TimedRead:
     """The instant and lazily loaded project scopes for one timed-preference read."""
 
@@ -1100,17 +1114,25 @@ class _TimedRead:
                 self.scopes = BLOCKED_SCOPE
         return self.scopes
 
-    def allows(self, record):
+    def scoped_record(self, record):
+        """Return the permitted record with an explicit identity for an active preference."""
         state = _timed.timed_state(record, self.now)
         if state in ("expired", "invalid"):
-            return False
-        if state != "active" or self.project is MANUAL_READ:
-            return True
-        scopes = self.project_scopes()
-        if scopes is BLOCKED_SCOPE:
-            return False
-        scope = record.get("project") if scopes is None else record_scope(record, scopes)
-        return scope is not BLOCKED_SCOPE and (scope is None or scope == self.project)
+            return None
+        if state != "active":
+            return record
+        try:
+            scopes = self.project_scopes()
+        except ValueError:
+            # An unscoped read can still return permanent notes from a damaged map.
+            self.scopes = scopes = BLOCKED_SCOPE
+        scope = preference_scope_value(record, scopes)
+        if scope is None:
+            return None
+        if (self.project is not MANUAL_READ and scope != "global"
+                and (self.project is None or scope != f"project:{self.project}")):
+            return None
+        return dict(record, preference_scope=scope)
 
 
 def workspace_read_grant(record, project, scopes):
@@ -2144,9 +2166,8 @@ class MemoryStore:
             if kwargs.get("now") is None:
                 kwargs["now"] = _timed.utc_now()  # reuse this instant if passage retrieval falls back
             timed_project = kwargs.get("timed_project", MANUAL_READ)
-            if timed_project is not MANUAL_READ:
-                # Share the lazy scope lookup with the note-level fallback.
-                kwargs["timed_project"] = _TimedRead(self.vault_root, kwargs["now"], timed_project)
+            # Share the lazy scope lookup with the note-level fallback.
+            kwargs["timed_project"] = _TimedRead(self.vault_root, kwargs["now"], timed_project)
             try:
                 if _MODULE_DIR not in sys.path:
                     sys.path.insert(0, _MODULE_DIR)
@@ -2482,13 +2503,14 @@ class MemoryStore:
                 continue
             if effective_visibility(record) not in allowed or _untrusted(record) or _rejected_inference(record):
                 continue
-            if not timed_read.allows(record):
-                continue
             source = record.get("source", "")
             if source_directory is not None and Path(source).parent.as_posix() != source_directory:
                 continue
             name = Path(source).name
             if name not in candidates:
+                continue
+            record = timed_read.scoped_record(record)
+            if record is None:
                 continue
             try:
                 self._source(source)
@@ -2508,7 +2530,10 @@ class MemoryStore:
                 missing.append(name)
                 continue
             record = min(candidates[name], key=lambda item: item[:3])[3]
-            chosen.append({key: record[key] for key in ("id", "source", "title", "kind", "status", "updated_at") if key in record})
+            keys = ("id", "source", "title", "kind", "status", "updated_at")
+            if _timed.UNTIL_KEY in record:
+                keys += (_timed.UNTIL_KEY, "preference_scope")
+            chosen.append({key: record[key] for key in keys if key in record})
             text = record.get("text", "")
             chosen[-1]["text"] = text_transform(name, text) if text_transform else text
         result = {"records": chosen, "citations": [{"id": record["id"], "source": record["source"]} for record in chosen],
@@ -2845,8 +2870,10 @@ class MemoryStore:
                 continue
             if effective_visibility(record) not in allowed or _untrusted(record) or _rejected_inference(record) != rejected_only:
                 continue
-            if timed_read is not None and not timed_read.allows(record):
-                continue
+            if timed_read is not None:
+                record = timed_read.scoped_record(record)
+                if record is None:
+                    continue
             if project is not None:
                 if scopes is BLOCKED_SCOPE:
                     # A broken map can grant no folder or workspace membership.
@@ -3522,6 +3549,9 @@ def pack_list_context(records, limit=20, budget_chars=8000, stale_count=0, query
             item["status"] = record["status"]
         if record.get("project"):
             item["project"] = record["project"]
+        if _timed.UNTIL_KEY in record and "preference_scope" in record:
+            item[_timed.UNTIL_KEY] = record[_timed.UNTIL_KEY]
+            item["preference_scope"] = record["preference_scope"]
         selected.append(item)
         sources.append(record)
         clipped_any = clipped_any or is_truncated
@@ -3541,6 +3571,12 @@ def pack_list_context(records, limit=20, budget_chars=8000, stale_count=0, query
     packed.query = query
     packed.project = project
     return packed
+
+
+def _without_preference_override(record):
+    if _timed.OVERRIDE_KEY not in record:
+        return record
+    return {key: value for key, value in record.items() if key != _timed.OVERRIDE_KEY}
 
 
 def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None, project=None,
@@ -3582,13 +3618,14 @@ def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None,
         for idx, record in enumerate(records):
             if len(admitted) >= limit:
                 break
+            record = _without_preference_override(record)
             citation = {"id": record["id"], "source": record["source"]}
             full = len(_json(record)) + len(_json(citation))
             floor = _clipped_size(record, citation, MIN_CONTEXT_TEXT)
             if reserved + floor > budget_chars:
                 continue
             score = scores[idx] if scores is not None else None
-            admitted.append([record, citation, full, floor, score])
+            admitted.append([record, citation, full, floor, score, idx])
             reserved += floor
         if (scores is not None and len(admitted) >= 2
                 and (not isinstance(query, dict) or query[admitted[0][0]["id"]] == query[admitted[1][0]["id"]])
@@ -3636,6 +3673,7 @@ def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None,
         for idx, record in enumerate(records):
             if len(admitted) >= limit:
                 break
+            record = _without_preference_override(record)
             citation = {"id": record["id"], "source": record["source"]}
             full = len(_json(record)) + len(_json(citation))
             floor = _clipped_size(record, citation, MIN_CONTEXT_TEXT)
@@ -3645,7 +3683,7 @@ def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None,
             if reserved + claim > budget_chars - protected:
                 continue
             score = scores[idx] if scores is not None else None
-            admitted.append([record, citation, full, claim, score])
+            admitted.append([record, citation, full, claim, score, idx])
             reserved += claim
             if len(admitted) == 1:
                 keep = max(_clipped_size(record, citation, TOP_CONTEXT_TEXT), int(budget_chars * TOP_CONTEXT_SHARE))
@@ -3657,9 +3695,8 @@ def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None,
             spare -= extra
     selected, citations, sources, selected_scores = [], [], [], []
     used, carry, clipped_any = 0, 0, False
-    for record, citation, full, allocation, score in admitted:
+    for record, citation, full, allocation, score, idx in admitted:
         room = allocation + carry
-        source = record
         if full > room:
             wording = query[record["id"]] if isinstance(query, dict) else query
             record = _clip_to(record, citation, room, query=wording, project=project)
@@ -3669,7 +3706,7 @@ def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None,
         size = len(_json(record)) + len(_json(citation))
         carry = room - size
         selected.append(record)
-        sources.append(source)
+        sources.append(records[idx])
         citations.append(citation)
         selected_scores.append(score)
         clipped_any = clipped_any or bool(record.get("text_truncated"))
@@ -3712,7 +3749,8 @@ def pack_widened(records, wider, limit=5, budget_chars=8000, stale_count=0, *, e
             continue
         alternatives = broader if isinstance(broader, (list, tuple)) else [broader]
         for alternative in alternatives:
-            extra = len(_json(alternative)) - len(_json(record))
+            extra = (len(_json(_without_preference_override(alternative)))
+                     - len(_json(_without_preference_override(record))))
             if extra <= spare:
                 chosen[position], spare, widened = alternative, spare - extra, True
                 break
@@ -3728,7 +3766,7 @@ def pack_widened(records, wider, limit=5, budget_chars=8000, stale_count=0, *, e
         extended = False
         for position, record in enumerate(chosen):
             for alternative in extensions.get(record['id'], ()):
-                extra = len(_json(alternative)) - len(_json(record))
+                extra = len(_json(_without_preference_override(alternative))) - len(_json(record))
                 if extra <= spare:
                     chosen[position], spare = alternative, spare - extra
                     extended = True
@@ -3798,7 +3836,7 @@ def optional_provider(enabled=False, factory=None):
 # keeps that room. A reader that needs a revision (task-update) reads it with `beyin.py context`.
 # local_feedback is reserved for local votes and can never come from a note.
 _BOOKKEEPING = ("source_sha256", "revision", "created", "modified", "visibility", "supersedes", "workspace_readers",
-                "local_feedback")
+                "local_feedback", _timed.OVERRIDE_KEY)
 _DEFAULTS = {"kind": "note", "facts": {}, "project": None}
 
 
@@ -3813,8 +3851,8 @@ def render_context(context, budget_chars, prefix="", suffix=""):
 
     Return the delivered projection as well so continuity cannot remember an omitted
     source. Auxiliary receipt text yields to complete source identities and citations.
-    The envelope carries _delivery_view records; the projection keeps the full records
-    (clipped like the envelope), since continuity and dedupe identify sources by revision.
+    The envelope carries _delivery_view records. The projection keeps revision and other
+    continuity fields, and sources keep the originals for any later render.
     """
     if type(budget_chars) is not int or budget_chars < 0:
         raise ValueError("invalid budget")
@@ -3862,7 +3900,8 @@ def render_context(context, budget_chars, prefix="", suffix=""):
         if overflow <= 0:
             tail = suffix if len(prefix) + len(text) + len(suffix) <= budget_chars else ""
             delivered = PackedContext(packed, records=[
-                dict(full[r["id"]], **{k: r[k] for k in ("text", "text_truncated") if k in r})
+                dict(_without_preference_override(full[r["id"]]),
+                     **{k: r[k] for k in ("text", "text_truncated") if k in r})
                 for r in packed["records"]])
             delivered.sources = tuple(full[s["id"]] for s in packed.sources)  # a re-render keeps identities
             delivered.wider = dict(wider)

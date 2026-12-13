@@ -296,7 +296,8 @@ class ContextRefreshTest(unittest.TestCase):
     def test_no_sync_source_cli_does_not_create_bytecode(self):
         from v3_package_helpers import snapshot
         checkout = Path(self.temp.name) / 'read-only checkout'
-        for name in ('scripts/beyin_v3.py', 'template/.claude/scripts/beyin_v3.py'):
+        for name in ('scripts/beyin_v3.py', 'template/.claude/scripts/beyin_v3.py',
+                     'template/.claude/scripts/beyin_v3_timed.py'):
             target = checkout / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, target)
