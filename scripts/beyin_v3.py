@@ -3647,7 +3647,9 @@ def main(argv=None, return_result=False, outside_check=True):
                 validated = []
                 for index, record in enumerate(payload):
                     try:
-                        validated.append(store._validate(record))
+                        valid = store._validate(record)
+                        engine.check_timed_write(valid)
+                        validated.append(valid)
                     except Exception as exc:
                         exc.batch_ingest = {"failed_index": index, "written_ids": []}
                         raise

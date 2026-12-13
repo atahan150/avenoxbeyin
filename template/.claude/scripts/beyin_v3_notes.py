@@ -1074,6 +1074,16 @@ def _apply(engine, request, committed, finalize=None):
                 if new != old:  # An exact no-op leaves the matched bytes, line endings included.
                     start, end = matches[0]
                     text = _replace_anchor(text, start, end, new, crlf)
+        # The final text must keep a valid timed contract. An unparseable note keeps today's
+        # behaviour: _human below raises the same refusal as before.
+        try:
+            from beyin_v3_sync import parse
+            final_metadata, _ = parse(text)
+        except ValueError:
+            final_metadata = None
+        if final_metadata is not None:
+            from beyin_v3 import check_timed_write
+            check_timed_write(dict(final_metadata, source=source))
         _human(text)  # Do not create a managed source or convert a human note into one.
         updated = text.encode('utf-8')  # Keeps BOM and untouched CRLF bytes exactly.
         if updated == raw:

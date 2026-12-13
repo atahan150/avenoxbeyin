@@ -40,6 +40,8 @@ _MODULE_DIR = str(Path(__file__).resolve().parent)
 if _MODULE_DIR not in sys.path:
     sys.path.insert(0, _MODULE_DIR)
 
+import beyin_v3_timed as _timed  # noqa: E402  (stdlib-only; bound now, while the folder is importable)
+
 # Frontmatter keys other tools write instead of updated_at, in precedence order.
 RECENCY_ALIASES = ("updated", "modified", "last_modified", "date_modified")
 
@@ -748,6 +750,20 @@ def resolve_supersedes(records):
         else:
             retired.add(target["id"])
     return retired, dead
+
+
+def check_timed_write(record: dict) -> None:
+    """Refuse a managed write whose timed-preference keys break the contract.
+
+    Every managed write path calls this (note-create, note-edit, ingest, task update, the
+    queue); ``_validate`` does not, because the sync scanner must keep a bad hand-written note
+    indexed. The reason is a fixed string and never carries the offending value.
+    """
+    reason = _timed.contract_error(record)
+    if reason is None and _timed.is_timed(record) and record.get("supersedes"):
+        reason = _timed.REASON_SUPERSEDES
+    if reason is not None:
+        raise ValueError(reason)
 
 
 _WIKI_LINK = re.compile(r"\[\[([^\[\]\n]+)\]\]")
@@ -2206,6 +2222,7 @@ class MemoryStore:
     def ingest(self, record):
         self._require_writable()
         record = self._validate(record)
+        check_timed_write(record)
         payload = _json(record)
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -2233,6 +2250,7 @@ class MemoryStore:
             record.update(changes)
             record["revision"] = expected_revision + 1
             record = self._validate(record)
+            check_timed_write(record)
             db.execute("UPDATE records SET payload=? WHERE id=?", (_json(record), id))
             db.execute("INSERT INTO events(event_type,record_id,revision,record) VALUES ('update',?,?,?)", (id, record["revision"], _json(record)))
         return record

@@ -2121,6 +2121,11 @@ class SyncEngine:
             raise ValueError('supersedes must contain record ids')
         if metadata.get('id') in supersedes:
             raise ValueError('record cannot supersede itself')
+        # Refused before the note lock and any journal: an invalid timed contract writes nothing.
+        if 'until_today' in metadata:
+            raise ValueError('until_today is a command-line flag (--until-today)')
+        from beyin_v3 import check_timed_write
+        check_timed_write(dict(metadata, source=source, supersedes=supersedes))
         if metadata.get('kind') == 'task':
             raise ValueError('use task-create for new tasks')
         if metadata.get('generated') or metadata.get('kind') == 'receipt':

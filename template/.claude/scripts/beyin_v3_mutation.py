@@ -159,6 +159,9 @@ def _check_payload(action, source, payload):
         raise ValueError(action + " requires nonempty text")
     if action == "task_create" and not isinstance(metadata, dict):
         raise ValueError("task_create requires metadata")
+    if action == "note_create" and isinstance(metadata, dict):
+        from beyin_v3 import check_timed_write
+        check_timed_write(dict(metadata, source=source))
     if action == "note_update":
         if not isinstance(payload.get("text"), str):
             raise ValueError("note_update requires text")
