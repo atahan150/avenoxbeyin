@@ -703,7 +703,8 @@ def resolve_supersedes(records):
     A reference that resolves to the note itself retires nothing and is reported (#206).
     Untrusted notes neither retire nor are counted as targets. An edge on a supersedes cycle
     (A->B->...->A) retires nothing either: applying it would silently retire every member, so
-    it is reported with the other dead references instead.
+    it is reported with the other dead references instead. References from a note with timed
+    preference metadata are reported without being resolved.
     """
     trusted = [record for record in records if isinstance(record, dict) and _trusted_record(record)]
     by_id = {record.get("id"): record for record in trusted if isinstance(record.get("id"), str)}
@@ -723,6 +724,10 @@ def resolve_supersedes(records):
         if isinstance(values, str):
             values = [values]
         if not isinstance(values, list):
+            continue
+        if _timed.is_timed(record):
+            dead.extend({"id": record.get("id"), "source": record.get("source", ""), "value": raw,
+                         "reason": _timed.REASON_SUPERSEDES} for raw in values)
             continue
         for raw in values:
             key = _supersedes_key(raw)

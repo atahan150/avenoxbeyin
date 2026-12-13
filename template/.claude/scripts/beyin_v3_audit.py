@@ -40,6 +40,7 @@ from beyin_v3 import (
     sensitive_fold as fold,
 )
 from beyin_v3_sync import _hash, parse as _parse_note
+from beyin_v3_timed import OVERRIDE_KEY, UNTIL_KEY, is_timed
 
 
 _WORD_RE = re.compile(r'\w+', re.UNICODE)
@@ -376,10 +377,12 @@ def _candidate(path: Path, rel_path: str, meta: dict, body: str) -> dict:
         'tokens': body_tokens | title_tokens,
         'template': template,
         'status': str(meta.get('status', '')).lower().strip(),
+        'kind': meta.get('kind'),
         'created_ts': created_ts,
         'updated_ts': updated_ts,
         'words_count': sum(1 for _ in _WORD_RE.finditer(body)),
         'supersedes': [str(s).strip() for s in supersedes if s],
+        **{key: meta[key] for key in (UNTIL_KEY, OVERRIDE_KEY) if key in meta},
         # Read from the body already in memory; resolved against the whole pool in audit_memory.
         'link_keys': _link_keys_from_body(body, rel_path),
     }
@@ -546,9 +549,9 @@ def _evaluate_pair(a: dict, b: dict, threshold: float, min_shared: int) -> dict 
         else:
             older, newer = b, a
 
-    # If newer note explicitly supersedes older note, it is already resolved
+    # Only an untimed note's explicit supersedes can resolve the pair.
     older_stem = Path(older['path']).stem
-    if any(ref in (older['path'], older_stem) for ref in newer.get('supersedes', [])):
+    if not is_timed(newer) and any(ref in (older['path'], older_stem) for ref in newer.get('supersedes', [])):
         return None
 
     # A path tie-break keeps output stable but cannot establish a change over time.
@@ -674,7 +677,7 @@ def audit_memory(
     # A note another trusted note supersedes is history for every read route. The core resolver
     # matches record ids, vault paths with or without .md, [[links]] and unique file names.
     pool = candidates + ([target_candidate] if target_candidate is not None and target_candidate not in candidates else [])
-    retired = resolve_supersedes([{'id': c['id'], 'source': c['path'], 'supersedes': c['supersedes']} for c in pool])[0]
+    retired = resolve_supersedes(dict(candidate, source=candidate['path']) for candidate in pool)[0]
     candidates = [c for c in candidates if c['id'] not in retired]
     if target_candidate is not None and target_candidate['id'] in retired:
         raise ValueError("audit target is retired by supersedes")
