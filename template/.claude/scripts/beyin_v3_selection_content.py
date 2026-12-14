@@ -26,8 +26,10 @@ _EMPTY_MARKUP = re.compile(r'(?:[-+*]|\d+[.)]|#{1,6}|(?:[ \t]*[-*_]){3,})$')
 def normalize(text: str) -> str:
     """Compare rule text without its list marker and generated date."""
     text = unicodedata.normalize('NFC', text).strip()
-    text = _LIST.sub('', text, count=1)
-    text = _DATE.sub('', text, count=1)
+    if marker := _LIST.match(text):
+        text = text[marker.end():]
+    if date := _DATE.match(text):
+        text = text[date.end():]
     return _HORIZONTAL.sub(' ', text).strip()
 
 

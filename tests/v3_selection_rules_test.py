@@ -169,6 +169,54 @@ print(json.dumps(dispatch(ctx, json.load(sys.stdin))))
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         self.assertEqual(self.update(current, 'Yeni kural.', digest)['reason'], 'conflict')
 
+    def test_add_and_repeat_rules_with_inline_markers(self):
+        folder = self.vault / 'Sample Companion'
+        folder.mkdir()
+        path = folder / 'Kurallar.md'
+        path.write_bytes(b'# Kurallar\n')
+        rules = (
+            'Compare a + b.',
+            'Compare a - b.',
+            'Compare a * b.',
+            'Follow step 1. before validation.',
+            'Follow step 1) before validation.',
+            'Use the heading 2026-12-11 · Daily.',
+            'Use the heading 2026-12-12 · Daily.',
+            'Keep the label **2026-12-11 ·** Daily.',
+        )
+        for rule in rules:
+            with self.subTest(rule=rule):
+                request = self.envelope({'text': rule})
+                result = self.dispatch(request)
+                self.assertEqual(result['status'], 'written', result)
+                self.assertEqual(self.dispatch(request)['status'], 'unchanged')
+                self.assertEqual(self.add(rule)['status'], 'unchanged')
+        self.assertEqual(path.read_text(encoding='utf-8').splitlines(), [
+            '# Kurallar', *(f'- **{self.now.date().isoformat()} ·** {rule}' for rule in rules)
+        ])
+
+    def test_update_preserves_number_date_and_inline_markers(self):
+        folder = self.vault / 'Sample Companion'
+        folder.mkdir()
+        path = folder / 'Kurallar.md'
+        current = 'Compare a + b and keep 2026-12-11 · Daily.'
+        replacement = 'Compare a * c in step 1) and keep **2026-12-12 ·** Daily.'
+        original = (
+            f'7) **2026-12-13 ·** {current}\n'
+            '8. 2026-12-10 · Compare a - b and keep 2026-12-11 · Daily.\n'
+        )
+        path.write_bytes(original.encode())
+        request = self.envelope({
+            'current_item': current,
+            'new_item': replacement,
+            'expected_source_digest': hashlib.sha256(path.read_bytes()).hexdigest(),
+        }, op='rule_update')
+        result = self.dispatch(request)
+        self.assertEqual(result['status'], 'written', result)
+        self.assertEqual(self.dispatch(request)['status'], 'unchanged')
+        self.assertEqual(self.add(replacement)['status'], 'unchanged')
+        self.assertEqual(path.read_bytes(), original.replace(current, replacement).encode())
+
     def test_custom_companion_readers(self):
         from beyin_v3_recap import _collect_over_limit_files
         from beyin_v3_sync import SyncEngine
