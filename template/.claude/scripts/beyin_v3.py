@@ -4116,3 +4116,14 @@ def render_context(context, budget_chars, prefix="", suffix=""):
             # A nonsensically small budget cannot carry even an empty envelope.
             return "", dict(packed, records=[], citations=[], abstained=True, used_chars=0)
         payload_budget = max(0, payload_budget - overflow - 8)
+
+
+# A path-loaded copy must keep its lazily used selective gate importable after the
+# loader restores sys.path. Placed last because beyin_v3_selection imports this runtime.
+for _adjacent in ('beyin_v3_notes', 'beyin_v3_selection'):
+    try:
+        __import__(_adjacent)
+    except ModuleNotFoundError as _missing:
+        if _missing.name != _adjacent:
+            raise
+del _adjacent

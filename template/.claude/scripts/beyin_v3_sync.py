@@ -2747,3 +2747,14 @@ class SyncEngine:
         except Exception:
             pass  # The durable receipt does not depend on machine-local counters.
         return receipt_res
+
+
+# A path-loaded copy must keep its lazily used selective gate importable after the
+# loader restores sys.path. Placed last because beyin_v3_selection imports this runtime.
+for _adjacent in ('beyin_v3_notes', 'beyin_v3_selection'):
+    try:
+        __import__(_adjacent)
+    except ModuleNotFoundError as _missing:
+        if _missing.name != _adjacent:
+            raise
+del _adjacent
