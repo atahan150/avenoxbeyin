@@ -15,9 +15,9 @@ Seçici kip yerel web arayüzündeki **Seçici kayıt ayarları** bölümünden 
 
 Ajanların karar tablosu ortak `beyin` becerisinin “Seçici kayıt” bölümündedir.
 
-## Paket işlemleri seçici kipte de açıktır
+## Paket işlemleri önce kapatma ister
 
-`python beyin.py update`, `rollback` ve `recover` ajan içeriği taşımaz. Seçici kip açıkken ve ayar bozukken de çalışır. Böylece sahip her durumda güncelleyebilir, önceki pakete dönebilir ve yarım kalan bir işlemi tamamlayabilir.
+Seçici kip açıkken (`on`) veya ayar bozukken (`config_error`) kurulu girişte `python beyin.py update`, `rollback` ve `recover` `invalid_request` ile reddedilir. Güncellemeden veya önceki pakete dönmeden önce seçici kaydı web arayüzündeki **Seçici kayıt ayarları** bölümünden bilinçli olarak kapat (`off`). Ayar bozuksa önce aynı bölümden kurtar. Kapatma bekleyen önerileri gizler ve seçici başvuruları geçersiz kılar. Uyumlu pakete döndükten sonra aynı bölümden yeniden açılır. Yeniden açma yeni bir ayar nesli başlatır, eski nesille verilmiş istekler geçerli sayılmaz ve önceden yayımlanmış kaynaklar ikinci kez yayımlanmaz.
 
 Kasa yolu farklı yazıldığında (`..` içeren yol, bağlantılı durum dizini, macOS `/var` ile `/private/var` farkı) seçici kimlik doğrulanamaz. Hiç ayarlanmamış kurulum bu durumda eski yolla çalışmayı sürdürür. Ayarlanmış veya tek tarafı kaybolmuş kurulum her yazımda `config_error` verir.
 

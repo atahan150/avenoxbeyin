@@ -193,7 +193,7 @@ Supply a dedicated application runtime directory. Initialization sets that exact
 
 ## Seçici kayıt
 
-İsteğe bağlı seçici kip açıkken ajan yazıları yalnız `selective-write` üzerinden ve oturum, yasak, kapsam ve süre denetimiyle yapılır. Eski öğrenme adayı, gözlem, sohbet kopyası ve serbest özet yazıları durur. Kanca kuyruğu yalnız zaman, olay türü, istemci ve kısa oturum özeti tutar. Ayar `config_error` ise yönetilen yazılar durur, okuma ve asıl iş sürer. Ayarsız ve `off` kurulumlar eski davranışı korur. `update`, `rollback` ve `recover` her kipte açıktır. Önceki pakete dönüşte eski motor seçici kısıtı uygulamaz ve eski kuyruk yeniden çalışabilir. Ayrıntılar: [seçici kayıt](SELECTIVE-WRITE.md).
+İsteğe bağlı seçici kip açıkken ajan yazıları yalnız `selective-write` üzerinden ve oturum, yasak, kapsam ve süre denetimiyle yapılır. Eski öğrenme adayı, gözlem, sohbet kopyası ve serbest özet yazıları durur. Kanca kuyruğu yalnız zaman, olay türü, istemci ve kısa oturum özeti tutar. Ayar `config_error` ise yönetilen yazılar durur, okuma ve asıl iş sürer. Ayarsız ve `off` kurulumlar eski davranışı korur. Kip `on` veya `config_error` iken `update`, `rollback` ve `recover` reddedilir; sahip önce seçici kaydı kapatır. Önceki pakete dönüşte eski motor seçici kısıtı uygulamaz ve eski kuyruk yeniden çalışabilir. Ayrıntılar: [seçici kayıt](SELECTIVE-WRITE.md).
 
 ## Managed paths and unmanaged user layer
 

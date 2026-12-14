@@ -257,6 +257,25 @@ class SelectionInstalledTest(SelectionCase):
         self.assertNotEqual(self.entry(['selective-write'], blocked, cwd=self.project).returncode, 0)
         queue_before = sorted(path.relative_to(self.state).as_posix() for path in self.state.rglob('*')
                               if 'queue' in path.name or 'intent' in path.name)
+        suggestions = __import__('beyin_v3_suggestions')
+        self.assertEqual(len(suggestions.rows(self.ctx)), 1)
+        # Task 19 contract: package commands stay refused while selective or damaged.
+        for mode in ('on', 'config_error'):
+            with self.subTest(refused=mode):
+                config = self.state / 'selective/config.json'
+                saved_config = config.read_bytes()
+                if mode == 'config_error':
+                    config.write_bytes(b'{')
+                for command in (['rollback'], ['recover'], ['update', '--package', package]):
+                    done = self.entry(command, env=env)
+                    self.assertEqual(done.returncode, 2, command)
+                    self.assertEqual(json.loads(done.stdout)['reason'], 'invalid_request')
+                config.write_bytes(saved_config)
+                self.assertEqual(self.stamp(), '3.0.1')
+        # The owner first turns selective recording off on purpose (spec section 11).
+        view = self.selection.set_mode(self.ctx, self.selection.inspect_state(self.ctx), 'off')
+        self.assertEqual(view['mode'], 'off')
+        self.assertEqual(suggestions.rows(self.ctx), [])
 
         step(['rollback'])
         # The old validator opens and runs without the selective modules.
@@ -270,10 +289,14 @@ class SelectionInstalledTest(SelectionCase):
         self.assertEqual(moved, queue_before)
 
         step(['update', '--package', package])
+        # Reopening through the supported setting starts a new generation.
+        self.enable()
         published = sorted(path.relative_to(self.vault).as_posix() for path in self.vault.rglob('*.md'))
         replay = self.entry(['selective-write'], request, cwd=self.project)
-        self.assertEqual(replay.returncode, 0, replay.stderr)
-        self.assertEqual(json.loads(replay.stdout)['status'], 'unchanged')
+        self.assertNotIn(json.loads(replay.stdout or b'{}').get('status'), ('written', 'succeeded'))
+        code, fresh, _ = self.selective('roundtrip-allowed-again', 'knowledge', 'note_create', {
+            'source': 'notes/approved.md', 'text': 'Synthetic approved knowledge'})
+        self.assertNotIn(fresh['status'], ('written', 'succeeded'), fresh)
         reconcile = self.entry(['--json', 'sync'], env=env)
         self.assertEqual(reconcile.returncode, 0, reconcile.stderr)
         second_publish = int(sorted(path.relative_to(self.vault).as_posix()

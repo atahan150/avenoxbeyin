@@ -69,7 +69,7 @@ akışına yazar ve `1` çıkış koduyla sonlanır.
 
 İlk kurulum/geçiş dahil son sistem işlemi `rollback` ile geri alınabilir; yeni kullanıcı notları kalır. Yarım işlemi `recover` tamamlar. [Komutlar ve sınırlar](UPDATE.md).
 
-İsteğe bağlı [seçici kayıt](SELECTIVE-WRITE.md) açıkken de `update`, `rollback` ve `recover` çalışır. Önceki pakete dönüşte eski motor seçici yasağı uygulamaz ve eski kuyruk yeniden çalışabilir.
+İsteğe bağlı [seçici kayıt](SELECTIVE-WRITE.md) açıkken `update`, `rollback` ve `recover` reddedilir; önce seçici kaydı web ayarından kapat. Önceki pakete dönüşte eski motor seçici yasağı uygulamaz ve eski kuyruk yeniden çalışabilir.
 
 ## Doğrulama sınırı
 
