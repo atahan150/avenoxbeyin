@@ -2751,10 +2751,11 @@ class SyncEngine:
 
 # A path-loaded copy must keep its lazily used selective gate importable after the
 # loader restores sys.path. Placed last because beyin_v3_selection imports this runtime.
+# A missing file or an import cycle that is still initializing (beyin_v3_projects imports
+# this module) leaves the later lazy import as before, where any real error still surfaces.
 for _adjacent in ('beyin_v3_notes', 'beyin_v3_selection'):
     try:
         __import__(_adjacent)
-    except ModuleNotFoundError as _missing:
-        if _missing.name != _adjacent:
-            raise
+    except ImportError:
+        pass
 del _adjacent
