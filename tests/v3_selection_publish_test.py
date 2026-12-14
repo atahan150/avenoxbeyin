@@ -295,6 +295,90 @@ interrupted(ctx, request, sys.argv[5], changes, approval, sys.argv[6], trace)
             result = invoke(self.ctx, request, 'direct', (change(source),))
         self.assertEqual((result['status'], result['reason']), ('skipped', 'no_save'))
         self.assertFalse((self.vault / source).exists())
+        self.assertEqual(list((self.vault / 'notes').glob('.beyin-publish-*')), [])
+        self.assertEqual(self.refs(), ())
+
+    def test_fault_notice_across_publication_stages(self):
+        for reason, failure in (('storage_error', OSError(errno.ENOSPC, '')), ('lock_timeout', TimeoutError())):
+            with self.subTest(reason=reason):
+                self.fixture(reason)
+                request, source, _ = self.new_request()
+                changes = (change(source),)
+                with patch.object(self.publish, '_locks', side_effect=failure):
+                    first = invoke(self.ctx, request, 'direct', changes)
+                self.crash(request, 'direct', changes, None, 'before_replace')
+                (ref,) = self.refs()
+                with patch.object(self.publish, '_locks', side_effect=failure):
+                    reconciled = self.publish.reconcile(self.ctx, ref)
+                with patch.object(self.publish, '_verify_replace', side_effect=failure):
+                    second = invoke(self.ctx, request, 'direct', changes)
+                other, _, _ = self.new_request()
+                other['payload']['source'] = 'notes/other.md'
+                self.assertEqual(invoke(self.ctx, other, 'direct', (change('notes/other.md'),))['status'], 'written')
+                with patch.object(self.publish, '_locks', side_effect=failure):
+                    third = invoke(self.ctx, request, 'direct', changes)
+                self.assertEqual(invoke(self.ctx, request, 'direct', changes)['status'], 'written')
+                fourth_request, _, _ = self.new_request()
+                fourth_request['payload']['source'] = 'notes/fourth.md'
+                with patch.object(self.publish, '_locks', side_effect=failure):
+                    fourth = invoke(self.ctx, fourth_request, 'direct', (change('notes/fourth.md'),))
+                results = (first, reconciled, second, third, fourth)
+                self.assertEqual([item['reason'] for item in results], [reason] * 5)
+                self.assertEqual([item['notify'] for item in results], [True, False, False, False, True])
+
+    def test_last_step_failure_cleanup(self):
+        for failure, reason in ((PermissionError(), 'storage_error'), (self.publish._Conflict(), 'conflict')):
+            with self.subTest(reason=reason):
+                self.fixture(reason)
+                request, source, _ = self.new_request()
+                with patch.object(self.publish, '_verify_replace', side_effect=failure):
+                    result = invoke(self.ctx, request, 'direct', (change(source),))
+                self.assertEqual(result['reason'], reason)
+                self.assertFalse((self.vault / source).exists())
+                self.assertEqual(list((self.vault / 'notes').glob('.beyin-publish-*')), [])
+                self.assertEqual(self.refs(), ())
+
+    def test_cleanup_keeps_uncertain_or_partial_publication(self):
+        self.fixture('uncertain')
+        request, source, _ = self.new_request()
+        path = self.vault / source
+
+        def edit_externally(*args):
+            path.write_bytes(PUBLISHED)
+            raise self.publish._Conflict
+
+        with patch.object(self.publish, '_verify_replace', edit_externally):
+            result = invoke(self.ctx, request, 'direct', (change(source),))
+        self.assertEqual(result['reason'], 'conflict')
+        self.assertEqual(path.read_bytes(), PUBLISHED)
+        (ref,) = self.refs()
+        self.assertEqual(self.publish.reconcile(self.ctx, ref)['reason'], 'conflict')
+
+        self.fixture('partial-last-step')
+        request, source, _ = self.new_request()
+        changes = (change(source), change('notes/additional.md'))
+        verify = self.publish._verify_replace
+
+        def fail_second(ctx, key, ref, marker, slot, change):
+            if slot:
+                raise PermissionError
+            return verify(ctx, key, ref, marker, slot, change)
+
+        with patch.object(self.publish, '_verify_replace', fail_second):
+            result = invoke(self.ctx, request, 'direct', changes)
+        self.assertEqual(result['status'], 'partial')
+        self.assertEqual(self.refs(), (result['ref'],))
+        inode = (self.vault / source).stat().st_ino
+        self.assertEqual(invoke(self.ctx, request, 'direct', changes)['status'], 'written')
+        self.assertEqual((self.vault / source).stat().st_ino, inode)
+
+    def test_cleanup_failure_preserves_original_result(self):
+        request, source, _ = self.new_request()
+        with patch.object(self.publish, '_verify_replace', side_effect=self.publish._Conflict), \
+                patch.object(self.publish, '_discard_temp', side_effect=PermissionError):
+            result = invoke(self.ctx, request, 'direct', (change(source),))
+        self.assertEqual((result['status'], result['reason']), ('skipped', 'conflict'))
+        self.assertEqual(len(self.refs()), 1)
         self.publish.reconcile_pending(self.ctx)
         self.assertEqual(self.refs(), ())
 

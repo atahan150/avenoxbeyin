@@ -16,12 +16,13 @@ import beyin_v3_selection_store as store
 from beyin_v3 import sensitive_excluded, sensitive_source
 from beyin_v3_compact import _compact_lock, _LockError
 from beyin_v3_mutation import _queue_lock
-from beyin_v3_selection_result import _fault_key, _fault_store, _PENDING, outcome, recovered
+from beyin_v3_selection_result import _fault_key, _fault_store, _PENDING, _record_fault, outcome, recovered
 from beyin_v3_selection_state import _digest, _directory, _encode, _hex, _root
 from beyin_v3_source_paths import scan_skips_dir, scan_skips_file, stamped_copy
 
 
 _ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error, _LockError)
+_PUBLICATION_ERRORS = ('storage_error', 'lock_timeout', 'internal_error')
 _MAX_TARGETS = 32
 
 
@@ -326,7 +327,35 @@ def _classify(ctx, key, ref, slot, marker, parent):
 def _result(ctx, marker, status, reason, ref=None, *, report=True):
     if not report:
         return {'status': status, 'reason': reason, 'notify': False, 'target_kind': marker['kind']}
-    return outcome(ctx, marker['harness'], marker['session'], status, reason, marker['kind'], ref=ref)
+    if status == 'error' and reason in _PUBLICATION_ERRORS:
+        result = policy.cli_error(reason)
+        result['target_kind'] = marker['kind']
+        result['notify'] = _record_fault(ctx, marker['harness'], marker['session'], reason, marker.get('fault_ref'))
+        return result
+    session = marker.get('partial_session', marker['session']) if status == 'partial' else marker['session']
+    return outcome(ctx, marker['harness'], session, status, reason, marker['kind'], ref=ref)
+
+
+def _fault_scope(request, route, approval, decision):
+    selection = request['selection']
+    harness = selection['harness']
+    identity = approval if route == 'suggestion' else selection['request_id']
+    return {'harness': harness, 'session': decision['session'], 'kind': decision['kind'],
+            'fault_ref': _digest(_encode(['publication-fault', route, harness, identity]))[:32]}
+
+
+def _clear_publication_errors(ctx, marker):
+    ref = marker.get('fault_ref')
+    if ref is None:
+        return
+    try:
+        with _fault_store(ctx, create=False) as (db, vault_id):
+            scope = _fault_key(vault_id, marker['harness'], marker['session'], '')[:3]
+            db.executemany('DELETE FROM faults WHERE vault_id=? AND harness=? AND session=? AND reason=? AND source=?',
+                           ((*scope, reason, _digest(ref.encode('ascii'))) for reason in _PUBLICATION_ERRORS))
+    except (OSError, ValueError, sqlite3.Error):
+        # The warning store may still be unavailable even though the source and index agree.
+        pass
 
 
 def _remove_suggestion(db, approval):
@@ -338,19 +367,21 @@ def _remove_suggestion(db, approval):
 
 def _finish_marker(ctx, ref, marker, status, *, clear_fault=False):
     if clear_fault:
-        recovered(ctx, marker['harness'], marker['session'], _PENDING, ref=ref)
+        session = marker.get('partial_session', marker['session'])
+        recovered(ctx, marker['harness'], session, _PENDING, ref=ref)
         try:
             (ctx.state / 'selective/faults.sqlite3').lstat()
         except FileNotFoundError:
             pass
         else:
             with _fault_store(ctx, create=False) as (db, vault_id):
-                key = _fault_key(vault_id, marker['harness'], marker['session'], _PENDING)
+                key = _fault_key(vault_id, marker['harness'], session, _PENDING)
                 exists = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='faults'").fetchone()
                 if exists and db.execute('SELECT 1 FROM faults WHERE vault_id=? AND harness=? AND session=? '
                                          'AND reason=? AND source=?',
                                          (*key, _digest(ref.encode('ascii')))).fetchone():
                     raise store.StoreError('storage_error')
+        _clear_publication_errors(ctx, marker)
     with _transaction(ctx) as (db, key):
         if store.read_publication(db, key, ref) != marker:
             raise _Conflict
@@ -373,7 +404,7 @@ def _index(ctx, key, proven):
     return set(engine.verify_publications(proven, local_rules=local_rules))
 
 
-def _settle(ctx, key, ref, marker, parents, *, report=True):
+def _settle(ctx, key, ref, marker, parents, *, report=True, unpublished_only=False):
     """Observe each target independently and never apply a change."""
     proven, before, conflicts = {}, [], False
     dirty = False
@@ -390,6 +421,8 @@ def _settle(ctx, key, ref, marker, parents, *, report=True):
             dirty |= not target['published']
             target['published'] = True
             proven[source] = state
+    if unpublished_only and (conflicts or proven):
+        return
     for _, _, target in before:
         dirty |= not target['withdrawn']
         target['withdrawn'] = True
@@ -570,26 +603,19 @@ def _verify_replace(ctx, key, ref, marker, slot, change):
 
 
 def _stage_changes(ctx, key, ref, marker, parents, changes, slots):
-    try:
-        for slot in slots:
-            target, change = marker['targets'][slot], changes[slot]
-            if target['withdrawn']:
-                parent = parents[target['parent_path']]
-                if _parent_proof(key, parent) != target['parent']:
-                    raise _Conflict
-                _discard_temp(key, _temporary(parent, ref, slot), target)
-                target['stage'] = target['temp'] = None
-                _save_marker(ctx, ref, marker)
-            _prepare_file(ctx, key, ref, marker, slot, ctx.vault / change['target'], change['final'])
-            target['withdrawn'] = False
-        marker['phase'] = 'ready'
-        _save_marker(ctx, ref, marker)
-    except _ERRORS:
-        # The last committed version can still prove which temporaries belong to this batch.
-        _, durable = _key_and_marker(ctx, ref)
-        if durable is not None:
-            _settle(ctx, key, ref, durable, parents, report=False)
-        raise
+    for slot in slots:
+        target, change = marker['targets'][slot], changes[slot]
+        if target['withdrawn']:
+            parent = parents[target['parent_path']]
+            if _parent_proof(key, parent) != target['parent']:
+                raise _Conflict
+            _discard_temp(key, _temporary(parent, ref, slot), target)
+            target['stage'] = target['temp'] = None
+            _save_marker(ctx, ref, marker)
+        _prepare_file(ctx, key, ref, marker, slot, ctx.vault / change['target'], change['final'])
+        target['withdrawn'] = False
+    marker['phase'] = 'ready'
+    _save_marker(ctx, ref, marker)
 
 
 def publish(ctx, accepted: dict, changes: tuple[dict, ...]) -> dict:
@@ -600,9 +626,23 @@ def publish(ctx, accepted: dict, changes: tuple[dict, ...]) -> dict:
     authorize_extra callback. Suggestion approval also needs the exact row and
     a live authorize callback supplied by the local approval entry point.
     """
-    marker = decision = None
+    marker = decision = fault = None
     ref = None
     replaced = False
+
+    def cleanup_unpublished():
+        # ExitStack runs this before releasing the Companion and vault locks.
+        if replaced or any(target['published'] for target in marker['targets']):
+            return
+        try:
+            cleanup_key, durable = _key_and_marker(ctx, ref)
+            if durable is not None:
+                _settle(ctx, cleanup_key, ref, durable, parents, report=False, unpublished_only=True)
+        except Exception:
+            # Retain the durable evidence if identity or storage no longer permits cleanup.
+            # A cleanup error must not replace the publication result.
+            pass
+
     try:
         route = accepted['route']
         request = accepted['request']
@@ -613,11 +653,13 @@ def publish(ctx, accepted: dict, changes: tuple[dict, ...]) -> dict:
         preflight = policy._publication_check(ctx, accepted, changes, remaining=())
         if not preflight.get('accepted'):
             return preflight
+        fault = _fault_scope(request, route, accepted.get('approval'), preflight)
         reconcile_pending(ctx)
         with _locks(ctx, route) as locks:
             decision = policy._publication_check(ctx, accepted, changes, remaining=())
             if not decision.get('accepted'):
                 return decision
+            fault = _fault_scope(request, route, accepted.get('approval'), decision)
             compact = decision['compact']
             if compact is not None:
                 locks.enter_context(_compact_lock(compact))
@@ -663,6 +705,7 @@ def publish(ctx, accepted: dict, changes: tuple[dict, ...]) -> dict:
                     if phase == 'before':
                         remaining.append(slot)
                 restage = [slot for slot in remaining if marker['targets'][slot]['withdrawn']]
+                locks.callback(cleanup_unpublished)
                 if restage:
                     ready = policy._publication_check(ctx, accepted, changes, remaining=tuple(remaining))
                     if not ready.get('accepted'):
@@ -676,11 +719,12 @@ def publish(ctx, accepted: dict, changes: tuple[dict, ...]) -> dict:
                 marker = {'route': route, 'phase': 'preparing', 'request_key': reservation['request_key'],
                           'approval': list(accepted['approval']) if route == 'suggestion' else None,
                           'authority': authority, 'operation': request['op'], 'until': reservation['publish_until'],
-                          'kind': decision['kind'], 'harness': request['selection']['harness'],
-                          'session': store._mac(key, 'session', decision['session']) if decision['session'] else None,
+                          **fault,
+                          'partial_session': store._mac(key, 'session', fault['session']) if fault['session'] else None,
                           'vault': store._mac(key, 'vault', _root(ctx.vault)),
                           'compact': store._mac(key, 'parent-path', compact.relative_to(ctx.vault).as_posix())
                           if compact is not None else None, 'targets': targets}
+                locks.callback(cleanup_unpublished)
                 _save_marker(ctx, ref, marker)
                 remaining = list(range(len(targets)))
                 _stage_changes(ctx, key, ref, marker, parents, changes, remaining)
@@ -712,7 +756,7 @@ def publish(ctx, accepted: dict, changes: tuple[dict, ...]) -> dict:
             return outcome(ctx, 'publication', None, 'skipped', 'conflict', decision['kind'] if decision else 'none')
         reason = 'storage_error'
     except (KeyError, TypeError):
-        return policy.cli_error()
+        reason = 'invalid_request'
     except _ERRORS:
         reason = 'storage_error'
     except Exception:
@@ -720,7 +764,9 @@ def publish(ctx, accepted: dict, changes: tuple[dict, ...]) -> dict:
     if marker is not None:
         if replaced or any(target['published'] for target in marker['targets']):
             return _result(ctx, marker, 'partial', _PENDING, ref)
-        return _result(ctx, marker, 'error', reason)
-    harness = accepted.get('request', {}).get('selection', {}).get('harness', 'publication')
-    return outcome(ctx, harness, (decision or {}).get('session'), 'error', reason,
-                   (decision or {}).get('kind', 'none'))
+    if reason == 'invalid_request':
+        return policy.cli_error(reason)
+    if fault is None:
+        selection = accepted.get('request', {}).get('selection', {})
+        return outcome(ctx, selection.get('harness', 'publication'), None, 'error', reason, 'none')
+    return _result(ctx, fault, 'error', reason)
