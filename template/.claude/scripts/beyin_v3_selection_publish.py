@@ -535,6 +535,39 @@ def _manifest(ctx, key, changes, decision):
     return targets
 
 
+def _missing_parents(parent):
+    """Plan creation against the nearest existing ancestor without changing it."""
+    missing = []
+    while (identity := _root(parent)) is None:
+        missing.append(parent)
+        parent = parent.parent
+    return parent, identity, tuple(reversed(missing))
+
+
+def _create_parents(plan):
+    parent, identity, missing = plan
+    for child in missing:
+        if _root(parent) != identity:
+            raise _Conflict
+        try:
+            child.mkdir(mode=0o700)
+        except FileExistsError:
+            raise _Conflict from None
+        child_identity = _root(child)
+        if child_identity is None or _root(parent) != identity:
+            raise _Conflict
+        parent, identity = child, child_identity
+    return identity
+
+
+def _publication_targets(ctx, key, changes, decision):
+    targets = _manifest(ctx, key, changes, decision)
+    parents = _discover_parents(ctx, key, targets)
+    if any(proof not in parents for proof in (target['parent_path'] for target in targets)):
+        raise _Conflict
+    return targets, parents
+
+
 def _admission(ctx, accepted):
     request, route = accepted['request'], accepted['route']
     with closing(store.open_store(ctx, readonly=True)) as db, db:
@@ -669,17 +702,21 @@ def publish(ctx, accepted: dict, changes: tuple[dict, ...]) -> dict:
                 if decision['compact'] != compact:
                     raise _Conflict
             key, ref, marker, state = _admission(ctx, accepted)
-            targets = None
+            targets = parent_plan = None
             if marker is None and state in (None, 'reserved', 'queued'):
                 verified = policy._publication_check(ctx, accepted, changes)
                 if not verified.get('accepted'):
                     return verified
                 if verified['binding'] != decision['binding'] or verified['compact'] != compact:
                     raise _Conflict
-                targets = _manifest(ctx, key, changes, decision)
-                parents = _discover_parents(ctx, key, targets)
-                if any(proof not in parents for proof in (target['parent_path'] for target in targets)):
-                    raise _Conflict
+                if (route == 'direct' and request['op'] in ('note_create', 'task_create', 'receipt')
+                        and len(changes) == 1 and changes[0]['previous'] is None):
+                    source = _target(changes[0]['target'])
+                    plan = _missing_parents((ctx.vault / source).parent)
+                    if plan[2]:
+                        parent_plan = plan
+                if parent_plan is None:
+                    targets, parents = _publication_targets(ctx, key, changes, decision)
             reservation, current_key = _accept(ctx, accepted, decision)
             if not hmac.compare_digest(key, current_key):
                 raise _Conflict
@@ -687,6 +724,18 @@ def publish(ctx, accepted: dict, changes: tuple[dict, ...]) -> dict:
                 status = reservation['status']
                 return {'status': status, 'reason': reservation.get('reason', status),
                         'notify': reservation.get('notify', False), 'target_kind': decision['kind']}
+            if parent_plan is not None:
+                verified = policy._publication_check(ctx, accepted, changes)
+                if not verified.get('accepted'):
+                    return verified
+                if verified['binding'] != decision['binding'] or verified['compact'] != compact:
+                    raise _Conflict
+                if store._microseconds(ctx.now()) >= reservation['publish_until']:
+                    return _result(ctx, fault, 'skipped', 'expired')
+                parent_identity = _create_parents(parent_plan)
+                targets, parents = _publication_targets(ctx, key, changes, decision)
+                if targets[0]['parent'] != store._mac(key, 'parent', parent_identity):
+                    raise _Conflict
             authority = store._mac(key, 'authority', decision['binding'])
             if marker is not None:
                 if (route == 'suggestion' or marker['authority'] != authority or marker['phase'] != 'ready'

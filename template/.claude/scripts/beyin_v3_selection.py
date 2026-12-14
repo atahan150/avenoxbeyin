@@ -926,8 +926,6 @@ def _dispatch_source(ctx, request):
                     if reserved.get('accepted'):
                         finish(db, reserved['key'], 'unchanged')
                 return result(reserved.get('reason', reserved.get('status', 'unchanged')))
-            parent = (ctx.vault / changes[0]['target']).parent
-            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             return publish(ctx, accepted, changes)
     except (notes.NoteConflict, TimeoutError):
         return result('lock_timeout')

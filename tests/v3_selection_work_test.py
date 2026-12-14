@@ -80,6 +80,72 @@ class SelectionWorkTest(SelectionCase):
         with engine.store._connect() as db:
             return json.loads(db.execute('SELECT payload FROM receipts WHERE id=?', (event_id,)).fetchone()[0])
 
+    def test_queue_conflict_leaves_missing_parents_untouched(self):
+        from v3_selection_store_test import attempt
+
+        evidence = self.file('evidence.md', 'Reviewed measurement.\n')
+        for op, payload, parent in (
+            ('note_create', {'source': 'notes/nested/new.md', 'text': 'A measured result.'}, 'notes'),
+            ('task_create', self.task(), 'tasks'),
+            ('receipt', {'event_id': 'queue-event', 'result': 'A measured result.',
+                         'refs': [evidence.name]}, 'receipts'),
+        ):
+            with self.subTest(op=op):
+                request = self.envelope(op, payload)
+                with fixtures.working_directory(self.project):
+                    accepted = attempt(self.ctx, request, 'queue', 'queued')
+                self.assertTrue(accepted['accepted'])
+                folder = self.vault / parent
+                self.assertFalse(folder.exists())
+                self.assertEqual(self.send(request)['reason'], 'conflict')
+                self.assertFalse(folder.exists())
+
+    def test_admission_rejection_leaves_missing_parents_untouched(self):
+        publication = importlib.import_module('beyin_v3_selection_publish')
+        request = self.envelope('note_create', {'source': 'notes/nested/new.md', 'text': 'A measured result.'})
+        notes = self.vault / 'notes'
+        notes.mkdir()
+        before = notes.stat().st_ino
+        with patch.object(publication.store, 'reserve', return_value={
+            'accepted': False, 'status': 'skipped', 'reason': 'expired',
+        }) as reserve:
+            self.assertEqual(self.send(request)['reason'], 'expired')
+        reserve.assert_called_once()
+        self.assertEqual(notes.stat().st_ino, before)
+        self.assertEqual(list(notes.iterdir()), [])
+
+    def test_missing_parent_rejects_replaced_ancestor(self):
+        publication = importlib.import_module('beyin_v3_selection_publish')
+        request = self.envelope('note_create', {'source': 'notes/nested/new.md', 'text': 'A measured result.'})
+        notes = self.vault / 'notes'
+        notes.mkdir()
+        original = self.vault / 'original'
+        accept = publication._accept
+
+        def replace_ancestor(*args):
+            reservation = accept(*args)
+            notes.rename(original)
+            notes.mkdir()
+            return reservation
+
+        with patch.object(publication, '_accept', side_effect=replace_ancestor):
+            self.assertEqual(self.send(request)['reason'], 'conflict')
+        self.assertEqual(list(original.iterdir()), [])
+        self.assertEqual(list(notes.iterdir()), [])
+
+    def test_retry_after_parent_creation_keeps_its_identity(self):
+        publication = importlib.import_module('beyin_v3_selection_publish')
+        request = self.envelope('note_create', {'source': 'notes/nested/new.md', 'text': 'A measured result.'})
+        source = self.vault / request['payload']['source']
+        with patch.object(publication, '_manifest', side_effect=OSError):
+            self.assertEqual(self.send(request)['reason'], 'storage_error')
+        self.assertFalse(source.exists())
+        parent_identity = source.parent.stat().st_ino
+        self.assertEqual(self.send(request)['status'], 'written')
+        self.assertEqual(self.send(request)['status'], 'unchanged')
+        self.assertEqual(source.parent.stat().st_ino, parent_identity)
+        self.assertEqual(list(source.parent.iterdir()), [source])
+
     def test_knowledge_requires_save(self):
         create = self.envelope('note_create', {'source': 'notes/sample.md', 'text': 'Three samples. Keep this.'})
         denied = deepcopy(create)
