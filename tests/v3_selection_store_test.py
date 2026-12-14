@@ -275,18 +275,57 @@ print(json.dumps({key: decision[key] for key in ('accepted', 'reason') if key in
         self.assertFalse(self.key_path.exists())
         self.assertEqual(self.selection.set_mode(self.ctx, broken, 'on', recover=True)['mode'], 'on')
         self.assertEqual(attempt(self.ctx, request, 'direct')['reason'], 'session_unverified')
-        self.native_id = 'fixture-conversation-after-recovery'
-        self.open_session()
-        refreshed = deepcopy(request)
-        selection = self.timed_request()['selection']
-        refreshed['selection'].update({key: selection[key] for key in ('generation', 'session')})
-        self.assertEqual(attempt(self.ctx, refreshed, 'direct')['reason'], 'expired')
-        self.now += timedelta(seconds=301)
-        self.assertTrue(attempt(self.ctx, self.timed_request(), 'direct')['accepted'])
         self.db_path.write_bytes(b'broken synthetic database')
         with self.assertRaises(store.StoreError):
             store.open_store(self.ctx)
         self.assertEqual(self.db_path.stat().st_size, len(b'broken synthetic database'))
+
+    def test_recovery_accepts_new_session_after_missing_database(self):
+        self.check_recovery_accepts_new_session('missing_database')
+
+    def test_recovery_accepts_new_session_after_corrupt_database(self):
+        self.check_recovery_accepts_new_session('corrupt_database')
+
+    def test_recovery_accepts_new_session_after_missing_key(self):
+        self.check_recovery_accepts_new_session('missing_key')
+
+    def check_recovery_accepts_new_session(self, damage):
+        old_requests = [self.timed_request(offset) for offset in (0, 300)]
+        for request in old_requests:
+            self.assertTrue(attempt(self.ctx, request, 'direct', 'written')['accepted'])
+        if damage == 'missing_database':
+            self.db_path.unlink()
+        elif damage == 'corrupt_database':
+            self.db_path.write_bytes(b'broken synthetic database')
+        else:
+            self.key_path.unlink()
+        broken = self.selection.inspect_state(self.ctx, verify_store=True)
+        self.assertEqual(broken['mode'], 'config_error')
+        recovered = self.selection.set_mode(self.ctx, broken, 'on', recover=True)
+        self.assertEqual(recovered['mode'], 'on')
+        self.native_id = 'fixture-conversation-after-' + damage
+        self.open_session()
+        current = self.timed_request()
+
+        for request in old_requests:
+            self.assertEqual(attempt(self.ctx, request, 'direct')['reason'], 'session_unverified')
+            old_session = deepcopy(request)
+            old_session['selection']['generation'] = current['selection']['generation']
+            self.assertEqual(attempt(self.ctx, old_session, 'direct')['reason'], 'session_unverified')
+            old_config = deepcopy(request)
+            old_config['selection']['session'] = current['selection']['session']
+            old_config['selection']['generation']['generation'] = recovered['generation']
+            self.assertEqual(attempt(self.ctx, old_config, 'direct')['reason'], 'conflict')
+
+        result = attempt(self.ctx, current, 'direct', 'written')
+        self.assertIs(result['accepted'], True, result.get('reason'))
+        self.assertEqual(attempt(self.ctx, current, 'direct')['status'], 'unchanged')
+
+    def test_preexisting_recovery_cutoff_does_not_block_new_requests(self):
+        cutoff = (int(self.now.timestamp()) + 300) * 1_000_000
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            db.execute('UPDATE identity SET reject_issued_through=? WHERE slot=1', (cutoff,))
+        self.assertTrue(attempt(self.ctx, self.timed_request(), 'direct')['accepted'])
 
     def test_recovery_checks_database_schema(self):
         store = self.store()

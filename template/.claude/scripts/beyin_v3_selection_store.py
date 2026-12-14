@@ -30,6 +30,7 @@ _ROUTES = {
 }
 _FINISHED = {'written', 'queued', 'suggested', 'unchanged', 'skipped', 'pending', 'partial'}
 _ERRORS = (OSError, ValueError, sqlite3.Error)
+# Retain the unused cutoff column for compatibility with existing version 1 stores.
 _SCHEMA = (
     """CREATE TABLE identity (
            slot INTEGER PRIMARY KEY CHECK (slot = 1), vault_id TEXT NOT NULL,
@@ -306,7 +307,6 @@ def _connect(ctx, vault_id, store, *, readonly=False):
                 or _binding(ctx, vault_id, store)[:2] != (path, identity)):
             raise StoreError
         db._store_binding = (vault_id, store, identity)
-        db._reject_issued_through = row[2]
         return db
     except BaseException:
         db.close()
@@ -371,9 +371,7 @@ def _prepare_store(ctx, vault_id, previous, *, first, recover, new_directory):
         db.execute('BEGIN IMMEDIATE')
         for statement in _SCHEMA:
             db.execute(statement)
-        # A lost ledger may have accepted IDs issued up to five minutes in its future.
-        cutoff = None if first else _microseconds(ctx.now() + _FRESHNESS)
-        db.execute('INSERT INTO identity VALUES (1, ?, ?, ?)', (vault_id, store_id, cutoff))
+        db.execute('INSERT INTO identity (slot, vault_id, store_id) VALUES (1, ?, ?)', (vault_id, store_id))
         db.execute('PRAGMA user_version=1')
     notes._fsync_parent(path)
     identity = _private(path)
@@ -430,8 +428,7 @@ def _reserve(db, ctx, request, route, target):
             return _skip('conflict')
     else:
         issued = _issued_at(selection)
-        cutoff = db._reject_issued_through
-        if abs(clock - issued) > _FRESHNESS or cutoff is not None and _microseconds(issued) <= cutoff:
+        if abs(clock - issued) > _FRESHNESS:
             return _skip('expired')
         if selection['class'] == 'today':
             from beyin_v3_timed import next_local_day_start
