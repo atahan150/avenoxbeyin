@@ -11,17 +11,24 @@ import stat
 import beyin_v3_notes as notes
 from beyin_v3_kapi import fs_id
 from beyin_v3_projects import canonical_directory
+from beyin_v3_selection_result import outcome, recovered
 from beyin_v3_selection_scope import _absolute_root, _within, resolve
-from beyin_v3_selection_state import _digest, _directory, _encode, _root, inspect_state
+from beyin_v3_selection_state import _digest, _directory, _encode, _hex, _root, inspect_state
 
 _IDENTITY_ENV = {'claude': ('CLAUDE_CODE_SESSION_ID',),
                  'codex': ('CODEX_THREAD_ID', 'CODEX_SESSION_ID'),
                  'antigravity': ('ANTIGRAVITY_CONVERSATION_ID',)}
 _LIFECYCLE = ('SessionStart', 'SessionEnd', 'PreCompact', 'Stop')
+_OPT_OUT_EVENTS = {'claude': ('UserPromptSubmit',), 'codex': ('UserPromptSubmit',),
+                   'antigravity': ('SessionStart', 'PreInvocation')}
 _NATIVE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}')
 _SHORT = re.compile(r'[0-9a-f]{24}', re.IGNORECASE)
 _REFERENCE = re.compile(r's_[0-9a-f]{32}')
 _ERRORS = (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error, notes.NoteConflict)
+_BLOCK_SCHEMA = '''CREATE TABLE session_blocks (
+    vault_id TEXT NOT NULL, harness TEXT NOT NULL, raw_digest TEXT NOT NULL,
+    PRIMARY KEY (vault_id, harness, raw_digest)
+) WITHOUT ROWID'''
 _SCHEMA = (
     '''CREATE TABLE sessions (
         vault_id TEXT NOT NULL, harness TEXT NOT NULL, raw_digest TEXT NOT NULL,
@@ -36,7 +43,12 @@ _SCHEMA = (
         FOREIGN KEY (vault_id, harness, raw_digest) REFERENCES sessions (vault_id, harness, raw_digest)
     )''',
     'CREATE INDEX session_digests_by_session ON session_digests (vault_id, harness, raw_digest)',
+    _BLOCK_SCHEMA,
 )
+
+
+class _Unverified(ValueError):
+    pass
 
 
 def _native_id(value):
@@ -66,7 +78,7 @@ def _file_identity(path):
 
 
 @contextmanager
-def _store(ctx, view, *, write=False, create=False):
+def _store(ctx, view, *, write=False, create=False, blocks=False):
     directory = ctx.state / 'selective'
     if (not view.get('selective') or _root(ctx.state) != view['roots']['state']
             or _directory(directory) != view['selective']):
@@ -104,8 +116,11 @@ def _store(ctx, view, *, write=False, create=False):
                 return
             for statement in _SCHEMA:
                 connection.execute(statement)
-            connection.execute('PRAGMA user_version=1')
-        elif version != 1:
+            connection.execute('PRAGMA user_version=2')
+        elif version == 1 and blocks:
+            connection.execute(_BLOCK_SCHEMA)
+            connection.execute('PRAGMA user_version=2')
+        elif version not in (1, 2):
             raise ValueError
         with connection:
             yield connection
@@ -164,7 +179,20 @@ def _matching_digest(connection, view, harness, session, closed):
     return _hash(session)
 
 
-def _lookup(ctx, view, harness, session, closed=False):
+def _record(connection, key, row):
+    record = dict(row)
+    record['closed'] = bool(row['closed'])
+    record['digests'] = tuple(alias['digest'] for alias in connection.execute(
+        'SELECT digest FROM session_digests WHERE vault_id=? AND harness=? AND raw_digest=? ORDER BY digest', key))
+    if (key[2] not in record['digests'] or len(record['digests']) != row['digest_count']
+            or not all(_hex(digest, 64) for digest in record['digests'])):
+        raise ValueError
+    record['binding'] = ({'id': row['binding_id'], 'generation': row['binding_generation']}
+                         if row['binding_id'] is not None else None)
+    return record
+
+
+def _lookup(ctx, view, harness, session, closed=False, *, strict=False):
     if (not isinstance(harness, str) or harness not in _IDENTITY_ENV or not view.get('vault_id')
             or not (_native_id(session) or isinstance(session, str) and _REFERENCE.fullmatch(session))):
         return None
@@ -179,16 +207,10 @@ def _lookup(ctx, view, harness, session, closed=False):
             row = _row(connection, key)
             if row is None or (not closed and (row['closed'] or row['config_id'] != view['config_id'])):
                 return None
-            record = dict(row)
-            record['closed'] = bool(record['closed'])
-            record['digests'] = tuple(alias['digest'] for alias in connection.execute(
-                'SELECT digest FROM session_digests WHERE vault_id=? AND harness=? AND raw_digest=? ORDER BY digest', key))
-            if digest not in record['digests'] or len(record['digests']) != row['digest_count']:
-                return None
-            record['binding'] = ({'id': row['binding_id'], 'generation': row['binding_generation']}
-                                 if row['binding_id'] is not None else None)
-            return record
+            return _record(connection, key, row)
     except _ERRORS:
+        if strict:
+            raise
         return None
 
 
@@ -198,6 +220,81 @@ def lookup(ctx, harness, session, *, closed=False):
     The closed lookup also serves historical opt-outs. It must never grant a write.
     """
     return _lookup(ctx, inspect_state(ctx), harness, session, closed)
+
+
+def _has_block(connection, key):
+    return (connection is not None and connection.execute('PRAGMA user_version').fetchone()[0] == 2
+            and connection.execute('SELECT 1 FROM session_blocks WHERE vault_id=? AND harness=? AND raw_digest=?',
+                                   key).fetchone() is not None)
+
+
+def _write_block(ctx, view, key):
+    # Caller holds the vault lock and has rechecked the vault and identity.
+    with _store(ctx, view, write=True, create=True, blocks=True) as connection:
+        return bool(connection.execute('INSERT INTO session_blocks VALUES (?, ?, ?) ON CONFLICT DO NOTHING',
+                                       key).rowcount)
+
+
+def _legacy_marker(ctx, connection, view, key, row):
+    from beyin_v3_hook import reminder_opt_out
+    folder = ctx.state / 'receipt-reminders'
+    digests = _record(connection, key, row)['digests']
+    for digest in digests:
+        if reminder_opt_out(folder, digest, strict=True):
+            return digest
+    ambiguous = False
+    for prefix in sorted({digest[:24] for digest in digests}):
+        if not reminder_opt_out(folder, prefix, strict=True):
+            continue
+        if _matching_digest(connection, view, key[1], prefix, True) == key[2]:
+            return prefix
+        ambiguous = True
+    if ambiguous:
+        raise _Unverified  # A short marker cannot be attributed to either conversation.
+    return None
+
+
+def _blocked(ctx, view, key, *, missing):
+    with _store(ctx, view) as connection:
+        if _has_block(connection, key):
+            return True
+        row = _row(connection, key)
+        if row is None:
+            return missing
+        marker = _legacy_marker(ctx, connection, view, key, row)
+        if marker is None:
+            return False
+    # Recheck the marker's attribution under the publication lock. A cleanup
+    # after observation does not undo the opt-out that the marker proved.
+    with notes.vault_locked(ctx.vault, timeout=0.15):
+        if inspect_state(ctx) != view:
+            raise ValueError
+        with _store(ctx, view) as connection:
+            if _has_block(connection, key):
+                return True
+            row = _row(connection, key)
+            if row is None:
+                raise _Unverified
+            digests = _record(connection, key, row)['digests']
+            if _SHORT.fullmatch(marker):
+                if _matching_digest(connection, view, key[1], marker, True) != key[2]:
+                    raise _Unverified
+            elif marker not in digests:
+                raise _Unverified
+        _write_block(ctx, view, key)
+    return True
+
+
+def blocked(ctx, record: dict) -> bool:
+    """Refresh a session's durable opt-out, denying publication on uncertainty."""
+    view = inspect_state(ctx)
+    try:
+        key = (record['vault_id'], record['harness'], record['raw_digest'])
+        if key[0] != view['vault_id'] or not view.get('vault_id') or key[1] not in _IDENTITY_ENV:
+            return True
+        return _blocked(ctx, view, key, missing=True)
+    except (*_ERRORS, KeyError):
+        return True
 
 
 def _status(view):
@@ -226,9 +323,10 @@ def _selection_status(ctx, view, record, cwd):
             if all(t and t['project_id'] == record['project_id'] and t['binding'] == binding
                    for t in (target, original)):
                 result['binding'] = binding
+        can_write = view['mode'] == 'on' and not blocked(ctx, record)
         if inspect_state(ctx) != view or _root_proof(roots) != record['current_roots']:
             return _status(inspect_state(ctx))
-        result.update(session=record['session'], can_write=view['mode'] == 'on')
+        result.update(session=record['session'], can_write=can_write)
     except _ERRORS:
         return _status(view)
     return result
@@ -273,6 +371,131 @@ def _human_event(harness, native, payload):
                     and not _antigravity_nonhuman_turn(payload, native))
         return True
     return payload.get('hook_event_name') == native and os.environ.get('BEYIN_MODEL_RUNNER') != 'antigravity'
+
+
+def _event_identity(harness, payload):
+    native_field, other_field = ('conversationId', 'session_id') if harness == 'antigravity' else ('session_id', 'conversationId')
+    raw = payload.get(native_field)
+    if (not _native_id(raw) or payload.get(other_field, raw) != raw
+            or not _environment_agrees(harness, _hash(raw))):
+        return None
+    return raw
+
+
+def event_opt_out(ctx, harness, native, payload, *, known_root=False):
+    """Handle a tag delivered by a native adapter before it normalizes the event."""
+    if native not in _OPT_OUT_EVENTS.get(harness, ()):
+        return None
+    from beyin_v3_hook import has_opt_out, prompt_text
+    text = payload.get('lastUserInput') if harness == 'antigravity' else prompt_text(payload)
+    if not has_opt_out(text) or not _human_event(harness, native, payload):
+        return None
+    raw = _event_identity(harness, payload)
+    if raw is None:
+        return None
+    view = inspect_state(ctx)
+    if view['mode'] == 'legacy':
+        return None
+    if known_root:
+        # A bridge with a detached grant may still block its established session.
+        # Unrelated sessions running the global hook have no authority in this vault.
+        try:
+            if not view.get('vault_id'):
+                return None
+            with _store(ctx, view) as connection:
+                row = _row(connection, (view['vault_id'], harness, _hash(raw)))
+            if row is None or _root_proof(_native_roots(harness, payload)) != row['current_roots']:
+                return None
+        except _ERRORS:
+            return None
+    return block_session(ctx, harness, raw, native_event=(native, payload, known_root))
+
+
+def event_blocked(ctx, harness, payload):
+    """Check opt-outs for an original event, including closed or old-generation sessions."""
+    view = inspect_state(ctx)
+    if view['mode'] == 'legacy':
+        return False
+    if view['mode'] == 'config_error':
+        return True
+    raw = _event_identity(harness, payload)
+    if raw is None:
+        return view['mode'] == 'on'
+    try:
+        return _blocked(ctx, view, (view['vault_id'], harness, _hash(raw)), missing=view['mode'] == 'on')
+    except _ERRORS:
+        return True
+
+
+def block_session(ctx, harness, session, *, native_event=None) -> dict:
+    """Persist an opt-out from a native adapter or a verified, bodyless session request."""
+    view = inspect_state(ctx)
+    identity = None
+    fault_scope = None
+    try:
+        if view['mode'] == 'legacy':
+            return outcome(ctx, harness, None, 'skipped', 'no_save', 'none')
+        if not view.get('vault_id') or not view.get('selective'):
+            return outcome(ctx, harness, None, 'error', 'config_error', 'none')
+        if not isinstance(harness, str) or harness not in _IDENTITY_ENV or not isinstance(session, str):
+            raise _Unverified
+        if native_event is None:
+            if _SHORT.fullmatch(session):
+                raise _Unverified
+            if _native_id(session) or _REFERENCE.fullmatch(session):
+                fault_scope = _hash(session)
+            record = _lookup(ctx, view, harness, session, closed=True, strict=True)
+            if record is None:
+                raise _Unverified
+            identity = record['raw_digest']
+            try:
+                proof = record['current_roots']
+                roots = _verified_roots(proof)
+            except _ERRORS:
+                raise _Unverified from None
+        else:
+            native, payload, known_root = native_event
+            if native not in _OPT_OUT_EVENTS[harness] or _event_identity(harness, payload) != session:
+                raise _Unverified
+            identity = _hash(session)
+            try:
+                roots = _native_roots(harness, payload)
+                proof = _root_proof(roots)
+            except _ERRORS:
+                raise _Unverified from None
+        key = (view['vault_id'], harness, identity)
+        with notes.vault_locked(ctx.vault, timeout=0.15):
+            if inspect_state(ctx) != view:
+                raise ValueError
+            if _root_proof(roots) != proof:
+                raise _Unverified
+            with _store(ctx, view) as connection:
+                row = _row(connection, key)
+                if native_event is None:
+                    if row is None or row['current_roots'] != proof or row['session'] != record['session']:
+                        raise _Unverified
+                else:
+                    if known_root and (row is None or proof != row['current_roots']):
+                        raise _Unverified
+                    if row is not None:
+                        current, prior = json.loads(proof), json.loads(row['current_roots'])
+                        if any(path in prior and prior[path] != inode for path, inode in current.items()):
+                            raise _Unverified
+            changed = _write_block(ctx, view, key)
+    except _Unverified:
+        reason = 'session_unverified'
+    except notes.NoteConflict:
+        reason = 'lock_timeout'
+    except _ERRORS:
+        reason = 'storage_error'
+    else:
+        for reason in ('lock_timeout', 'storage_error', 'session_unverified'):
+            recovered(ctx, harness, identity, reason)
+            if fault_scope is not None and fault_scope != identity:
+                recovered(ctx, harness, fault_scope, reason)
+        return outcome(ctx, harness, identity, 'written' if changed else 'unchanged',
+                       'written' if changed else 'unchanged', 'none')
+    return outcome(ctx, harness, identity or fault_scope, 'error', reason, 'none')
 
 
 def _genuine_start(harness, native, payload):
@@ -343,10 +566,8 @@ def observe(ctx, harness: str, native: str, payload: dict, *, bridge_scope=None)
     view = inspect_state(ctx)
     if view['mode'] == 'legacy' or not _human_event(harness, native, payload):
         return None
-    native_field, translated_field = ('conversationId', 'session_id') if harness == 'antigravity' else ('session_id', 'conversationId')
-    raw = payload.get(native_field)
-    if (not _native_id(raw) or payload.get(translated_field, raw) != raw
-            or not _environment_agrees(harness, _hash(raw))):
+    raw = _event_identity(harness, payload)
+    if raw is None:
         return _status(view) if native == 'SessionStart' else None
     if not view.get('vault_id') or (view['mode'] == 'config_error' and native != 'SessionEnd'):
         return _status(view) if native == 'SessionStart' else None

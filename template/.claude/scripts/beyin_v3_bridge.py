@@ -1624,8 +1624,11 @@ def _main(argv=None):
     # Antigravity's Stop contract expects a decision; "stop" lets the agent finish as usual.
     quiet = '{"decision":"stop"}' if args.harness == 'antigravity' and args.native_event == 'Stop' else '{}'
     selection = None
+    selection_result = None
 
     def emit(response):
+        if selection_result is not None and selection_result['status'] == 'error':
+            response = json.dumps(dict(json.loads(response), selection_result=selection_result))
         if selection is not None and selection['mode'] != 'off':
             response = json.dumps(dict(json.loads(response), selection=selection))
         print(response)
@@ -1771,12 +1774,13 @@ def _main(argv=None):
             if not isinstance(payload, dict):
                 raise ValueError('Invalid hook payload')
         native = payload.get('hook_event_name')
-        original_payload = payload
+        event = native
+        marker = None
         if args.harness == 'antigravity':
             from beyin_v3_hook import (antigravity_tool_input, antigravity_session_marker, antigravity_continued_stop,
                                        antigravity_abnormal_stop, _antigravity_nonhuman_start, _antigravity_nonhuman_turn)
             native = args.native_event or payload.get('hookEventName')
-            original_payload = payload.copy()
+            event = ANTIGRAVITY_NATIVE.get(native)
             if native == 'Stop':
                 quiet = '{"decision":"stop"}'
             conversation = payload.get('conversationId')
@@ -1789,11 +1793,10 @@ def _main(argv=None):
             if native == 'SessionStart':
                 first = not _antigravity_nonhuman_start(payload)
             elif native == 'PreInvocation':
-                first = (payload.get('invocationNum') == 0 and not (marker is not None and marker.exists())
-                         and not _antigravity_nonhuman_turn(payload, native))
+                first = payload.get('invocationNum') == 0 and not _antigravity_nonhuman_turn(payload, native)
             elif native == 'PostToolUse':
-                payload['tool_input'] = antigravity_tool_input(payload)
-                first = payload['tool_input'] is not None
+                tool_input = antigravity_tool_input(payload)
+                first = tool_input is not None
             else:
                 first = (native == 'Stop' and payload.get('fullyIdle') is True
                          and not antigravity_abnormal_stop(payload)  # before any transcript read
@@ -1803,28 +1806,26 @@ def _main(argv=None):
             if (not first or not isinstance(paths, list) or not all(isinstance(p, str) and Path(p).is_absolute() for p in paths)
                     or any(vault_owned(Path(p).resolve(), vault) for p in paths)):
                 print(quiet); return 0
-            if native == 'Stop' and antigravity_continued_stop(payload):
-                payload['stop_hook_active'] = True  # a Stop that ends work a Stop hook asked for
-            payload.update(hook_event_name=ANTIGRAVITY_NATIVE[native], session_id=conversation)
-        event = payload.get('hook_event_name')
         if event not in handled_events(args.harness, events) or payload.get('no_memory') is True or os.environ.get('BEYIN_V3_INTERNAL') or os.environ.get('BEYIN_V3_SKIP') == '1':
             print(quiet); return 0
 
-        def observe_selective(scope=None):
-            if args.harness not in ('claude', 'codex', 'antigravity'):
-                return None
+        ctx = None
+        if args.harness in ('claude', 'codex', 'antigravity'):
             from datetime import datetime, timezone
-            from beyin_v3_selection_session import observe
+            from beyin_v3_selection_session import event_blocked, event_opt_out, observe
             from beyin_v3_selection_state import Context
-            return observe(Context(vault, state, lambda: datetime.now(timezone.utc)), args.harness, native,
-                           original_payload, bridge_scope=scope)
+            ctx = Context(vault, state, lambda: datetime.now(timezone.utc))
+
+        def observe_selective(scope=None):
+            return observe(ctx, args.harness, native, payload, bridge_scope=scope) if ctx is not None else None
 
         # The OpenCode service runs in its own directory (home on 2.x) for every session: only the
         # session folder the plugin sends may select a project root, never the process directory.
         if args.harness == 'opencode' and not isinstance(payload.get('cwd'), str):
             print(quiet); return 0
         cwd = working_directory(payload, args.harness)
-        if not isinstance(payload.get('session_id'), str) or payload['session_id'] in ('', 'unknown'):
+        raw_session = conversation if args.harness == 'antigravity' else payload.get('session_id')
+        if not isinstance(raw_session, str) or raw_session in ('', 'unknown'):
             print(quiet); return 0
         link = None
         if args.harness == 'antigravity':
@@ -1842,7 +1843,9 @@ def _main(argv=None):
             if native == 'SessionEnd':
                 # A vanished or detached root cannot keep an already known conversation open.
                 observe_selective()
-            print(quiet); return 0
+            elif ctx is not None:
+                selection_result = event_opt_out(ctx, args.harness, native, payload, known_root=True)
+            emit(quiet); return 0
         # Stable per-project session namespace prevents identical session IDs in
         # two external projects from satisfying each other's receipt checkpoints.
         # A linked folder is namespaced by its grant id: a subfolder (Claude Code carries `cd`) is the
@@ -1850,14 +1853,23 @@ def _main(argv=None):
         # nothing recorded under the old grant can reach the new grant's sessions.
         owner = repo_root(cwd, roots) if link is None and args.harness != 'antigravity' else None
         scope = link['id'] if link else str(owner or cwd)
+        if ctx is not None:
+            selection_result = event_opt_out(ctx, args.harness, native, payload)
+            if selection_result is not None and selection_result['status'] == 'error':
+                emit(quiet); return 0
+        if native == 'PreInvocation' and (selection_result is not None or marker is not None and marker.exists()):
+            # The opening marker gates bootstrap only. Human opt-out delivery precedes its read.
+            emit(quiet); return 0
         if native in EVENTS:
             selection = observe_selective(scope)
+        elif native in ('PreInvocation', EDIT_EVENT):
+            observe_selective(scope)
+        if selection_result is not None or (ctx is not None and event_blocked(ctx, args.harness, payload)):
+            emit(quiet); return 0
         from beyin_v3_preferences import read
         settings = read(vault)
         if not settings['auto_sync']:
             emit(quiet); return 0
-        if native in ('PreInvocation', EDIT_EVENT):
-            observe_selective(scope)
         if args.harness == 'antigravity' and native in ('SessionStart', 'PreInvocation') and marker is not None:
             # Only now, once this conversation is one the bridge serves (an allowed project, no
             # skip or no-memory, sync on), does it leave the once-per-conversation marker.
@@ -1866,6 +1878,12 @@ def _main(argv=None):
                 atomic(marker, {'at': time.time()})
             except OSError:
                 pass  # without the marker a later message repeats the bootstrap, as before #903
+        if args.harness == 'antigravity':
+            if native == 'PostToolUse':
+                payload['tool_input'] = tool_input
+            if native == 'Stop' and antigravity_continued_stop(payload):
+                payload['stop_hook_active'] = True  # a Stop that ends work a Stop hook asked for
+            payload.update(hook_event_name=event, session_id=raw_session)
         payload['cwd'] = str(cwd)
         grant_origin = dict(project=link['project'], project_id=link['id']) if link else None
         if owner is not None:

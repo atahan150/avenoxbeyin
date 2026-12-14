@@ -306,6 +306,7 @@ OPT_OUT_TAGS = ('[kaydetme]', '[nosave]')
 
 
 def has_opt_out(text):
+    """Recognize the two session tags in a human prompt."""
     folded = text.casefold() if isinstance(text, str) else ''
     return any(tag in folded for tag in OPT_OUT_TAGS)
 
@@ -648,16 +649,26 @@ def reminder_opt_out(folder, digest, *, strict=False):
     A pair the reminders wrote names its window, so it is not an opt-out.
     With strict=True, propagate I/O errors other than a missing marker."""
     folder = Path(folder)
+    if strict:
+        try:
+            info = folder.lstat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_reparse_tag', 0):
+            raise OSError("Unverified receipt reminder directory")
 
     def marker_info(suffix):
         try:
-            return os.lstat(folder / (digest + suffix))
+            info = os.lstat(folder / (digest + suffix))
         except FileNotFoundError:
             return None
         except OSError:
             if strict:
                 raise
             return None
+        if strict and (not stat.S_ISREG(info.st_mode) or getattr(info, 'st_reparse_tag', 0)):
+            raise OSError("Unverified receipt reminder marker")
+        return info
 
     if marker_info(".optout") is not None:
         return True
@@ -729,6 +740,10 @@ def receipt_reminder(payload, state, harness, event, vault=None, bridge_cli=None
             if is_synthetic_prompt(payload):
                 return None
             if has_opt_out(prompt_text(payload)):
+                if vault is not None and harness in ('claude', 'codex', 'antigravity'):
+                    from beyin_v3_selection_state import Context, inspect_state
+                    if inspect_state(Context(Path(vault), Path(state), lambda: datetime.now(timezone.utc)))['mode'] != 'legacy':
+                        return None  # Only the original installed event can persist a tag in this vault.
                 folder.mkdir(parents=True, exist_ok=True)
                 optout.touch()
                 done.touch()
@@ -1626,8 +1641,11 @@ def main(*, grant_origin=None):
     notice = ''
     sync_note = ''  # set when a client refuses the state write or the sync worker spawn
     selection = None
+    selection_result = None
 
     def emit(response):
+        if selection_result is not None and selection_result['status'] == 'error':
+            response = json.dumps(dict(json.loads(response), selection_result=selection_result))
         if selection is not None and selection['mode'] != 'off':
             response = json.dumps(dict(json.loads(response), selection=selection))
         print(response)
@@ -1642,11 +1660,20 @@ def main(*, grant_origin=None):
         event = payload.get("hook_event_name", args.event)
         native = (args.event or payload.get('hookEventName', event)) if args.harness == 'antigravity' else event
         if (not args.metadata_only and args.harness in ('claude', 'codex', 'antigravity')
-                and native in ('SessionStart', 'SessionEnd', 'PreCompact', 'Stop')):
-            # Observe the native event before Antigravity can synthesize an opening or rewrite its ID.
-            from beyin_v3_selection_session import observe
+                and (native in EVENTS or native == 'PreInvocation') and payload.get('no_memory') is not True
+                and not os.environ.get('BEYIN_V3_INTERNAL') and os.environ.get('BEYIN_V3_SKIP') != '1'):
+            from beyin_v3_selection_session import event_blocked, event_opt_out, observe
             from beyin_v3_selection_state import Context
-            selection = observe(Context(vault, state, lambda: datetime.now(timezone.utc)), args.harness, native, payload)
+            ctx = Context(vault, state, lambda: datetime.now(timezone.utc))
+            selection_result = event_opt_out(ctx, args.harness, native, payload)
+            if selection_result is not None and selection_result['status'] == 'error':
+                emit(quiet(args.harness, native))
+                return
+            if native in ('SessionStart', 'SessionEnd', 'PreCompact', 'Stop'):
+                selection = observe(ctx, args.harness, native, payload)
+            if selection_result is not None or event_blocked(ctx, args.harness, payload):
+                emit(quiet(args.harness, native))
+                return
         if args.harness == "hermes":
             # Hermes plugin hooks: pre_llm_call (first turn -> SessionStart, later ->
             # UserPromptSubmit), on_session_finalize -> SessionEnd. The plugin sends
