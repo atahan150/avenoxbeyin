@@ -3566,7 +3566,7 @@ def main(argv=None, return_result=False, outside_check=True, *, force_read_only=
         elif args.command in ("sync", "recover-views"):
             recover = getattr(args, "recover_views", False) or args.command == "recover-views"
             if restricted:
-                result = sync.index_existing(full=args.full)
+                result = sync.sync_existing(full=args.full)
             else:
                 result = sync.sync(full=getattr(args, "full", False), recover_views=recover)
         elif args.command == "recap":

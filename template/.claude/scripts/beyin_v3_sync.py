@@ -1443,22 +1443,76 @@ class SyncEngine:
             db.execute("INSERT OR REPLACE INTO metadata VALUES ('receipt_scan_signature',?)", (signature,))
         return warnings, conflicts
 
+    def _selection_context(self):
+        from beyin_v3_selection_state import Context
+        return Context(self.root, self.state, lambda: datetime.now(timezone.utc))
+
     def _legacy_writes_blocked(self):
-        from beyin_v3_selection_state import Context, inspect_state
-        context = Context(self.root, self.state, lambda: datetime.now(timezone.utc))
-        return inspect_state(context)['mode'] not in ('legacy', 'off')
+        from beyin_v3_selection_state import inspect_state
+        return inspect_state(self._selection_context())['mode'] not in ('legacy', 'off')
 
     def index_existing(self, *, full=False) -> dict:
         """Index existing Markdown without touching the old journal or publishing views."""
         return self._sync(full, False, None, index_only=True, existing_only=True)
+
+    def sync_existing(self, *, full=False) -> dict:
+        """External selective sync, including recovery before the ordinary source scan."""
+        from beyin_v3_selection_publish import reconcile_pending
+
+        self.store._require_writable()
+        reconcile_pending(self._selection_context())
+        return self.index_existing(full=full)
+
+    def verify_publications(self, proven, *, local_rules):
+        """Read back this index's committed entries for exact source bytes."""
+        if local_rules:
+            # Hidden project rules have their own source reader and must stay out
+            # of normal search. The index can still attest their verified version.
+            from beyin_v3_selection import _read_source
+            from beyin_v3_selection_state import Context
+
+            ctx = Context(self.root, self.state, lambda: datetime.now(timezone.utc))
+            with self.store._connect() as db:
+                db.execute('CREATE TABLE IF NOT EXISTS selective_rule_sources ('
+                           'source_key TEXT PRIMARY KEY, proof TEXT NOT NULL) WITHOUT ROWID')
+                for source, (key, proof) in local_rules.items():
+                    raw = _read_source(ctx, source)
+                    if raw is not None and _hash(raw) == proven[source]['digest']:
+                        db.execute('INSERT OR REPLACE INTO selective_rule_sources VALUES (?, ?)', (key, proof))
+        verified = []
+        with self.store._connect() as db:
+            db.execute('BEGIN')
+            for source, state in proven.items():
+                if source in local_rules:
+                    key, proof = local_rules[source]
+                    row = db.execute('SELECT proof FROM selective_rule_sources WHERE source_key=?', (key,)).fetchone()
+                    matches = row == (proof,)
+                elif Path(source).parent == Path('receipts'):
+                    event = self._receipt_event(source)
+                    row = db.execute('SELECT payload FROM receipts WHERE id=?', (event['event_id'],)).fetchone()
+                    matches = row is not None and json.loads(row[0]) == event
+                else:
+                    rows = db.execute('SELECT payload FROM records JOIN markdown_sources USING(id) WHERE source=?',
+                                      (source,)).fetchall()
+                    matches = len(rows) == 1 and json.loads(rows[0][0]).get('source_sha256') == state['digest']
+                if matches:
+                    verified.append(source)
+        return tuple(verified)
 
     def sync(self, full=False, recover_views=False, *, index_only=False):
         """Refresh the state index. Full scans ignore cached signatures.
 
         An index-only scan leaves journal replay and vault writes to an explicit sync.
         """
-        if self._legacy_writes_blocked():
-            return self.index_existing(full=full)
+        from beyin_v3_selection_state import inspect_state
+
+        ctx = self._selection_context()
+        mode = inspect_state(ctx)['mode']
+        if mode not in ('legacy', 'off'):
+            return (self.index_existing if index_only else self.sync_existing)(full=full)
+        if mode == 'off' and not index_only and not self.store.read_only:
+            from beyin_v3_selection_publish import reconcile_pending
+            reconcile_pending(ctx)
         adoption = self._adopt_homepages()
         with ExitStack() as note_locks:
             result = self._sync(full, recover_views, note_locks, index_only)

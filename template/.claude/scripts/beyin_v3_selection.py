@@ -410,13 +410,15 @@ def _prepared_permit(ctx, selection, op, payload, target, prepared):
     return _Permit(ctx, owner, op, source, hashlib.sha256(raw).hexdigest(), expected), None
 
 
-def evaluate(context, selection: dict, operation: str, proposed_change: dict, *, check_freshness=True) -> dict:
+def evaluate(context, selection: dict, operation: str, proposed_change: dict, *,
+             check_freshness=True, check_source=True) -> dict:
     """Check current permission. The reservation ledger can defer the first-acceptance window."""
     ctx = context
     prepared = None
     if isinstance(proposed_change, dict) and proposed_change.keys() == {'payload', 'prepared'}:
         proposed_change, prepared = proposed_change['payload'], proposed_change['prepared']
     check_freshness = check_freshness or prepared is not None
+    check_source = check_source or prepared is not None
     try:
         _write_schema(selection, operation, proposed_change)
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
@@ -475,7 +477,8 @@ def evaluate(context, selection: dict, operation: str, proposed_change: dict, *,
                 return result('skipped', 'expired')
             expires = next_local_day_start(now)
         reason = _scan(ctx, proposed_change)
-        if reason is None and any(key in proposed_change for key in ('source', 'refs', 'preference_override')):
+        if reason is None and check_source and any(
+                key in proposed_change for key in ('source', 'refs', 'preference_override')):
             reason = _source_policy(ctx, view, proposed_change, target)
         if reason:
             return result('skipped', reason)
@@ -498,6 +501,116 @@ def evaluate(context, selection: dict, operation: str, proposed_change: dict, *,
     return decision
 
 
+def _publication_check(ctx, accepted, changes, *, remaining=None):
+    """Recheck builder authority. An empty subset checks a replay before reading its old bytes."""
+    request = accepted['request']
+    _validate(request)
+    selection, op, payload = request['selection'], request['op'], request['payload']
+    slots = range(len(changes)) if remaining is None else remaining
+    for change in changes:
+        _expect(isinstance(change, dict) and change.keys() == {'target', 'previous', 'final'})
+        _expect(isinstance(change['target'], str) and isinstance(change['final'], bytes)
+                and 0 < len(change['final']) <= MAX_REQUEST_BYTES)
+        previous = change['previous']
+        if previous is not None:
+            _expect(isinstance(previous, dict) and previous.keys() == {'identity', 'digest'}
+                    and len(previous['identity']) == 2 and all(type(n) is int for n in previous['identity'])
+                    and _hex(previous['digest'], 64))
+    view = inspect_state(ctx)
+    if view['mode'] == 'config_error':
+        return cli_error('config_error')
+    if view['mode'] != 'on':
+        return outcome(ctx, selection['harness'], None, 'skipped', 'no_save', 'none')
+    if accepted['route'] == 'suggestion':
+        return _approval_check(ctx, accepted, changes, slots, view)
+    if op in _CONTROLS or op == 'suggest':
+        return cli_error()
+    decision = evaluate(ctx, selection, op, payload, check_freshness=False,
+                        check_source=0 in slots or 'refs' in payload or 'preference_override' in payload)
+    if not decision.get('accepted'):
+        return decision
+    target, session, kind = (decision[name] for name in ('target', 'session', 'target_kind'))
+    source = _publication_target(ctx, op, payload, target, selection)
+    if (source is None or changes[0]['target'] != source
+            or len(changes) > 1 and not callable(accepted.get('authorize_extra'))):
+        return outcome(ctx, selection['harness'], session, 'skipped', 'ambiguous_scope', kind)
+    compact = (ctx.vault / source).parent if kind == 'global_rule' else None
+    for index in slots:
+        change = changes[index]
+        if index:
+            # Further targets must have their own server-side domain validation.
+            final = notes.decode_utf8(change['final'])
+            reason = _scan(ctx, {'target': change['target'], 'document': final})
+            if not reason and not accepted['authorize_extra'](ctx, decision, change):
+                reason = 'conflict'
+            if reason:
+                return outcome(ctx, selection['harness'], session, 'skipped', reason, kind)
+            continue
+        previous = change['previous']
+        expected = payload['expected_revision'] if op == 'task_update' else previous['digest'] if previous else None
+        prepared = {'target': source, 'expected': expected, 'final': change['final']}
+        _, reason = _prepared_permit(ctx, selection, op, payload, target, prepared)
+        if reason:
+            return outcome(ctx, selection['harness'], session, 'skipped', reason, kind)
+    if inspect_state(ctx) != view:
+        return outcome(ctx, selection['harness'], session, 'skipped', 'conflict', kind)
+    return {'accepted': True, 'kind': kind, 'target': target, 'compact': compact, 'session': session,
+            'binding': [selection['generation'], target, session, op, [change['target'] for change in changes]]}
+
+
+def _approval_check(ctx, accepted, changes, slots, view):
+    """Use the local approval caller's live authorization and the shown row revision."""
+    from contextlib import closing
+    from beyin_v3_selection_store import _microseconds, open_store
+    from beyin_v3_sync import parse
+
+    item, revision = accepted['approval']
+    request = accepted['request']
+    _expect(request['op'] == 'suggest' and _hex(item, 32) and type(revision) is int and revision > 0)
+    destination = request['payload']['destination']
+    kind = _KINDS[destination]
+    harness = request['selection']['harness']
+
+    def skipped(reason):
+        return outcome(ctx, harness, None, 'skipped', reason, kind)
+
+    authority = accepted['authorize']()
+    if not authority or authority['generation'] != {name: view[name] for name in ('config_id', 'generation')}:
+        return skipped('conflict')
+    sources = tuple(authority.get('targets', (authority.get('target'),)))
+    if authority['target_kind'] != kind or tuple(change['target'] for change in changes) != sources:
+        return skipped('conflict')
+    if destination == 'knowledge':
+        name = f'oneriden-{item}.md'
+        if (len(sources) != 1 or Path(sources[0]).name != name or request['selection']['scope'] == 'global'
+                and sources[0] != f'notes/{name}'):
+            return skipped('conflict')
+    elif kind == 'global_rule':
+        from beyin_v3_companion import directory
+        companion = directory(ctx.vault, strict=True)
+        if companion is None or sources != ((companion / 'Kurallar.md').relative_to(ctx.vault).as_posix(),):
+            return skipped('conflict')
+    with closing(open_store(ctx, readonly=True)) as db:
+        row = db.execute('SELECT destination FROM suggestions WHERE id=? AND revision=? AND expires_at>?',
+                         (item, revision, _microseconds(ctx.now()))).fetchone()
+    if row is None or row['destination'] != destination or inspect_state(ctx) != view:
+        return skipped('conflict')
+    for index in slots:
+        change = changes[index]
+        final = notes.decode_utf8(change['final'])
+        reason = _scan(ctx, {'target': change['target'], 'document': final})
+        if reason:
+            return skipped(reason)
+        if destination == 'knowledge':
+            metadata, _ = parse(final)
+            if (change['previous'] is not None or metadata.get('kind') != 'note'
+                    or metadata.get('visibility') != 'internal' or metadata.get('remote_allowed') is not False):
+                return skipped('conflict')
+    compact = (ctx.vault / sources[0]).parent if kind == 'global_rule' else None
+    return {'accepted': True, 'kind': kind, 'target': None, 'compact': compact, 'session': None,
+            'binding': [authority['generation'], authority['binding'], list(sources), item, revision]}
+
+
 def dispatch(ctx, request: dict, *, route='direct') -> dict:
     """Route bodyless controls and preflight content. No content writer is bound here yet."""
     try:
@@ -517,7 +630,11 @@ def dispatch(ctx, request: dict, *, route='direct') -> dict:
         if op == 'deny_content':
             return outcome(ctx, harness, None, 'skipped', 'no_save', 'none')
         decision = evaluate(ctx, selection, op, request['payload'])
-        return cli_error() if decision.get('accepted') else decision
+        if not decision.get('accepted'):
+            return decision
+        from beyin_v3_selection_publish import reconcile_pending
+        reconcile_pending(ctx)
+        return cli_error()
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
         return cli_error()
     except Exception:

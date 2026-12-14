@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import errno
 from functools import lru_cache
 import hmac
+import json
 import os
 import secrets
 import sqlite3
@@ -12,7 +13,7 @@ import sys
 import time
 
 import beyin_v3_notes as notes
-from beyin_v3_selection_state import _directory, _encode, _root, inspect_state
+from beyin_v3_selection_state import _directory, _encode, _hex, _root, inspect_state
 
 
 _DATABASE = 'suggestions.sqlite3'
@@ -382,15 +383,15 @@ def _skip(reason):
     return {'accepted': False, 'status': 'skipped', 'reason': reason}
 
 
-def reserve(db, ctx, request: dict, route: str, target: dict) -> dict:
+def reserve(db, ctx, request: dict, route: str, target: dict, *, resume=False) -> dict:
     """Recheck permission under the vault lock before inspecting or reserving a request key."""
     try:
-        return _reserve(db, ctx, request, route, target)
+        return _reserve(db, ctx, request, route, target, resume=resume)
     except _ERRORS:
         raise StoreError('config_error') from None
 
 
-def _reserve(db, ctx, request, route, target):
+def _reserve(db, ctx, request, route, target, *, resume):
     from beyin_v3_selection import _issued_at, _lock_owner, _publication_target, cli_error, evaluate
 
     if _lock_owner(ctx) is None or not isinstance(db, _Connection) or not db.in_transaction:
@@ -398,7 +399,7 @@ def _reserve(db, ctx, request, route, target):
     if not isinstance(request, dict) or request.keys() != {'op', 'selection', 'payload'} or not isinstance(route, str):
         return cli_error()
     op, selection, payload = request['op'], request['selection'], request['payload']
-    decision = evaluate(ctx, selection, op, payload, check_freshness=False)
+    decision = evaluate(ctx, selection, op, payload, check_freshness=False, check_source=not resume)
     if not decision.get('accepted'):
         return decision
     if (decision['target'] or {}) != target or op not in _ROUTES.get(route, ()):
@@ -424,9 +425,11 @@ def _reserve(db, ctx, request, route, target):
         expiry_us = previous['expires_at']
         if now >= previous['accept_until'] or expiry_us is not None and now >= expiry_us:
             return _skip('expired')
-        if previous['status'] in ('pending', 'partial') or previous['fingerprint'] is None:
+        if (not resume and previous['status'] in ('pending', 'partial')) or previous['fingerprint'] is None:
             return _skip('conflict')
     else:
+        if resume and route == 'queue':
+            return _skip('conflict')
         issued = _issued_at(selection)
         if abs(clock - issued) > _FRESHNESS:
             return _skip('expired')
@@ -445,16 +448,24 @@ def _reserve(db, ctx, request, route, target):
     if previous is not None:
         if not hmac.compare_digest(previous['fingerprint'], fingerprint):
             return _skip('conflict')
-        return {'accepted': False, 'status': 'unchanged', 'key': request_key,
-                'state': previous['status'], 'accepted_at': _EPOCH + previous['accepted_at'] * _MICROSECOND,
-                'expires_at': expires}
+        result = {'accepted': False, 'status': 'unchanged', 'key': request_key,
+                  'state': previous['status'], 'accepted_at': _EPOCH + previous['accepted_at'] * _MICROSECOND,
+                  'expires_at': expires}
+        if resume:
+            result['accepted'] = previous['status'] in (
+                {'reserved', 'pending', 'partial'} if route == 'direct' else {'queued', 'pending', 'partial'})
+            result['publish_until'] = min(previous['accept_until'], expiry_us or previous['accept_until'])
+        return result
 
     db.execute(
         """INSERT INTO requests (vault_id, harness, request_id, fingerprint, status,
                                  accepted_at, accept_until, expires_at)
            VALUES (?, ?, ?, ?, 'reserved', ?, ?, ?)""",
         (*request_key, fingerprint, now, now + _RETENTION, expiry_us))
-    return {'accepted': True, 'key': request_key, 'accepted_at': clock, 'expires_at': expires}
+    result = {'accepted': True, 'key': request_key, 'accepted_at': clock, 'expires_at': expires}
+    if resume:
+        result.update(state='reserved', publish_until=min(now + _RETENTION, expiry_us or now + _RETENTION))
+    return result
 
 
 def finish(db, key: tuple, status: str) -> None:
@@ -467,3 +478,55 @@ def finish(db, key: tuple, status: str) -> None:
         (status, *key, status))
     if row.rowcount != 1:
         raise StoreError('conflict')
+
+
+def publication_key(db, ctx):
+    vault_id, store, identity = db._store_binding
+    _, current, key = _binding(ctx, vault_id, store)
+    if current != identity:
+        raise StoreError('config_error')
+    return key
+
+
+def _has_publications(db):
+    return db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='publications'").fetchone()
+
+
+def pending_refs(ctx) -> tuple[str, ...]:
+    """List only opaque references from the existing verified store, without a writer lock."""
+    view = inspect_state(ctx)
+    if view['mode'] not in ('on', 'off') or view['store'] is None:
+        return ()
+    with closing(open_store(ctx, readonly=True)) as db, db:
+        db.execute('BEGIN')
+        if not _has_publications(db):
+            return ()
+        refs = tuple(ref for ref, in db.execute('SELECT ref FROM publications ORDER BY ref'))
+        if not all(_hex(ref, 32) for ref in refs):
+            raise StoreError('config_error')
+        return refs
+
+
+def read_publication(db, key, ref):
+    if not _has_publications(db):
+        return None
+    row = db.execute('SELECT route, marker, proof FROM publications WHERE ref=?', (ref,)).fetchone()
+    if row is None:
+        return None
+    route, raw, proof = row
+    if (route not in ('direct', 'queue', 'suggestion') or not _hex(proof, 64)
+            or not hmac.compare_digest(proof, _mac(key, 'publication', [ref, route, raw]))):
+        raise StoreError('config_error')
+    marker = json.loads(raw)
+    if marker['route'] != route:
+        raise StoreError('config_error')
+    return marker
+
+
+def write_publication(db, key, ref, marker):
+    db.execute('CREATE TABLE IF NOT EXISTS publications ('
+               'ref TEXT PRIMARY KEY, route TEXT NOT NULL, marker TEXT NOT NULL, proof TEXT NOT NULL) WITHOUT ROWID')
+    route, raw = marker['route'], _encode(marker).decode('utf-8')
+    db.execute('INSERT INTO publications VALUES (?, ?, ?, ?) ON CONFLICT(ref) DO UPDATE '
+               'SET marker=excluded.marker, proof=excluded.proof WHERE route=excluded.route',
+               (ref, route, raw, _mac(key, 'publication', [ref, route, raw])))
