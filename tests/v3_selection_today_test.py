@@ -1,15 +1,17 @@
 """Day boundaries and automatic reads in disposable vaults."""
-from contextlib import contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout
 from datetime import datetime, timezone
 import importlib
 import io
+from itertools import chain, repeat
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import time
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 from v3_package_helpers import install, run_python
 from v3_selection_helpers import SelectionCase
@@ -163,6 +165,65 @@ class SelectionTodayTest(SelectionCase):
             result = publish(self.ctx, queued, (change,))
             self.assertEqual((result['status'], result['reason']), ('skipped', 'expired'))
             self.assertEqual(path.read_bytes(), change['final'])
+
+    def test_same_day_retry_reports_storage_error(self):
+        import beyin_v3_selection_store as store
+
+        _, _, opened = self.open_workspace('storage-retry')
+        self.now = instant('2026-12-14T10:00:00')
+        request = self.envelope(opened)
+        with local_clock('UTC-3'):
+            self.assertEqual(self.dispatch(request)['status'], 'written')
+        source, = self.vault.glob('notes/tercih-*.md')
+        original = source.read_bytes()
+        self.now = instant('2026-12-14T10:06:00')
+        open_store = store.open_store
+
+        def deny_cleanup(action, table, *_):
+            if action == sqlite3.SQLITE_DELETE and table == 'requests':
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def restricted_store(ctx, *, readonly=False):
+            db = open_store(ctx, readonly=readonly)
+            if not readonly:
+                db.set_authorizer(deny_cleanup)
+            return db
+
+        with patch.object(store, 'open_store', side_effect=restricted_store):
+            errors = [self.dispatch(request) for _ in range(2)]
+        self.assertEqual([(r['status'], r['reason'], r['notify']) for r in errors],
+                         [('error', 'storage_error', True), ('error', 'storage_error', False)])
+        with patch.object(time, 'localtime', side_effect=AssertionError):
+            self.assertEqual(self.dispatch(request)['status'], 'unchanged')
+        self.assertEqual(list(self.vault.glob('notes/tercih-*.md')), [source])
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_clock_conversion_errors_skip_without_writing(self):
+        from beyin_v3_selection_store import open_store
+
+        _, _, opened = self.open_workspace('clock-error')
+        database = self.state / 'selective/suggestions.sqlite3'
+        before = database.read_bytes()
+        expected = {'status': 'skipped', 'reason': 'expired', 'notify': False,
+                    'target_kind': 'preference'}
+        with local_clock('UTC-3'):
+            for module, name in ((time, 'localtime'), (self.timed, 'next_local_day_start')):
+                for error in (OSError, ValueError, OverflowError, TypeError):
+                    with self.subTest(operation=name, error=error.__name__):
+                        real = getattr(module, name)
+                        request = self.envelope(opened)
+                        # Fail only at first acceptance. A second wall-clock check would
+                        # see a working clock and incorrectly change the result.
+                        failures = chain((error(),), repeat(DEFAULT))
+                        with patch.object(module, name, side_effect=failures, wraps=real) as clock:
+                            self.assertEqual(self.dispatch(request), expected)
+                            self.assertEqual(clock.call_count, 1)
+            self.assertEqual(list(self.vault.rglob('tercih-*.md')), [])
+            self.assertEqual(database.read_bytes(), before)
+            self.assertFalse((database.parent / 'faults.sqlite3').exists())
+            with closing(open_store(self.ctx, readonly=True)) as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM requests').fetchone()[0], 0)
 
     def test_installed_global_request(self):
         installed = install(self.vault, self.state, dict(self.env, BEYIN_UPDATES_OFF='1'))

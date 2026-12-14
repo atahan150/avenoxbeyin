@@ -10,7 +10,6 @@ import secrets
 import sqlite3
 import stat
 import sys
-import time
 
 import beyin_v3_notes as notes
 from beyin_v3_selection_state import _directory, _encode, _hex, _root, inspect_state
@@ -392,7 +391,7 @@ def reserve(db, ctx, request: dict, route: str, target: dict, *, resume=False) -
 
 
 def _reserve(db, ctx, request, route, target, *, resume):
-    from beyin_v3_selection import _issued_at, _lock_owner, _publication_target, cli_error, evaluate
+    from beyin_v3_selection import _issued_at, _lock_owner, _publication_target, _today_deadline, cli_error, evaluate
 
     if _lock_owner(ctx) is None or not isinstance(db, _Connection) or not db.in_transaction:
         raise StoreError
@@ -416,11 +415,18 @@ def _reserve(db, ctx, request, route, target, *, resume):
     request_key = (vault_id, selection['harness'], selection['request_id'])
     previous = db.execute(
         'SELECT * FROM requests WHERE vault_id=? AND harness=? AND request_id=?', request_key).fetchone()
+    issued = _issued_at(selection) if previous is None else None
+    fresh = issued is not None and abs(clock - issued) <= _FRESHNESS
+    expiry_us = None
+    if fresh and selection['class'] == 'today' and not (resume and route == 'queue'):
+        deadline = _today_deadline(issued, clock)
+        if deadline is None:
+            return _skip('expired')
+        expiry_us = _microseconds(deadline[1])
     db.execute("DELETE FROM requests WHERE accept_until<=? AND status NOT IN ('pending', 'partial')", (now,))
     db.execute(
         """UPDATE requests SET fingerprint=NULL, expires_at=NULL, suggestion_id=NULL
            WHERE accept_until<=? AND fingerprint IS NOT NULL""", (now,))
-    expiry_us = None
     if previous is not None:
         expiry_us = previous['expires_at']
         if now >= previous['accept_until'] or expiry_us is not None and now >= expiry_us:
@@ -430,14 +436,8 @@ def _reserve(db, ctx, request, route, target, *, resume):
     else:
         if resume and route == 'queue':
             return _skip('conflict')
-        issued = _issued_at(selection)
-        if abs(clock - issued) > _FRESHNESS:
+        if not fresh:
             return _skip('expired')
-        if selection['class'] == 'today':
-            from beyin_v3_timed import next_local_day_start
-            if time.localtime(issued.timestamp())[:3] != time.localtime(clock.timestamp())[:3]:
-                return _skip('expired')
-            expiry_us = _microseconds(datetime.fromisoformat(next_local_day_start(clock)).astimezone(timezone.utc))
 
     # Bind canonical policy and payload without retaining any user text or path.
     policy = {name: value for name, value in selection.items() if name != 'session'}

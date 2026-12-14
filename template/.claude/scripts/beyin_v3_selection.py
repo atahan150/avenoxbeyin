@@ -94,6 +94,21 @@ def _issued_at(selection):
     return instant
 
 
+def _today_deadline(issued, accepted_at):
+    """Return the exact deadline and its UTC instant for a first same-day acceptance."""
+    import time
+    from beyin_v3_timed import next_local_day_start, parse_instant
+
+    try:
+        if time.localtime(issued.timestamp())[:3] != time.localtime(accepted_at.timestamp())[:3]:
+            return None
+        stamp = next_local_day_start(accepted_at)
+        deadline = parse_instant(stamp)
+    except (OSError, ValueError, OverflowError, TypeError):
+        return None
+    return (stamp, deadline) if deadline is not None and deadline > accepted_at else None
+
+
 def _session_schema(selection, *, full=False):
     _expect(isinstance(selection, dict) and _SESSION_FIELDS <= selection.keys()
             and type(selection['v']) is int and selection['v'] == 1
@@ -501,16 +516,10 @@ def evaluate(context, selection: dict, operation: str, proposed_change: dict, *,
             return result('skipped', 'expired')
         expires = None
         if kind == 'today' and check_freshness:
-            import time
-            from beyin_v3_timed import next_local_day_start, parse_instant
-            try:
-                same_day = time.localtime(now.timestamp())[:3] == time.localtime(issued.timestamp())[:3]
-                expires = next_local_day_start(now) if same_day else None
-            except (OSError, ValueError, OverflowError, TypeError):
-                expires = None
-            deadline = parse_instant(expires)
-            if deadline is None or deadline <= now:
+            deadline = _today_deadline(issued, now)
+            if deadline is None:
                 return result('skipped', 'expired')
+            expires, _ = deadline
         reason = _scan(ctx, proposed_change)
         if reason is None and check_source and any(
                 key in proposed_change for key in ('source', 'refs', 'preference_override')):
@@ -760,7 +769,7 @@ def _dispatch_rule(ctx, request):
 def _dispatch_today(ctx, request):
     from beyin_v3_selection_content import _excluded, today_change
     from beyin_v3_selection_publish import _transaction, publish, reconcile_pending
-    from beyin_v3_selection_store import StoreError, reserve
+    from beyin_v3_selection_store import reserve
 
     op, selection, payload = request['op'], request['selection'], request['payload']
     decision = evaluate(ctx, selection, op, payload, check_freshness=False)
@@ -782,27 +791,21 @@ def _dispatch_today(ctx, request):
             source = _publication_target(ctx, op, payload, target, selection)
             if _excluded(ctx, source):
                 return result('skipped', 'sensitive')
-            try:
-                with _transaction(ctx) as (db, _):
-                    reservation = reserve(db, ctx, request, 'direct', target or {}, resume=True)
-                    if reservation.get('accepted'):
-                        accepted_at, expiry = reservation['accepted_at'], reservation['expires_at']
-                        change = today_change(ctx, target, dict(payload, request_id=selection['request_id'],
-                                                                expires_at=expiry), accepted_at)
-                        reason = change.get('reason')
-                        if reason is None:
-                            _, reason = _prepared_permit(
-                                ctx, selection, op, payload, target,
-                                {'target': source, 'expected': None, 'final': change['final']},
-                                preference_reservation=(accepted_at, expiry))
-                        if reason:
-                            db.rollback()
-                            return result('skipped', reason)
-            except StoreError:
-                # The ledger owns first acceptance and computes the deadline. Distinguish
-                # an unresolvable local clock from a storage error without retrying a write.
-                checked = evaluate(ctx, selection, op, payload)
-                return checked if checked.get('reason') == 'expired' else result('error', 'storage_error')
+            with _transaction(ctx) as (db, _):
+                reservation = reserve(db, ctx, request, 'direct', target or {}, resume=True)
+                if reservation.get('accepted'):
+                    accepted_at, expiry = reservation['accepted_at'], reservation['expires_at']
+                    change = today_change(ctx, target, dict(payload, request_id=selection['request_id'],
+                                                            expires_at=expiry), accepted_at)
+                    reason = change.get('reason')
+                    if reason is None:
+                        _, reason = _prepared_permit(
+                            ctx, selection, op, payload, target,
+                            {'target': source, 'expected': None, 'final': change['final']},
+                            preference_reservation=(accepted_at, expiry))
+                    if reason:
+                        db.rollback()
+                        return result('skipped', reason)
             if not reservation.get('accepted'):
                 return result(reservation['status'], reservation.get('reason', reservation['status']))
             parent = (ctx.vault / source).parent
