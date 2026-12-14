@@ -174,7 +174,8 @@ APP_JS = r"""
       const error = new Error((data && data.mesaj) || ('HTTP ' + response.status));
       error.status = response.status;
       error.reason = data && data.reason;
-      if (data && typeof data.mesaj === 'string' && data.mesaj !== data.reason) {
+      if (data && typeof data.mesaj === 'string' && data.mesaj !== data.reason &&
+          Object.prototype.hasOwnProperty.call(SELECTIVE_FAULT_TEXT, data.reason)) {
         error.selectionNotice = data.mesaj;
       }
       throw error;

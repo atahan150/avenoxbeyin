@@ -22,6 +22,9 @@ from beyin_v3_selection_store import open_store
 from beyin_v3_sync import parse
 
 
+HTTP_SKIPPED = {'conflict': 409, 'expired': 410}
+
+
 class Interrupted(BaseException):
     pass
 
@@ -123,6 +126,7 @@ class SelectionApprovalTest(SelectionCase):
         source.parent.mkdir()
         status, body = self.post('onayla', fresh)
         self.assertEqual((status, body['reason']), (409, 'conflict'))
+        self.assertEqual(body['mesaj'], 'conflict')
         self.assertFalse(source.exists())
 
     def test_two_tabs(self):
@@ -321,6 +325,16 @@ class SelectionApprovalTest(SelectionCase):
         self.assertEqual(messages, [first, ''])
         self.assertEqual(self.notes(), [])
 
+    def test_publication_skip_keeps_visible_reason(self):
+        self.add()
+        for reason in ('conflict', 'expired'):
+            row, = self.view()
+            skipped = {'status': 'skipped', 'reason': reason, 'target_kind': 'note', 'notify': False}
+            with patch.object(pool, 'publish_approval', return_value=skipped):
+                status, body = self.post('onayla', row)
+            self.assertEqual((status, body['reason'], body['mesaj']), (HTTP_SKIPPED[reason], reason, reason))
+            self.assertEqual(self.notes(), [])
+
     def indexed_sources(self):
         import sqlite3
 
@@ -388,7 +402,8 @@ class SelectionApprovalTest(SelectionCase):
                         self.assertEqual(self.post('onayla', row)[0], 503)
                 elif fault == 'expired':
                     self.now += timedelta(days=30)
-                    self.assertEqual(self.post('onayla', row)[0], 410)
+                    status, body = self.post('onayla', row)
+                    self.assertEqual((status, body['mesaj']), (410, 'expired'))
                     self.assertNotIn(row['id'], {item['id'] for item in self.view()})
                 else:
                     self.assertEqual(self.post('onayla', row)[0], 200)

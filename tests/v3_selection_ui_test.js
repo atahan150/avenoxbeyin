@@ -198,7 +198,8 @@ async function actions() {
   stale.click();
   await respond(sent(b, suggestions + '/onayla', {
     id: row().id, revision: 1, token: 'approve-1',
-  }), { reason: 'conflict' }, 409);
+  }), { reason: 'conflict', mesaj: '' }, 409);
+  assert.match(b.get('oneri-durum').text(), /Görünüm değişti/);
   await respond(b.next(suggestions), { suggestions: [row(2)] });
   assert.equal(b.requests.filter(request => request.path.endsWith('/onayla')).length, 1);
   assert.notEqual(button(b.get('oneri-listesi'), 'Onayla'), stale);

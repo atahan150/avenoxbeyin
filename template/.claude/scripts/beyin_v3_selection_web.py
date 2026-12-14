@@ -153,7 +153,7 @@ def perform_suggestion_action(server, session, path, data):
         review, = review_views(context, edited=result)
         return {'suggestion': _render_suggestion(server, session, review)}
     if result['status'] not in ('written', 'unchanged', 'partial', 'rejected'):
-        raise ActionError(result['reason'], result=result)
+        raise ActionError(result['reason'], result=result if result['status'] == 'error' else None)
     return result
 
 
