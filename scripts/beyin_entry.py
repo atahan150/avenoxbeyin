@@ -2222,7 +2222,21 @@ def main(argv=None):
             if Path(selection.__file__).parent != directory:
                 raise ValueError
             cli = load_cli(directory)
-            config = selection.runtime_pin(config_path, info, RUNTIME_PIN_BYTES)
+            try:
+                config = selection.runtime_pin(config_path, info, RUNTIME_PIN_BYTES)
+            except json.JSONDecodeError as exc:
+                if selected_argv and selected_argv != ['doctor']:
+                    raise
+                # Only a bare diagnostic gets a parse position. Never render the exception or its document.
+                reason = 'Expecting value' if exc.msg == 'Expecting value' else 'Invalid JSON'
+                error = {'error': 'ValueError', 'message': (
+                    'Kurulum ayari okunamadi: .beyin-runtime.json gecerli JSON degil '
+                    f'({reason}: line {exc.lineno} column {exc.colno} (char {exc.pos})).')}
+                if '--json' not in argv and ('--human' in argv or sys.stdout.isatty()):
+                    print_human(human_result(error, 'doctor'), sys.stderr)
+                else:
+                    print_error(error)
+                return 1
             raw_state = config.get('state') if isinstance(config, dict) else None
             if not isinstance(raw_state, str) or not raw_state.strip():
                 raise ValueError

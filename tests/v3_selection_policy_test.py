@@ -322,24 +322,35 @@ class SelectionPolicyTest(SelectionCase):
             'def audit(event, args):\n'
             '    if event == "open" and not isinstance(args[0], int) and Path(os.fsdecode(args[0])) == watched:\n'
             '        print("synthetic-input-opened", file=sys.stderr)\n'
+            '    if event == "sqlite3.connect" or (event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT)):\n'
+            '        print("synthetic-write-attempt", file=sys.stderr)\n'
             'sys.addaudithook(audit)\n'
             'sys.argv = sys.argv[2:]\n'
             'runpy.run_path(sys.argv[0], run_name="__main__")\n',
             encoding='utf-8',
         )
 
-        def check(route, args, reason='invalid_request', *, root=None):
+        def run_checked(route, args, *, root=None, payload=None):
             vault = root or self.vault
             script = vault / 'beyin.py' if route == 'installed' else ROOT / 'scripts/beyin_v3.py'
             flags = [] if route == 'installed' else ['--vault', vault, '--state', self.state, '--json']
-            done = run_python(probe, [content, script, *flags, *args], self.project, self.env)
+            done = run_python(probe, [content, script, *flags, *args], self.project, self.env, payload)
             token = marker.encode()
             stdout_hits, stderr_hits = done.stdout.count(token), done.stderr.count(token)
             log_hits = sum(path.read_bytes().count(token) for folder in (self.vault, self.state)
                            for path in folder.rglob('*') if path.is_file() and 'log' in path.name)
             input_opens = done.stderr.count(b'synthetic-input-opened')
             self.assertEqual((stdout_hits, stderr_hits, log_hits, input_opens), (0, 0, 0, 0))
-            self.assertEqual(self.cli_result(done)['reason'], reason)
+            self.assertNotIn(b'synthetic-write-attempt', done.stderr)
+            for path in (vault, self.state, self.project):
+                self.assertNotIn(os.fsencode(path), done.stdout + done.stderr)
+            return done
+
+        def check(route, args, reason='invalid_request', *, root=None, payload=None):
+            done = run_checked(route, args, root=root, payload=payload)
+            self.assertEqual(self.cli_result(done), {
+                'status': 'error', 'reason': reason, 'notify': False, 'target_kind': 'none',
+            })
 
         for legacy_mode in ('legacy', 'off'):
             if legacy_mode == 'off':
@@ -361,8 +372,29 @@ class SelectionPolicyTest(SelectionCase):
                         reason = 'config_error' if mode == 'config_error' and args[0] in (
                             'note-create', 'ingest-server') else 'invalid_request'
                         check(route, args, reason)
-        (self.vault / '.beyin-runtime.json').write_text('{"state": "' + marker, encoding='utf-8')
-        check('installed', ['note-create', '--file', content], 'config_error')
+        pin = self.vault / '.beyin-runtime.json'
+        pin.write_text('{"state": ' + str(content) + '}', encoding='utf-8')
+        message = ('Kurulum ayari okunamadi: .beyin-runtime.json gecerli JSON degil '
+                   '(Expecting value: line 1 column 11 (char 10)).')
+        for args in (['doctor', '--json'], ['--human', 'doctor'], ['--json']):
+            with self.subTest(diagnostic=args):
+                done = run_checked('installed', args)
+                self.assertEqual((done.returncode, done.stdout), (1, b''))
+                if '--json' in args:
+                    self.assertEqual(json.loads(done.stderr), {'error': 'ValueError', 'message': message})
+                else:
+                    self.assertEqual(done.stderr.decode().strip(), 'Islem tamamlanamadi: ' + message)
+        for args in (['doctor', '--' + marker], ['doctor', '--json', '--file', content],
+                     ['--state', content, 'doctor', '--human'], ['note-create', '--file', content],
+                     ['selective-write', '--file', content], ['selective-write']):
+            with self.subTest(broken_pin_command=args[0]):
+                check('installed', args, 'config_error', payload=self.control('block_session'))
+        pin.write_text(json.dumps({'state': str(content)})[:-2], encoding='utf-8')
+        done = run_checked('installed', ['--json', 'doctor'])
+        self.assertEqual((done.returncode, done.stdout), (1, b''))
+        self.assertEqual(json.loads(done.stderr), {'error': 'ValueError', 'message': (
+            'Kurulum ayari okunamadi: .beyin-runtime.json gecerli JSON degil '
+            '(Invalid JSON: line 1 column 11 (char 10)).')})
         check('source', ['note-create', '--file', content], 'config_error', root=self.root / marker)
         other = self.context('legacy-alias')
         args = ['--vault', other.vault, '--state', other.state, '--va', self.vault, '--st', self.state,
