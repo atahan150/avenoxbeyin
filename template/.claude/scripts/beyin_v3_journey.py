@@ -770,6 +770,8 @@ def write_journey(vault, state, result):
     from beyin_v3_index import dir_key, exclusions
     from beyin_v3_note_metadata import staged_note
     from beyin_v3_notes import _unlinked, vault_locked
+    from beyin_v3_selection import require_legacy
+    require_legacy(vault, state)
     keys, report = exclusions(state, vault)
     if (report and report.get('error')) or any(dir_key(part) in keys for part in ('knowledge', 'v3')):
         raise ValueError('Journey destination is excluded or its index settings are invalid')
@@ -778,6 +780,7 @@ def write_journey(vault, state, result):
     pages = [('journey.md', 'page', format_human({k: result[k] for k in ('months', 'totals', 'omitted', 'opened_threads')}) + '\n'),
              ('MOC.md', 'moc', '# Yolculuk\n\n- [[knowledge/v3/journey|Aylık kayıt sayıları]]\n')]
     with vault_locked(vault):
+        require_legacy(vault, state)
         for parent in (folder.parent, folder):
             _unlinked(parent)
             parent.mkdir(exist_ok=True)

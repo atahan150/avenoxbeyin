@@ -2340,10 +2340,17 @@ class MemoryStore:
 
     def ingest(self, record):
         self._require_writable()
+        from beyin_v3_notes import vault_locked
+        from beyin_v3_selection import cli_context, legacy_write_reason, LegacyWriteDenied, managed_import, require_legacy
+        if reason := legacy_write_reason(self.vault_root, self.state_dir):
+            if reason == 'config_error':
+                raise LegacyWriteDenied(reason)
+            return managed_import(cli_context(self.vault_root, self.state_dir), record)
         record = self._validate(record)
         check_timed_write(record)
         payload = _json(record)
-        with self._connect() as db:
+        with vault_locked(self.vault_root), self._connect() as db:
+            require_legacy(self.vault_root, self.state_dir)
             db.execute("BEGIN IMMEDIATE")
             old = db.execute("SELECT payload FROM records WHERE id=?", (record["id"],)).fetchone()
             if old:
@@ -2354,11 +2361,19 @@ class MemoryStore:
                 db.execute("INSERT INTO events(event_type,record_id,revision,record) VALUES ('ingest',?,?,?)", (record["id"], record["revision"], payload))
         return record
 
-    def update_task(self, id, expected_revision, changes):
+    def update_task(self, id, expected_revision, changes, *, selection=None):
         self._require_writable()
+        from beyin_v3_notes import vault_locked
+        from beyin_v3_selection import cli_context, managed_ingress, require_legacy
+        if selection is not None:
+            return managed_ingress(cli_context(self.vault_root, self.state_dir), 'task_update',
+                                   {'selection': selection, 'id': id, 'expected_revision': expected_revision,
+                                    'changes': changes})
+        require_legacy(self.vault_root, self.state_dir)
         if not isinstance(changes, dict) or {"id", "revision"} & changes.keys():
             raise ValueError("id and revision cannot be changed")
-        with self._connect() as db:
+        with vault_locked(self.vault_root), self._connect() as db:
+            require_legacy(self.vault_root, self.state_dir)
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT payload FROM records WHERE id=?", (id,)).fetchone()
             if not row:
@@ -2418,15 +2433,20 @@ class MemoryStore:
                 for row in rows if effective_visibility(record := json.loads(row[4])) in allowed and
                 row[0] > quarantined.get(record.get("source"), 0) and not _untrusted(record)]
 
-    def submit_receipt(self, event_id, summary, refs, harness, links=None):
+    def submit_receipt(self, event_id, summary, refs, harness, links=None, *, selection=None):
         self._require_writable()
         from beyin_v3_notes import vault_locked
-        from beyin_v3_selection_state import Context, inspect_state
-        ctx = Context(self.vault_root, self.state_dir, lambda: datetime.now(timezone.utc))
+        from beyin_v3_selection import cli_context, legacy_write_reason, managed_ingress
+
+        if selection is not None:
+            if links is not None or not isinstance(selection, dict) or harness != selection.get('harness'):
+                raise ReceiptConflict('invalid_request')
+            return managed_ingress(cli_context(self.vault_root, self.state_dir), 'receipt',
+                                   {'selection': selection, 'event_id': event_id, 'summary': summary, 'refs': refs})
 
         def require_legacy():
-            if inspect_state(ctx)['mode'] not in ('legacy', 'off'):
-                raise ReceiptConflict('legacy receipt publication blocked by selective recording')
+            if reason := legacy_write_reason(self.vault_root, self.state_dir):
+                raise ReceiptConflict(reason)
 
         require_legacy()
         if not isinstance(event_id, str) or not event_id.strip():

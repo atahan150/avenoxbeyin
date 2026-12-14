@@ -428,6 +428,8 @@ def _validate_request(engine, request):
 
 def create(engine, request):
     """Create or attach one explicit selection using the ordinary CAS note writer."""
+    from beyin_v3_selection import require_legacy
+    require_legacy(engine.root, engine.state)
     _validate_request(engine, request)
     # Index newly added ordinary notes before checking their effective identities.
     # This scan does not reconcile or edit any existing homepage.
@@ -442,6 +444,8 @@ def create(engine, request):
 
 
 def _create_locked(engine, request):
+    from beyin_v3_selection import require_legacy
+    require_legacy(engine.root, engine.state)
     scopes = read_project_scopes(engine.root)
     superseded = engine.store._superseded_ids()
     page = request['source']

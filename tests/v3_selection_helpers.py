@@ -39,3 +39,23 @@ class SelectionCase(unittest.TestCase):
         vault.mkdir(parents=True)
         state.mkdir(mode=0o700)
         return self.selection.Context(vault, state, lambda: self.now)
+
+
+def tree_bytes(root):
+    """Include empty directories so a refused operation cannot hide setup work."""
+    return {path.relative_to(root).as_posix(): None if path.is_dir() else path.read_bytes()
+            for path in root.rglob('*')}
+
+
+def content_rows(store):
+    with store._connect() as db:
+        return tuple(tuple(db.execute(f'SELECT * FROM {table} ORDER BY 1'))
+                     for table in ('records', 'events', 'receipts'))
+
+
+def side_effects(before, after, old_rows, new_rows, copies, temps, remote_calls):
+    paths = {path for path in before.keys() | after.keys() if before.get(path, ...) != after.get(path, ...)}
+    inbox = sum('inbox' in path.casefold() or 'yakala' in path.casefold() for path in paths)
+    db_rows = sum(len(set(new) - set(old)) + len(set(old) - set(new))
+                  for old, new in zip(old_rows, new_rows))
+    return len(paths) - inbox, db_rows, inbox, copies, temps, remote_calls

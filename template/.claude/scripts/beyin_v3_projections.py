@@ -1103,24 +1103,26 @@ def record_checkpoints(engine, events):
                            (event['project'], event['project_id'], event['harness'], event['session']))
 
 
-def record_work_checkpoints(db, events):
+def record_work_checkpoints(db, event, source_digest):
     """Bind receipt checkpoint scope from the verified work sources."""
     _checkpoint_schema(db)
     db.execute('CREATE TABLE IF NOT EXISTS selective_receipt_checkpoints ('
                'digest TEXT PRIMARY KEY, harness TEXT NOT NULL, session TEXT NOT NULL, '
-               'project_id TEXT, work_scope TEXT NOT NULL, project TEXT)')
-    for event in events:
-        db.execute(
-            'INSERT INTO receipt_checkpoints(harness,session,at,project,project_id,work_scope) VALUES (?,?,?,?,?,?) '
-            'ON CONFLICT(harness,session) DO UPDATE SET project=excluded.project, project_id=excluded.project_id, '
-            'work_scope=excluded.work_scope WHERE receipt_checkpoints.work_scope IS NULL OR '
-            "(excluded.work_scope='project' AND receipt_checkpoints.work_scope='global') OR "
-            '(receipt_checkpoints.work_scope=excluded.work_scope AND receipt_checkpoints.project_id IS excluded.project_id)',
-            (event['harness'], event['session'], 0, event.get('project'), event.get('project_id'), event['work_scope']))
-        # A session can span both explicit global work and its bound project.
-        db.execute('INSERT OR IGNORE INTO selective_receipt_checkpoints VALUES (?,?,?,?,?,?)',
-                   (hashlib.sha256(event['event_id'].encode()).hexdigest(), event['harness'], event['session'],
-                    event.get('project_id'), event['work_scope'], event.get('project')))
+               'project_id TEXT, work_scope TEXT NOT NULL, project TEXT, source_digest TEXT)')
+    if not any(row[1] == 'source_digest' for row in db.execute('PRAGMA table_info(selective_receipt_checkpoints)')):
+        db.execute('ALTER TABLE selective_receipt_checkpoints ADD COLUMN source_digest TEXT')
+    db.execute(
+        'INSERT INTO receipt_checkpoints(harness,session,at,project,project_id,work_scope) VALUES (?,?,?,?,?,?) '
+        'ON CONFLICT(harness,session) DO UPDATE SET project=excluded.project, project_id=excluded.project_id, '
+        'work_scope=excluded.work_scope WHERE receipt_checkpoints.work_scope IS NULL OR '
+        "(excluded.work_scope='project' AND receipt_checkpoints.work_scope='global') OR "
+        '(receipt_checkpoints.work_scope=excluded.work_scope AND receipt_checkpoints.project_id IS excluded.project_id)',
+        (event['harness'], event['session'], 0, event.get('project'), event.get('project_id'), event['work_scope']))
+    # A session can span both explicit global work and its bound project.
+    db.execute('INSERT INTO selective_receipt_checkpoints VALUES (?,?,?,?,?,?,?) '
+               'ON CONFLICT(digest) DO UPDATE SET source_digest=excluded.source_digest',
+               (hashlib.sha256(event['event_id'].encode()).hexdigest(), event['harness'], event['session'],
+                event.get('project_id'), event['work_scope'], event.get('project'), source_digest))
 
 
 def _latest_receipts(db):
@@ -1377,6 +1379,8 @@ def is_actionable_sync_warning(item):
 
 def _archive_receipt_view(engine, path, expected_hash, _hash):
     """Durably preserve one proven view in a unique, vault-local archive."""
+    from beyin_v3_selection import require_legacy
+    require_legacy(engine.root, engine.state)
     relative = path.relative_to(engine.root).as_posix()
     path = engine._path(relative, existing=True)
     raw = path.read_bytes()
@@ -1613,14 +1617,16 @@ def _receipt_view_contents(engine, db, warnings=None, *, include_human_daily=Fal
             if not event.get('work_scope'):
                 continue
             checkpoint = db.execute(
-                'SELECT 1 FROM selective_receipt_checkpoints WHERE digest=? AND harness=? AND session=? '
+                'SELECT source_digest FROM selective_receipt_checkpoints WHERE digest=? AND harness=? AND session=? '
                 'AND project_id IS ? AND work_scope=?',
                 (_hash(event['event_id']), event['harness'], event['session'], event.get('project_id'),
                  event['work_scope'])).fetchone()
-            if not checkpoint:
+            if not checkpoint or not checkpoint[0]:
                 continue
             try:
-                if engine._receipt_event(source) != event:
+                from beyin_v3_selection import _read_source
+                raw = _read_source(engine._selection_context(), source)
+                if raw is None or _hash(raw) != checkpoint[0] or engine._receipt_event(source, raw=raw) != event:
                     continue
             except (ValueError, OSError):
                 continue
@@ -1879,18 +1885,60 @@ def _receipt_view_matches(engine, db, relative, raw, tracked, _hash):
 
 def project_receipts(engine, db, warnings=None, recover_views=False, recovered=None, desired=None,
                      allow_view_writes=True):
-    if engine._legacy_writes_blocked():
+    if reason := engine._legacy_write_reason():
+        if recover_views:
+            from beyin_v3_selection import cli_error
+            return cli_error(reason)
         return []
     return _project_receipts(engine, db, warnings, recover_views, recovered, desired, allow_view_writes)
 
 
-def project_work_receipts(engine, db):
-    """Publish only verified selective outcomes during receipt readback."""
-    desired = _receipt_view_contents(engine, db, work_only=True)
-    return _project_receipts(engine, db, [], False, None, desired, True, work_only=True)
+def project_work_receipts(engine, db, ctx=None, request=None, proof=None):
+    """Only the live, admitted receipt publication may materialize work views."""
+    return _project_receipts(engine, db, [], False, None, None, True, admission=(ctx, request, proof))
 
 
-def _project_receipts(engine, db, warnings, recover_views, recovered, desired, allow_view_writes, *, work_only=False):
+def _authorize_work_view(engine, ctx, request, proof):
+    from beyin_v3_selection import LegacyWriteDenied, _lock_owner, _publication_target, evaluate
+    from beyin_v3_selection_publish import _admission, snapshot
+    from beyin_v3_selection_store import _mac
+
+    if (ctx is None or request is None or not proof or ctx.vault != engine.root or ctx.state != engine.state
+            or _lock_owner(ctx) is None or request['op'] != 'receipt'):
+        raise LegacyWriteDenied('invalid_request')
+    selection, payload = request['selection'], request['payload']
+    decision = evaluate(ctx, selection, 'receipt', payload, check_freshness=False, report=False)
+    if not decision.get('accepted'):
+        raise LegacyWriteDenied(decision['reason'])
+    source = _publication_target(ctx, 'receipt', payload, None, selection)
+    key, _, marker, state = _admission(ctx, {'request': request, 'route': 'direct'})
+    binding = [selection['generation'], decision['target'], decision['session'], 'receipt', [source]]
+    if (state not in ('pending', 'partial') or marker is None or marker['phase'] != 'ready'
+            or marker['operation'] != 'receipt' or marker['authority'] != _mac(key, 'authority', binding)
+            or len(marker['targets']) != 1 or not marker['targets'][0]['published']
+            or marker['targets'][0]['source'] != _mac(key, 'target', source)
+            or marker['targets'][0]['final'] != _mac(key, 'digest', proof['digest'])
+            or snapshot(ctx, source) != proof):
+        raise LegacyWriteDenied('conflict')
+    event = engine._receipt_event(source)
+    from beyin_v3_selection_work import matches_scope
+    if (event['summary'] != _receipt_lf(payload['result']) or event['refs'] != payload['refs']
+            or event.get('next_step') != payload.get('next_step') or event['harness'] != selection['harness']
+            or not matches_scope(event, decision['target'])):
+        raise LegacyWriteDenied('conflict')
+    return event
+
+
+def _project_receipts(engine, db, warnings, recover_views, recovered, desired, allow_view_writes, *, admission=None):
+    work_only = admission is not None
+    if work_only:
+        event = _authorize_work_view(engine, *admission)
+        engine._protect_receipt_refs(db, event)
+        record_work_checkpoints(db, event, admission[2]['digest'])
+        desired = _receipt_view_contents(engine, db, work_only=True)
+        recover_views = False
+    elif engine._legacy_writes_blocked():
+        return []
     _hash, atomic, _ = engine.projection_helpers()
     _record_excluded_dirs(engine, db)
     _record_unreadable_sources(engine, db)

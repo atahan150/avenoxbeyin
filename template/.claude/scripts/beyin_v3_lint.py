@@ -963,10 +963,13 @@ def _replace_if_unchanged(path, data, expected):
             os.unlink(temporary)
 
 
-def generate_moc(vault_root, target_folder="knowledge", moc_filename="MOC.md"):
+def generate_moc(vault_root, target_folder="knowledge", moc_filename="MOC.md", *, state=None):
     from types import SimpleNamespace
     from beyin_v3_notes import locked
+    from beyin_v3_selection import require_legacy
+    require_legacy(vault_root, state)
     with locked(SimpleNamespace(root=Path(vault_root).resolve())):
+        require_legacy(vault_root, state)
         return _generate_moc(vault_root, target_folder, moc_filename)
 
 
@@ -1129,6 +1132,6 @@ def manage(vault_root, action, folder=None, moc_file="MOC.md", *, state=None):
         return lint_vault(vault_root, folder=folder, state=state)
     elif action == "moc":
         target = folder or "knowledge"
-        return generate_moc(vault_root, target_folder=target, moc_filename=moc_file)
+        return generate_moc(vault_root, target_folder=target, moc_filename=moc_file, state=state)
     else:
         raise ValueError(f"unknown lint/moc action: {action}")

@@ -77,7 +77,17 @@ def _slugify(text: str, max_length: int = 40) -> str:
 
 def save_capture(vault: Path, data: dict | str, now: datetime | None = None) -> tuple[Path, int]:
     """Save an incoming capture append-only into vault inbox."""
+    from beyin_v3_notes import vault_locked
+    from beyin_v3_selection import require_legacy
+    require_legacy(vault)
     vault = Path(vault).resolve()
+    with vault_locked(vault):
+        return _save_capture(vault, data, now)
+
+
+def _save_capture(vault, data, now):
+    from beyin_v3_selection import require_legacy
+    require_legacy(vault)
     inbox_dir = _find_inbox_dir(vault)
 
     now = now or datetime.now(timezone.utc)
@@ -373,6 +383,13 @@ class IngestHandler(BaseHTTPRequestHandler):
                 self._send_json(401, {"error": "unauthorized", "message": "Invalid or missing Bearer token"})
                 return
 
+        from beyin_v3_selection import cli_error, legacy_write_reason
+        if reason := legacy_write_reason(self.vault):
+            self.close_connection = True
+            self._send_json(503 if reason == "config_error" else 403,
+                            cli_error("config_error" if reason == "config_error" else "session_unverified"))
+            return
+
         # Read and bound request body
         cl_header = self.headers.get("Content-Length")
         if cl_header is None:
@@ -430,6 +447,7 @@ class IngestHandler(BaseHTTPRequestHandler):
         if not isinstance(data, (dict, str)):
             self._send_json(400, {"error": "invalid_payload"})
             return
+        from beyin_v3_selection import LegacyWriteDenied
         try:
             target_path, nbytes = save_capture(self.vault, data)
             rel = target_path.resolve().relative_to(self.vault.resolve()).as_posix()
@@ -439,6 +457,9 @@ class IngestHandler(BaseHTTPRequestHandler):
                 "bytes": nbytes,
                 "message": "Kayit basariyla gelen kutusuna eklendi."
             })
+        except LegacyWriteDenied as exc:
+            self._send_json(503 if str(exc) == "config_error" else 403,
+                            cli_error("config_error" if str(exc) == "config_error" else "session_unverified"))
         except ValueError as exc:
             self._send_json(400, {"error": "bad_request", "message": str(exc)})
         except Exception:

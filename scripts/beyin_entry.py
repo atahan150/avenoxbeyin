@@ -2261,6 +2261,10 @@ def main(argv=None):
                 return selection.cli_response(selection.cli_stdin(ctx, sys.stdin))
             if restricted:
                 leading = selected_argv if selected_argv or not can_default else ['doctor']
+                managed = selection.managed_json_command(leading) if mode == 'on' else None
+                if managed:
+                    return selection.cli_response(selection.managed_cli_stdin(
+                        ctx, managed, sys.stdin, dry_run='--dry-run' in leading[1:]))
                 refused = selection.cli_gate(mode, leading)
                 if refused is not None:
                     return selection.cli_response(refused)

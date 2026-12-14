@@ -92,7 +92,12 @@ class SelectionIndexTest(SelectionCase):
             with self.subTest(mode=mode):
                 self.setup_fixture(mode)
                 if mode in ('on', 'config_error'):
-                    self.assert_index_only(lambda: self.engine.sync(recover_views=True))
+                    before = snapshot(self.vault), self.non_index_state()
+                    self.assertEqual(self.engine.sync(recover_views=True),
+                                     {'status': 'error', 'reason': 'config_error' if mode == 'config_error'
+                                      else 'invalid_request', 'notify': False, 'target_kind': 'none'})
+                    self.assertEqual((snapshot(self.vault), self.non_index_state()), before)
+                    self.assert_index_only(self.engine.sync)
                 else:
                     with self.assertRaisesRegex(ValueError, 'pending source operation'):
                         self.engine.sync(index_only=True)
@@ -122,7 +127,8 @@ class SelectionIndexTest(SelectionCase):
                 projections = importlib.import_module('beyin_v3_projections')
                 with self.engine.store._connect() as db:
                     self.assertEqual(self.engine._recover(db), ([], []))
-                    self.assertEqual(projections.project_receipts(self.engine, db, recover_views=True), [])
+                    self.assertEqual(projections.project_receipts(self.engine, db, recover_views=True)['status'],
+                                     'error')
                 self.assertIsNone(homepages.adopt_existing(self.engine))
                 self.assertEqual(homepages.reconcile(self.engine)['updated'], 0)
                 with self.assertRaises(self.sync.RevisionConflict):

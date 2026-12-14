@@ -395,16 +395,16 @@ def _finish_marker(ctx, ref, marker, status, *, clear_fault=False):
         db.execute('DELETE FROM publications WHERE ref=?', (ref,))
 
 
-def _index(ctx, key, proven):
+def _index(ctx, key, proven, *, work_request=None):
     from beyin_v3_sync import SyncEngine
     engine = SyncEngine(ctx.vault, ctx.state)
     engine.index_existing(full=True)
     local_rules = {name: (store._mac(key, 'rule-source', name), store._mac(key, 'rule-index', state))
                    for name, state in proven.items() if Path(name).name == '.rules.md'}
-    return set(engine.verify_publications(proven, local_rules=local_rules))
+    return set(engine.verify_publications(proven, local_rules=local_rules, work_request=work_request, ctx=ctx))
 
 
-def _settle(ctx, key, ref, marker, parents, *, report=True, unpublished_only=False):
+def _settle(ctx, key, ref, marker, parents, *, report=True, unpublished_only=False, work_request=None):
     """Observe each target independently and never apply a change."""
     proven, before, conflicts = {}, [], False
     dirty = False
@@ -438,7 +438,7 @@ def _settle(ctx, key, ref, marker, parents, *, report=True, unpublished_only=Fal
         try:
             for name in proven:
                 notes._fsync_parent(ctx.vault / name)
-            indexed = _index(ctx, key, proven)
+            indexed = _index(ctx, key, proven, work_request=work_request)
             if indexed != proven.keys() or any(snapshot(ctx, name) != state for name, state in proven.items()):
                 return _result(ctx, marker, 'partial', _PENDING, ref, report=report)
         except _ERRORS:
@@ -463,7 +463,7 @@ def reconcile(ctx, ref: str) -> dict:
     return _reconcile(ctx, ref, report=True)
 
 
-def _reconcile(ctx, ref, *, report):
+def _reconcile(ctx, ref, *, report, work_request=None):
     if not _hex(ref, 32):
         return policy.cli_error()
     marker = None
@@ -488,7 +488,7 @@ def _reconcile(ctx, ref, *, report):
                 _, current = _key_and_marker(ctx, ref)
                 if current != marker:
                     raise _Conflict
-            return _settle(ctx, key, ref, marker, parents, report=report)
+            return _settle(ctx, key, ref, marker, parents, report=report, work_request=work_request)
     except _Conflict:
         return _result(ctx, marker, 'skipped', 'conflict', report=report) if marker else policy.cli_error('config_error')
     except TimeoutError:
@@ -794,7 +794,8 @@ def publish(ctx, accepted: dict, changes: tuple[dict, ...]) -> dict:
                 notes._fsync_parent(path)
                 marker['targets'][slot]['published'] = True
                 _save_marker(ctx, ref, marker)
-            result = _settle(ctx, key, ref, marker, parents)
+            result = _settle(ctx, key, ref, marker, parents,
+                             work_request=request if request['op'] == 'receipt' else None)
             if replaced and result['reason'] == 'conflict':
                 return _result(ctx, marker, 'partial', _PENDING, ref)
             return result

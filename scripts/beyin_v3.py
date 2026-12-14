@@ -2484,11 +2484,17 @@ def main(argv=None, return_result=False, outside_check=True, *, force_read_only=
             restricted = force_read_only or mode not in ('legacy', 'off')
             selected = command_args[:1] == [selection.COMMAND]
             if restricted or selected:
+                managed = (selection.managed_json_command(command_args)
+                           if mode == 'on' and not force_read_only and not invalid and json_count <= 1 else None)
+                if managed:
+                    result = selection.managed_cli_stdin(ctx, managed, sys.stdin,
+                                                         dry_run='--dry-run' in command_args[1:])
+                    return selection.cli_response(result, embedded=return_result)
                 refused = selection.cli_gate(mode, command_args, invalid=invalid or json_count > 1)
                 if refused is not None:
                     return selection.cli_response(refused, embedded=return_result)
                 if selected:
-                    if set(roots) != {'--vault', '--state'} or json_count != 1:
+                    if force_read_only or set(roots) != {'--vault', '--state'} or json_count != 1:
                         return selection.cli_response(selection.cli_error(), embedded=return_result)
                     return selection.cli_response(selection.cli_stdin(ctx, sys.stdin), embedded=return_result)
     if hasattr(sys.stdin, "reconfigure"):
@@ -4208,7 +4214,7 @@ def main(argv=None, return_result=False, outside_check=True, *, force_read_only=
         elif args.command == "moc":
             _ensure_scripts_path()
             import beyin_v3_lint as linter
-            result = linter.manage(vault, "moc", folder=args.folder, moc_file=args.file)
+            result = linter.manage(vault, "moc", folder=args.folder, moc_file=args.file, state=state)
         else:
             payload = request_json(args.file)
             if not isinstance(payload, dict):

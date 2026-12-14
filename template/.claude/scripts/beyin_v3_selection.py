@@ -1,7 +1,9 @@
 """Validate managed writes before any content reaches a writer."""
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -53,7 +55,7 @@ _ITEM_START = re.compile(r'(?:[-+*]\s|[0-9]+[.)]\s|#{1,6}\s|>|\x60{3}|~{3}|---+$
 _WORK_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}')
 _READ_COMMANDS = frozenset({
     'doctor', 'parts', 'context', 'note-read', 'recap', 'journey', 'history', 'triage',
-    'session-writes', 'observation', 'learn',
+    'session-writes', 'observation', 'learn', 'lint',
 })
 
 
@@ -485,7 +487,7 @@ def _prepared_permit(ctx, selection, op, payload, target, prepared, *,
 
 
 def evaluate(context, selection: dict, operation: str, proposed_change: dict, *,
-             check_freshness=True, check_source=True) -> dict:
+             check_freshness=True, check_source=True, report=True) -> dict:
     """Check current permission. The reservation ledger can defer the first-acceptance window."""
     ctx = context
     prepared = None
@@ -504,6 +506,8 @@ def evaluate(context, selection: dict, operation: str, proposed_change: dict, *,
     record = None
 
     def result(status, reason):
+        if not report:
+            return dict(cli_error(reason), status=status, target_kind=target_kind)
         return outcome(ctx, harness, record['raw_digest'] if record else None, status, reason, target_kind)
 
     if view['mode'] == 'config_error':
@@ -870,7 +874,7 @@ def _build_source(ctx, selection, op, payload, target, session):
 
 
 def _dispatch_source(ctx, request):
-    from beyin_v3_selection_publish import _admission, _transaction, publish, reconcile, reconcile_pending
+    from beyin_v3_selection_publish import _admission, _reconcile, _transaction, publish, reconcile_pending
     from beyin_v3_selection_store import finish, reserve
 
     op, selection, payload = request['op'], request['selection'], request['payload']
@@ -886,7 +890,8 @@ def _dispatch_source(ctx, request):
         return outcome(ctx, selection['harness'], session, status, reason, kind)
 
     accepted = {'route': 'direct', 'request': request}
-    reconcile_pending(ctx)
+    if op != 'receipt':
+        reconcile_pending(ctx)
     try:
         with notes.vault_locked(ctx.vault):
             checked = evaluate(ctx, selection, op, payload, check_freshness=False, check_source=False)
@@ -902,7 +907,8 @@ def _dispatch_source(ctx, request):
                     reserved = reserve(db, ctx, request, 'direct', target or {}, resume=True)
                 if not reserved.get('accepted'):
                     return result(reserved.get('reason', reserved.get('status', 'conflict')))
-                return reconcile(ctx, ref)
+                settled = _reconcile(ctx, ref, report=True, work_request=request if op == 'receipt' else None)
+                return result('unchanged') if op == 'receipt' and settled['status'] == 'written' else settled
             # Repeated updates keep their original fingerprint even though their
             # source digest or revision changed as a result of the first write.
             if state in ('written', 'unchanged') and marker is None:
@@ -969,8 +975,296 @@ def dispatch(ctx, request: dict, *, route='direct') -> dict:
         return cli_error('internal_error')
 
 
+_SOURCE_OPERATIONS = frozenset({'note_create', 'note_update', 'task_create', 'task_update', 'receipt'})
+
+
+def _checked_batch_item(ctx, request, decision):
+    """Verify the existing request key and final bytes without reserving or indexing."""
+    from beyin_v3_selection_publish import _admission, snapshot
+    from beyin_v3_selection_store import _mac, _microseconds, open_store, publication_key
+
+    op, selection, payload = (request[name] for name in ('op', 'selection', 'payload'))
+    target, session = decision['target'], decision['session']
+    source = _publication_target(ctx, op, payload, target, selection)
+    if source is None:
+        raise LegacyWriteDenied('conflict')
+    with closing(open_store(ctx, readonly=True)) as db:
+        key = publication_key(db, ctx)
+        row = db.execute('SELECT status, fingerprint, accept_until FROM requests '
+                         'WHERE vault_id=? AND harness=? AND request_id=?',
+                         (db._store_binding[0], selection['harness'], selection['request_id'])).fetchone()
+    view = inspect_state(ctx)
+    if row is not None:
+        policy = {name: value for name, value in selection.items() if name != 'session'}
+        fingerprint = _mac(key, 'request', ['direct', op, session, target or {}, source, policy, payload, None])
+        if (row['status'] not in ('reserved', 'pending', 'partial', 'written', 'unchanged')
+                or row['fingerprint'] is None
+                or not hmac.compare_digest(fingerprint, row['fingerprint'])):
+            raise LegacyWriteDenied('conflict')
+        if _microseconds(decision['accepted_at']) >= row['accept_until']:
+            raise LegacyWriteDenied('expired')
+        if row['status'] in ('written', 'unchanged'):
+            if reason := _source_policy(ctx, view, payload, target, replay=True):
+                raise LegacyWriteDenied(reason)
+            return source
+        if row['status'] in ('pending', 'partial'):
+            _, _, marker, state = _admission(ctx, {'request': request, 'route': 'direct'})
+            actual = snapshot(ctx, source)
+            if (state != row['status'] or marker is None or marker['phase'] != 'ready' or actual is None
+                    or len(marker['targets']) != 1 or not marker['targets'][0]['published']
+                    or marker['targets'][0]['source'] != _mac(key, 'target', source)
+                    or marker['targets'][0]['final'] != _mac(key, 'digest', actual['digest'])):
+                raise LegacyWriteDenied('conflict')
+            if reason := _source_policy(ctx, view, payload, target, replay=True):
+                raise LegacyWriteDenied(reason)
+            return source
+    elif abs(decision['accepted_at'] - _issued_at(selection)) > timedelta(minutes=5):
+        raise LegacyWriteDenied('expired')
+    if reason := _source_policy(ctx, view, payload, target):
+        raise LegacyWriteDenied(reason)
+    change, = _build_source(ctx, selection, op, payload, target, session)
+    reason = change.get('reason')
+    if reason == 'unchanged':
+        return source
+    if reason:
+        raise LegacyWriteDenied(reason)
+    previous = change['previous']
+    expected = payload['expected_revision'] if op == 'task_update' else previous['digest'] if previous else None
+    _, reason = _prepared_permit(ctx, selection, op, payload, target,
+                                 {'target': source, 'final': change['final'], 'expected': expected},
+                                 check_knowledge=True)
+    if reason:
+        raise LegacyWriteDenied(reason)
+    return source
+
+
+def _batch_decisions(ctx, requests):
+    identities = set()
+    for request in requests:
+        _validate(request)
+        op, selection, payload = (request[name] for name in ('op', 'selection', 'payload'))
+        _expect(op in _SOURCE_OPERATIONS)
+        key = selection['harness'], selection['request_id']
+        if key in identities:
+            raise LegacyWriteDenied('conflict')
+        identities.add(key)
+        decision = evaluate(ctx, selection, op, payload, check_freshness=False, check_source=False, report=False)
+        if not decision.get('accepted'):
+            raise LegacyWriteDenied(decision['reason'])
+        yield decision
+
+
+def _preflight_locked(ctx, requests, checked):
+    from beyin_v3_index import dir_key
+
+    current = tuple(_batch_decisions(ctx, requests))
+    fields = ('target', 'session', 'target_kind')
+    if any(any(a[field] != b[field] for field in fields) for a, b in zip(checked, current)):
+        raise LegacyWriteDenied('conflict')
+
+    def path_key(source):
+        return tuple(dir_key(part) for part in Path(source).parts)
+
+    paths = set()
+    for request, decision in zip(requests, current):
+        parts = path_key(_checked_batch_item(ctx, request, decision))
+        if any(parts[:len(prior)] == prior or prior[:len(parts)] == parts for prior in paths):
+            raise LegacyWriteDenied('conflict')
+        paths.add(parts)
+    if any(path_key(ref) in paths for request in requests for ref in request['payload'].get('refs', ())):
+        raise LegacyWriteDenied('conflict')
+    return tuple(requests)
+
+
+def preflight_batch(ctx, requests: list[dict]) -> tuple[dict, ...]:
+    """Admit the entire source batch and reject overlapping publication targets."""
+    try:
+        _expect(isinstance(requests, list) and 0 < len(requests) <= 100)
+        checked = tuple(_batch_decisions(ctx, requests))
+        with notes.vault_locked(ctx.vault):
+            return _preflight_locked(ctx, requests, checked)
+    except LegacyWriteDenied:
+        raise
+    except (_Invalid, TypeError, KeyError, AttributeError, RecursionError):
+        raise LegacyWriteDenied('invalid_request') from None
+    except (notes.NoteConflict, TimeoutError):
+        raise LegacyWriteDenied('lock_timeout') from None
+    except (ValueError, OSError, RuntimeError, sqlite3.Error):
+        raise LegacyWriteDenied('config_error') from None
+
+
+def _adapt_request(op, value):
+    """Accept only fields that have an exact representation in the managed operation."""
+    _expect(isinstance(value, dict) and 'selection' in value)
+    if 'op' in value:
+        _expect(value.keys() == {'op', 'selection', 'payload'} and value['op'] == op)
+        return value
+    payload = {key: item for key, item in value.items() if key != 'selection'}
+    if op == 'receipt' and 'summary' in payload:
+        _expect('result' not in payload)
+        payload['result'] = payload.pop('summary')
+    if op == 'note_update' and 'edits' in payload:
+        _expect(payload.keys() == {'source', 'expected_sha256', 'edits'})
+        edits = payload.pop('edits')
+        _expect(isinstance(edits, list) and len(edits) == 1 and isinstance(edits[0], dict)
+                and edits[0].keys() == {'old', 'new'})
+        payload.update(edits[0], expected_source_digest=payload.pop('expected_sha256'))
+    if op == 'task_update' and 'changes' in payload:
+        _expect(payload.keys() == {'id', 'expected_revision', 'changes'})
+        changes = payload.pop('changes')
+        _expect(isinstance(changes, dict) and changes.keys() <= {'result', 'next_step', 'refs'})
+        payload.update(changes)
+    return {'op': op, 'selection': value['selection'], 'payload': payload}
+
+
+def managed_ingress(ctx, op, value):
+    try:
+        return dispatch(ctx, _adapt_request(op, value))
+    except (_Invalid, TypeError, KeyError):
+        return cli_error()
+
+
+def _dispatch_checked_batch(ctx, requests, *, dry_run=False):
+    decisions = tuple(_batch_decisions(ctx, requests))
+    with notes.vault_locked(ctx.vault):
+        checked = _preflight_locked(ctx, requests, decisions)
+        if dry_run:
+            return {'status': 'ready', 'steps': len(checked)}
+        written = None
+        for item in checked:
+            result = dispatch(ctx, item)
+            if result['status'] == 'written':
+                written = result
+            elif result['status'] != 'unchanged':
+                return result
+    return written or result
+
+
+def run_selected_checkpoint(ctx, value, *, dry_run=False):
+    try:
+        _expect(isinstance(value, dict))
+        shared = value.get('selection')
+        keys = value.keys() - {'selection'}
+        _expect(bool(keys) and keys <= {'task', 'receipt'})
+        requests = []
+        for key in ('task', 'receipt'):
+            if key not in value:
+                continue
+            item = value[key]
+            _expect(isinstance(item, dict))
+            op = 'receipt' if key == 'receipt' else (
+                'task_update' if item.get('op') == 'task_update' or 'expected_revision' in item else 'task_create')
+            if 'selection' in value:
+                _expect('selection' not in item and len(keys) == 1)
+                item = dict(item, selection=shared)
+            requests.append(_adapt_request(op, item))
+        selections = [item['selection'] for item in requests]
+        if any(not isinstance(item, dict) for item in selections):
+            return cli_error()
+        fields = ('harness', 'session', 'generation', 'scope', 'binding')
+        if any(any(item.get(key) != selections[0].get(key) for key in fields) for item in selections):
+            return cli_error('conflict')
+        return _dispatch_checked_batch(ctx, requests, dry_run=dry_run)
+    except LegacyWriteDenied as exc:
+        return cli_error(str(exc))
+    except (_Invalid, TypeError, KeyError):
+        return cli_error()
+    except (notes.NoteConflict, TimeoutError):
+        return cli_error('lock_timeout')
+    except (ValueError, OSError, RuntimeError, sqlite3.Error):
+        return cli_error('config_error')
+
+
+_JSON_COMMANDS = {'note-create': 'note_create', 'note-edit': 'note_update', 'task-create': 'task_create',
+                  'task-update': 'task_update', 'receipt': 'receipt', 'ingest': 'ingest', 'checkpoint': 'checkpoint'}
+
+
+def managed_json_command(args):
+    if not args:
+        return None
+    name, *flags = args
+    if name == 'checkpoint' and flags.count('--dry-run') == 1:
+        flags.remove('--dry-run')
+    return _JSON_COMMANDS.get(name) if flags in ([], ['--file', '-'], ['--file=-']) else None
+
+
+def managed_cli_stdin(ctx, op, stream, *, dry_run=False):
+    try:
+        if stream.isatty():
+            return cli_error()
+        raw = stream.buffer.read(MAX_REQUEST_BYTES + 1)
+        _expect(len(raw) <= MAX_REQUEST_BYTES)
+        value = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique)
+        if op == 'checkpoint':
+            return run_selected_checkpoint(ctx, value, dry_run=dry_run)
+        if op == 'ingest':
+            return managed_import(ctx, value)
+        return managed_ingress(ctx, op, value)
+    except LegacyWriteDenied as exc:
+        return cli_error(str(exc))
+    except (AttributeError, ValueError, TypeError, RecursionError):
+        return cli_error()
+    except (OSError, sqlite3.Error):
+        return cli_error('storage_error')
+
+
+def managed_import(ctx, value):
+    from beyin_v3_sync import SyncEngine
+
+    items = value if isinstance(value, list) else [value]
+    if any(isinstance(item, dict) and 'selection' in item for item in items):
+        try:
+            _expect(len(items) <= 100 and all(isinstance(item, dict) and 'op' in item for item in items))
+            requests = [_adapt_request(item['op'], item) for item in items]
+            return _dispatch_checked_batch(ctx, requests)
+        except LegacyWriteDenied as exc:
+            return cli_error(str(exc))
+        except (ValueError, TypeError, KeyError, RecursionError):
+            return cli_error()
+        except (notes.NoteConflict, TimeoutError):
+            return cli_error('lock_timeout')
+    return SyncEngine.import_existing(ctx, value)
+
+
 def cli_context(vault, state):
     return Context(vault, state, lambda: datetime.now(timezone.utc))
+
+
+class LegacyWriteDenied(ValueError):
+    """Fixed rejection for legacy writers with an existing exception contract."""
+
+
+def legacy_write_reason(vault, state=None):
+    """Resolve the installed state for direct writers that only receive a vault."""
+    try:
+        vault = Path(vault).expanduser().resolve()
+        if state is None:
+            from beyin_v3 import default_state, resolve_state
+
+            state = default_state(vault)
+            pin = vault / '.beyin-runtime.json'
+            try:
+                info = pin.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or getattr(info, 'st_reparse_tag', 0)):
+                    return 'config_error'
+                config = runtime_pin(pin, info, 65536)
+                raw = config.get('state') if isinstance(config, dict) else None
+                if not isinstance(raw, str) or not raw.strip() or '\0' in raw:
+                    return 'config_error'
+                state = resolve_state(vault, Path(raw))
+        mode = inspect_state(cli_context(vault, safe_root(str(state))))['mode']
+    except (OSError, ValueError, RuntimeError, TypeError):
+        return 'config_error'
+    return 'config_error' if mode == 'config_error' else 'invalid_request' if mode == 'on' else None
+
+
+def require_legacy(vault, state=None):
+    if reason := legacy_write_reason(vault, state):
+        raise LegacyWriteDenied(reason)
 
 
 def source_roots(argv):
@@ -1032,6 +1326,11 @@ def cli_gate(mode, command_args, *, invalid=False):
     command, *flags = command_args
     if command == COMMAND:
         return cli_error() if flags else None
+    if command == 'workspace' and (not flags or flags[0] in ('list', 'inspect')):
+        return None
+    if (command == 'goal' and len(flags) == 4 and set(flags[::2]) == {'--harness', '--session'}
+            and all(not value.startswith('-') for value in flags[1::2])):
+        return None
     if command == 'sync' and flags in ([], ['--full']):
         return None
     if command not in _READ_COMMANDS:
@@ -1041,14 +1340,14 @@ def cli_gate(mode, command_args, *, invalid=False):
             or command == 'journey' and '--write' in flags
             or command == 'observation' and flags not in (['list'], ['list', '--all'])
             or command == 'learn' and flags != ['--list']):
-        return cli_error()
+        return cli_error('config_error' if mode == 'config_error' and command == 'journey' else 'invalid_request')
     return None
 
 
 _KNOWN_WRITES = frozenset({
     'note-create', 'note-edit', 'task-create', 'task-update', 'homepage-create', 'receipt',
     'ingest', 'ingest-server', 'checkpoint', 'mutation-queue', 'recover-views', 'sync', 'moc',
-    'chat-trace', 'goal', 'workspace', 'session-undo', 'receipt-forget', 'yakala',
+    'chat-trace', 'goal', 'journey', 'workspace', 'session-undo', 'receipt-forget', 'yakala',
 })
 
 
@@ -1066,7 +1365,9 @@ def cli_stdin(ctx, stream):
 
 
 def cli_response(result, *, embedded=False):
-    code = 2 if result.get('reason') == 'invalid_request' else int(result.get('status') == 'error')
+    code = 0
+    if isinstance(result, dict):
+        code = 2 if result.get('reason') == 'invalid_request' else int(result.get('status') == 'error')
     if embedded:
         return result, code
     print(json.dumps(result, ensure_ascii=True))
