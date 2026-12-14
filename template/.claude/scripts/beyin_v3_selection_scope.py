@@ -20,6 +20,10 @@ _INVALID = {'code': 400, 'reason': 'invalid_request'}
 _UNAVAILABLE = {'code': 503, 'reason': 'config_error'}
 
 
+class _InvalidBindingTarget(ValueError):
+    """The requested root or folder cannot be bound."""
+
+
 def _within(path, parent):
     # Windows Path comparisons fold case even on case-sensitive NTFS directories.
     return path.parts[:len(parent.parts)] == parent.parts
@@ -235,16 +239,33 @@ def resolve(ctx: Context, roots: tuple[Path, ...], cwd: Path) -> dict | None:
 
 def _binding_candidate(ctx, fields):
     vault = canonical_directory(ctx.vault)
-    root = canonical_directory(_absolute_root(fields['root']))
-    folder = canonical_directory(vault.joinpath(*_relative_parts(fields['folder'])))
+    try:
+        root = canonical_directory(_absolute_root(fields['root']))
+        folder = canonical_directory(vault.joinpath(*_relative_parts(fields['folder'])))
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        raise _InvalidBindingTarget from None
+    if not _within(folder, vault):
+        raise _InvalidBindingTarget
     root_id, folder_id = kapi.fs_id(root), kapi.fs_id(folder)
-    if not root_id or not folder_id or not _within(folder, vault):
+    if not root_id or not folder_id:
         raise ValueError
     if kapi.linked_root((root,), vault, [{'root': str(root), 'fs_id': root_id}]) is None:
+        from beyin_v3_bridge import refused_root
+        # A missing Kapı match can also mean that identity verification failed.
+        if kapi._vault_owned(root, vault) or refused_root(root, vault):
+            raise _InvalidBindingTarget
         raise ValueError
     return {'root': str(root), 'root_id': root_id, 'folder': '/'.join(folder.parts[len(vault.parts):]),
             'folder_id': folder_id, 'project': folder.name,
             'kapi_id': _permission(root, _kapi_links(ctx, vault))}
+
+
+def _binding_view_error(current, expected):
+    if current['mode'] not in ('on', 'off') or current['bindings_generation'] is None:
+        return dict(_UNAVAILABLE)
+    if current != expected:
+        return dict(_CONFLICT)
+    return None
 
 
 def change_binding(ctx: Context, view: dict, action: str, fields: dict) -> dict:
@@ -262,17 +283,18 @@ def change_binding(ctx: Context, view: dict, action: str, fields: dict) -> dict:
             return dict(_INVALID)
     try:
         current = inspect_bindings(ctx)
-        if current != view:
-            return dict(_CONFLICT)
-        if current['mode'] not in ('on', 'off') or current['bindings_generation'] is None:
-            return dict(_UNAVAILABLE)
+        if error := _binding_view_error(current, view):
+            return error
         with notes.vault_locked(ctx.vault):
-            if inspect_bindings(ctx) != current:
-                return dict(_CONFLICT)
+            if error := _binding_view_error(inspect_bindings(ctx), current):
+                return error
             rows = current['bindings']
             generation = current['bindings_generation'] + 1
             if action == 'bind':
-                candidate = _binding_candidate(ctx, fields)
+                try:
+                    candidate = _binding_candidate(ctx, fields)
+                except _InvalidBindingTarget:
+                    return dict(_INVALID)
                 if any(row['root'] == candidate['root'] or row['root_id'] == candidate['root_id']
                        for row in rows):
                     return dict(_CONFLICT)
@@ -281,10 +303,14 @@ def change_binding(ctx: Context, view: dict, action: str, fields: dict) -> dict:
                 rows = [row for row in rows if _binding(row) != fields]
                 if len(rows) == len(current['bindings']):
                     return dict(_CONFLICT)
-            if inspect_bindings(ctx) != current:
-                return dict(_CONFLICT)
-            if action == 'bind' and _binding_candidate(ctx, fields) != candidate:
-                return dict(_CONFLICT)
+            if error := _binding_view_error(inspect_bindings(ctx), current):
+                return error
+            if action == 'bind':
+                try:
+                    if _binding_candidate(ctx, fields) != candidate:
+                        return dict(_CONFLICT)
+                except _InvalidBindingTarget:
+                    return dict(_CONFLICT)
             data = {'schema': 1, 'vault_id': current['vault_id'], 'bindings': rows,
                     'generation': generation}
             raw = _encode(data)
@@ -292,7 +318,8 @@ def change_binding(ctx: Context, view: dict, action: str, fields: dict) -> dict:
                 return dict(_UNAVAILABLE)
             _publish(ctx.state / 'selective' / _BINDINGS, raw)
             updated = inspect_bindings(ctx)
-            if updated['bindings'] == rows and updated['bindings_generation'] == data['generation']:
+            if (updated['mode'] in ('on', 'off') and updated['bindings'] == rows
+                    and updated['bindings_generation'] == generation):
                 return updated
             return dict(_UNAVAILABLE)
     except (OSError, ValueError, RecursionError, notes.NoteConflict):

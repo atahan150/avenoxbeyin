@@ -294,6 +294,79 @@ class SelectionScopeTest(SelectionCase):
             self.assertIsNone(self.target(scope, target))
         self.assertEqual(stderr.getvalue(), '')
 
+    def test_invalid_binding_targets_are_bad_requests(self):
+        self.open_selection()
+        root = self.directory('external/Project')
+        project = self.directory('fixture/vault/Project')
+        outside_file = root / 'regular.txt'
+        inside_file = self.vault / 'regular.txt'
+        for path in (outside_file, inside_file):
+            path.touch()
+
+        scope = self.scope_module()
+        initial = scope.inspect_bindings(self.ctx)
+        cases = [(root / 'Missing', project.name), (outside_file, project.name),
+                 (root, 'Missing'), (root, inside_file.name), (root, inside_file.name + '/child'),
+                 (project, project.name), (self.vault.parent, project.name)]
+        if os.name == 'posix':
+            alias = self.vault / 'Linked'
+            alias.symlink_to(root, target_is_directory=True)
+            cases.append((root, alias.name))
+
+        for external, folder in cases:
+            with self.subTest(root=external.name, folder=folder):
+                self.assertEqual(self.bind(scope, external, folder),
+                                 {'code': 400, 'reason': 'invalid_request'})
+        self.assertEqual(scope.inspect_bindings(self.ctx), initial)
+
+    def test_binding_io_errors_are_unavailable(self):
+        self.open_selection()
+        root = self.directory('external/Project')
+        project = self.directory('fixture/vault/Project')
+        scope = self.scope_module()
+        initial = scope.inspect_bindings(self.ctx)
+        fields = {'root': str(root), 'folder': project.name}
+        unavailable = {'code': 503, 'reason': 'config_error'}
+
+        def change():
+            return scope.change_binding(self.ctx, initial, 'bind', fields)
+
+        for operation, error in (('_kapi_links', FileNotFoundError), ('_kapi_links', ValueError),
+                                 ('_publish', FileNotFoundError)):
+            with self.subTest(operation=operation, error=error.__name__):
+                with patch.object(scope, operation, side_effect=error):
+                    self.assertEqual(change(), unavailable)
+        canonical_directory = scope.canonical_directory
+
+        def unreadable_target(path):
+            if path == project:
+                raise PermissionError
+            return canonical_directory(path)
+
+        with patch.object(scope, 'canonical_directory', side_effect=unreadable_target):
+            self.assertEqual(change(), unavailable)
+        with patch.object(scope.kapi, 'linked_root', return_value=None):
+            self.assertEqual(change(), unavailable)
+        self.assertEqual(scope.inspect_bindings(self.ctx), initial)
+        (self.state / 'selective/bindings.json').write_bytes(b'broken table')
+        self.assertEqual(change(), unavailable)
+
+    def test_binding_target_lost_before_publish_conflicts(self):
+        self.open_selection()
+        root = self.directory('external/Project')
+        project = self.directory('fixture/vault/Project')
+        scope = self.scope_module()
+        initial = scope.inspect_bindings(self.ctx)
+        read_links = scope._kapi_links
+
+        def read_links_after_target_moves(*args):
+            project.rename(project.with_name('Moved'))
+            return read_links(*args)
+
+        with patch.object(scope, '_kapi_links', side_effect=read_links_after_target_moves):
+            self.assertEqual(self.bind(scope, root, project.name), {'code': 409, 'reason': 'conflict'})
+        self.assertEqual(scope.inspect_bindings(self.ctx), initial)
+
     def test_two_bind_changes_serialize_and_failed_publish_preserves_table(self):
         self.open_selection()
         first = self.directory('external/First')
