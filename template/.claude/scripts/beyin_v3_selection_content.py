@@ -12,8 +12,14 @@ from beyin_v3_projects import (PROJECT_SCOPES_FILE, _file_stamp, candidate_proje
                                canonical_directory, read_project_scopes)
 from beyin_v3_selection_scope import _BINDINGS, _table, resolve
 from beyin_v3_selection_state import _root, inspect_state
-from beyin_v3_sync import parse
 from beyin_v3_timed import OVERRIDE_KEY, UNTIL_KEY, timed_state
+
+
+def parse(document):
+    """Front matter parser of the sync engine, loaded only when a source is read (#233)."""
+    from beyin_v3_sync import parse as sync_parse
+
+    return sync_parse(document)
 
 
 _RULE_OPS = ('rule_add', 'rule_update')
