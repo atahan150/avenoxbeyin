@@ -256,16 +256,32 @@ def permission_refused(exc):
     return exc.errno in PERMISSION_REFUSALS
 
 
+def _legacy_recording(vault, state):
+    """legacy_allowed from the selective state module beside this adapter.
+
+    A copy loaded by file path has no scripts folder on sys.path: the folder is added only
+    for this call. Without the sibling file the installation is mixed and ImportError stays.
+    """
+    folder = os.path.dirname(os.path.abspath(__file__))
+    added = folder not in sys.path and os.path.isfile(os.path.join(folder, "beyin_v3_selection_state.py"))
+    if added:
+        sys.path.append(folder)
+    try:
+        from beyin_v3_selection_state import legacy_allowed
+        return legacy_allowed(vault, state)
+    finally:
+        if added:
+            sys.path.remove(folder)
+
+
 def record_error(state, exc, *, vault=None):
     """hook-error.json is a diagnostic only. A state folder that refuses the write (read-only,
     full disk) must not turn the fail-open handler itself into a traceback (#417)."""
     try:
         try:
-            from beyin_v3_selection_state import legacy_allowed
+            legacy = _legacy_recording(vault, state)
         except ImportError:
             legacy = False  # A mixed installation cannot establish the mode.
-        else:
-            legacy = legacy_allowed(vault, state)
         diagnostic = {"at": time.time(), "error": type(exc).__name__ if legacy else "hook_error"}
         if legacy and isinstance(getattr(exc, "beyin_settings_file", None), str):
             diagnostic["file"] = exc.beyin_settings_file
