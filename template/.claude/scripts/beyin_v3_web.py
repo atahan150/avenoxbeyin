@@ -69,7 +69,9 @@ import urllib.parse
 import webbrowser
 
 import beyin_v3_releases as releases
-from beyin_v3_selection_web import ActionError
+from beyin_v3_selection_web import (
+    ActionError, SUGGESTIONS_PATH, SUGGESTION_ACTIONS, perform_suggestion_action, suggestion_list,
+)
 import beyin_v3_web_ui as ui
 
 HOST = '127.0.0.1'
@@ -116,7 +118,8 @@ HTTP_REASONS = {
     'invalid_request': 400, 'session_required': 401, 'session_unverified': 403,
     'origin_forbidden': 403, 'host_forbidden': 403, 'csrf_invalid': 403, 'read_only': 403,
     'not_found': 404, 'conflict': 409, 'runtime_changed': 409,
-    'source_blocked': 409, 'source_unverified': 409, 'expired': 410,
+    'source_blocked': 409, 'source_unverified': 409, 'ambiguous_scope': 409, 'expired': 410,
+    'no_save': 400, 'sensitive': 400,
     'length_required': 411, 'body_too_large': 413, 'unsupported_media_type': 415,
     'internal_error': 500, 'config_error': 503, 'storage_error': 503, 'lock_timeout': 503,
 }
@@ -887,6 +890,7 @@ class Handler(BaseHTTPRequestHandler):
             self._touch_session(session)
         core, query = self.server.core, urllib.parse.parse_qs(url.query)
         routes = {
+            SUGGESTIONS_PATH: lambda: suggestion_list(self.server, session),
             '/api/durum': lambda: {'surum': core.version(), 'kasa': core.vault.name, 'salt_okunur': self.server.read_only,
                                    'bosta_kapanma_dk': IDLE_SECONDS // 60},
             '/api/doktor': core.doctor,
@@ -1023,7 +1027,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {'durum': 'kapaniyor'})
             self.server.stop_soon()
             return
-        self._route(routes.get(path), data)
+        if path in SUGGESTION_ACTIONS:
+            self._route(perform_suggestion_action, self.server, session, path, data)
+        else:
+            self._route(routes.get(path), data)
 
 
 # --- lifecycle --------------------------------------------------------------

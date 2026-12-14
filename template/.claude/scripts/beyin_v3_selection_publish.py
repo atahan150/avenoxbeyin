@@ -1,6 +1,7 @@
 """Publish prepared Markdown once, and recover from content-free local evidence."""
 from contextlib import closing, contextmanager, ExitStack
 from dataclasses import replace
+from datetime import datetime
 import hashlib
 import hmac
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import stat
 import sys
+from uuid import UUID
 
 import beyin_v3_note_metadata as metadata
 import beyin_v3_notes as notes
@@ -28,6 +30,33 @@ _MAX_TARGETS = 32
 
 class _Conflict(ValueError):
     pass
+
+
+class ApprovalRefused(store.StoreError):
+    """A fixed reason from the live local review boundary."""
+
+
+def publish_approval(ctx, row, change, authority, authorize):
+    """Adapt the server's shown row to the shared single-source publication protocol."""
+    first = datetime.fromisoformat(row['first_at'])
+    issued = first.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+    ticks = (first - store._EPOCH) // (1000 * store._MICROSECOND)
+    # The shared protocol validates an envelope. Approval uses the row and revision
+    # for admission and never reserves this synthetic request in the agent ledger.
+    identity = str(UUID(int=ticks << 80 | 7 << 76 | 2 << 62))
+    proof = row['provenance'][0]
+    selection = {
+        'v': 1, 'harness': proof['harness'], 'session': proof['session'],
+        'request_id': identity, 'issued_at': issued, 'class': 'suggestion',
+        'basis': 'inferred_lesson', 'save': 'allow', 'generation': authority['generation'],
+        'scope': 'project' if authority['project_target'] else 'global',
+    }
+    if authority['project_target']:
+        selection['binding'] = authority['project_target']['binding']
+    request = {'op': 'suggest', 'selection': selection,
+               'payload': {'text': row['text'], 'destination': row['destination']}}
+    return publish(ctx, {'route': 'suggestion', 'request': request, 'approval': (row['id'], row['revision']),
+                         'authorize': authorize, 'local_review': True}, (change,))
 
 
 @contextmanager
@@ -737,8 +766,10 @@ def publish(ctx, accepted: dict, changes: tuple[dict, ...]) -> dict:
                     return verified
                 if verified['binding'] != decision['binding'] or verified['compact'] != compact:
                     raise _Conflict
-                if (route == 'direct' and request['op'] in ('note_create', 'task_create', 'receipt')
-                        and len(changes) == 1 and changes[0]['previous'] is None):
+                creates_source = (route == 'direct' and request['op'] in ('note_create', 'task_create', 'receipt')
+                                  or route == 'suggestion' and accepted.get('local_review')
+                                  and decision['kind'] == 'note')
+                if creates_source and len(changes) == 1 and changes[0]['previous'] is None:
                     source = _target(changes[0]['target'])
                     plan = _missing_parents((ctx.vault / source).parent)
                     if plan[2]:
@@ -827,6 +858,8 @@ def publish(ctx, accepted: dict, changes: tuple[dict, ...]) -> dict:
             if replaced and result['reason'] == 'conflict':
                 return _result(ctx, marker, 'partial', _PENDING, ref)
             return result
+    except ApprovalRefused:
+        raise
     except TimeoutError:
         reason = 'lock_timeout'
     except _Conflict:

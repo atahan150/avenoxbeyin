@@ -472,7 +472,16 @@ def _final_rule_reason(ctx, target, source, before, document, *, text=None):
     return None
 
 
-def knowledge_change(ctx, target, op, payload) -> dict:
+def approved_note_source(item_id, target):
+    from beyin_v3_selection_state import _hex
+
+    if not _hex(item_id, 32):
+        raise ValueError
+    folder = target['folder'] if target else 'notes'
+    return f'{folder}/oneriden-{item_id}.md'
+
+
+def knowledge_change(ctx, target, op, payload, *, approval_id=None) -> dict:
     """Prepare a standalone note or one body replacement without a write."""
     from beyin_v3_projections import render
     from beyin_v3_selection import _Invalid, _lock_owner, _payload_schema, _read_source, _scan
@@ -483,6 +492,13 @@ def knowledge_change(ctx, target, op, payload) -> dict:
     if _lock_owner(ctx) is None or op not in ('note_create', 'note_update'):
         return {'reason': 'invalid_request'}
     try:
+        if approval_id is not None:
+            if op != 'note_create' or not isinstance(payload, dict) or payload.keys() != {'text'}:
+                return {'reason': 'invalid_request'}
+            try:
+                payload = dict(payload, source=approved_note_source(approval_id, target))
+            except ValueError:
+                return {'reason': 'invalid_request'}
         _payload_schema(op, payload, 'project' if target else 'global')
         source = payload['source']
         engine = SyncEngine.source_reader(ctx)
@@ -502,6 +518,10 @@ def knowledge_change(ctx, target, op, payload) -> dict:
             if target is None:
                 engine._check_note_create_source(source)
             metadata = {'kind': 'note', 'visibility': 'internal'}
+            if approval_id is not None:
+                if reason := _scope_reason(ctx, target, payload['text']):
+                    return {'reason': reason}
+                metadata['remote_allowed'] = False
             if target:
                 metadata.update(project_id=target['project_id'], project=target['project'])
             document = render(metadata, payload['text'] + '\n')

@@ -1,5 +1,5 @@
 """Keep unapproved, inferred lessons in the private selection store."""
-from contextlib import closing, contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack, nullcontext
 import json
 import os
 import secrets
@@ -8,10 +8,15 @@ import stat
 
 import beyin_v3_notes as notes
 from beyin_v3_selection import _payload_schema, _scan, _validate, cli_error, evaluate
-from beyin_v3_selection_content import _scope_reason, normalize
-from beyin_v3_selection_publish import _publication_ref, reconcile_pending
+from beyin_v3_compact import _compact_lock, _LockError
+from beyin_v3_selection_content import (
+    _excluded, _new_item, _rule_source, _scope_reason, approved_note_source, knowledge_change, normalize, rule_change,
+)
+from beyin_v3_selection_publish import ApprovalRefused, _publication_ref, publish_approval, reconcile_pending
+from beyin_v3_selection_scope import resolve
+import beyin_v3_selection_session as sessions
 from beyin_v3_selection_result import outcome
-from beyin_v3_selection_state import _encode, _hex, inspect_state
+from beyin_v3_selection_state import _encode, _hex, _root, inspect_state
 from beyin_v3_selection_store import (
     _EPOCH, _MICROSECOND, _RETENTION, _SUGGESTION_SOURCES, StoreError, _microseconds, finish,
     consume_suggestion_requests, open_store, publication_key, purge_suggestions, read_publication, reserve,
@@ -24,7 +29,7 @@ def _pending(db, ctx, row):
     return read_publication(db, key, ref) is not None
 
 
-def _save_lesson(db, ctx, request, decision, normalized):
+def _save_lesson(db, ctx, request, decision, normalized, reference):
     target = decision['target']
     reservation = reserve(db, ctx, request, 'suggestion', target or {})
     if not reservation.get('accepted'):
@@ -57,7 +62,7 @@ def _save_lesson(db, ctx, request, decision, normalized):
             raise StoreError
     # A version 1 store created before the pool shipped gains this table on its first admission.
     db.execute(_SUGGESTION_SOURCES)
-    proof = {'harness': request['selection']['harness'], 'session': decision['session'],
+    proof = {'harness': request['selection']['harness'], 'session': decision['session'], 'reference': reference,
              'binding': target['binding'] if target else None}
     db.execute('INSERT INTO suggestion_sources VALUES (?, ?) ON CONFLICT DO NOTHING',
                (ident, _encode(proof).decode('ascii')))
@@ -88,9 +93,12 @@ def suggest(ctx, request: dict) -> dict:
             if (checked['session'], checked['target']) != (session, decision['target']):
                 result = {'status': 'skipped', 'reason': 'conflict'}
             else:
+                original = sessions.lookup(ctx, harness, selection['session'])
+                if original is None or original['raw_digest'] != session:
+                    return cli_error('session_unverified')
                 with closing(open_store(ctx)) as db, db:
                     db.execute('BEGIN IMMEDIATE')
-                    result = _save_lesson(db, ctx, request, checked, normalize(payload['text']))
+                    result = _save_lesson(db, ctx, request, checked, normalize(payload['text']), original['session'])
     except (notes.NoteConflict, TimeoutError):
         result = {'status': 'error', 'reason': 'lock_timeout'}
     except (OSError, ValueError, RuntimeError, sqlite3.Error):
@@ -219,7 +227,7 @@ def _change(ctx, item_id, revision):
         yield db, row
 
 
-def edit(ctx, item_id: str, revision: int, text: str) -> dict:
+def edit(ctx, item_id: str, revision: int, text: str, *, target=None) -> dict:
     """Edit the shown revision from the authenticated web action."""
     with _change(ctx, item_id, revision) as (db, row):
         scope = 'global' if row['scope_key'] == 'global' else 'project'
@@ -231,8 +239,8 @@ def edit(ctx, item_id: str, revision: int, text: str) -> dict:
         except ValueError:
             raise StoreError('invalid_request') from None
         reason = _scan(ctx, text)
-        if reason is None and scope == 'global':
-            reason = _scope_reason(ctx, None, normalized)
+        if reason is None and (scope == 'global' or target is not None):
+            reason = _scope_reason(ctx, target, normalized)
         if reason:
             raise StoreError(reason)
         now = _microseconds(ctx.now())
@@ -261,3 +269,220 @@ def reject(ctx, item_id: str, revision: int) -> None:
                              (item_id, revision, now))
         if removed.rowcount != 1:
             raise StoreError('conflict')
+
+
+def _source_verdict(ctx, view, proof, scope):
+    """Use the original digest, never a short identifier or the web process's cwd."""
+    try:
+        harness, digest = proof['harness'], proof['session']
+        if harness not in sessions._IDENTITY_ENV or not _hex(digest, 64):
+            return 'source_unverified', None
+        key = (view['vault_id'], harness, digest)
+        with sessions._store(ctx, view) as db:
+            if sessions._has_block(db, key):
+                return 'source_blocked', None
+            row = sessions._row(db, key)
+            if row is None:
+                return 'source_unverified', None
+            if sessions._legacy_marker(ctx, db, view, key, row):
+                return 'source_blocked', None
+            record = sessions._record(db, key, row)
+        # Closure is deliberately irrelevant. A recovered configuration or a
+        # different original session cannot lend authority to an old source.
+        if (record['config_id'] != view['config_id']
+                or proof.get('reference', record['session']) != record['session']):
+            return 'source_unverified', None
+        if scope == 'global':
+            return ('source_unverified', None) if proof['binding'] is not None else (None, None)
+        binding = proof['binding']
+        if not binding or binding != record['binding'] or scope != 'project:' + (record['project_id'] or ''):
+            return 'source_unverified', None
+        opened = sessions._verified_roots(record['opening_roots'])
+        current = sessions._verified_roots(record['current_roots'])
+        target = resolve(ctx, current, current[0])
+        original = target if opened == current else resolve(ctx, opened, opened[0])
+        if (target is None or original != target or target['binding'] != binding
+                or target['project_id'] != record['project_id']):
+            return 'source_unverified', None
+        return None, target
+    except (*sessions._ERRORS, KeyError, TypeError):
+        return 'source_unverified', None
+
+
+def _review_sources(ctx, view, row):
+    verdicts = [_source_verdict(ctx, view, proof, row['scope_key']) for proof in row['provenance']]
+    if not verdicts:
+        return 'source_unverified', None
+    reasons, targets = zip(*verdicts)
+    if 'source_blocked' in reasons:
+        return 'source_blocked', None
+    if any(reasons):
+        return 'source_unverified', None
+    # Each source has proved the same project identity. Separate workspace roots
+    # can legitimately reach that project through different original bindings.
+    return None, targets[0]
+
+
+def _destination(ctx, row, project):
+    """Pin the resolved destination and the identity of its parent at display time."""
+    if row['destination'] == 'knowledge':
+        source = approved_note_source(row['id'], project)
+    else:
+        try:
+            source = _rule_source(ctx, project)
+        except (OSError, RuntimeError):
+            raise ApprovalRefused('storage_error') from None
+        if source is None:
+            raise ApprovalRefused('conflict')
+    return source, _root((ctx.vault / source).parent)
+
+
+def review_views(ctx, *, readonly=False, edited=None):
+    """Separate browser-visible fields from the evidence kept in its server-side grant."""
+    view = inspect_state(ctx)
+    visible = rows(ctx, readonly=readonly) if edited is None else [edited]
+    if not visible:
+        return []
+    if inspect_state(ctx) != view:
+        raise StoreError('conflict')
+    can_write = not readonly and _writable(ctx)
+    pending = set()
+    if can_write:
+        with closing(open_store(ctx, readonly=True)) as db, db:
+            db.execute('BEGIN')
+            pending = {row['id'] for row in visible if _pending(db, ctx, row)}
+    result = []
+    for row in visible:
+        reason, target = _review_sources(ctx, view, row)
+        shown = {'row': row, 'state': view, 'target': target}
+        display = {key: row[key] for key in ('id', 'revision', 'text', 'destination', 'count', 'first_at',
+                                             'last_at', 'edited_at', 'expires_at')}
+        display.update(scope='global' if row['scope_key'] == 'global' else 'project',
+                       project=target['project'] if target else None,
+                       sources=sorted({proof['harness'] for proof in row['provenance']}))
+        actions = ()
+        if can_write and row['id'] not in pending:
+            actions = ('reddet',)
+            if not reason:
+                actions += ('duzenle',)
+                try:
+                    shown['destination'] = _destination(ctx, row, target)
+                except (ApprovalRefused, OSError, ValueError):
+                    pass
+                else:
+                    actions += ('onayla',)
+        result.append((display, shown, actions))
+    return result
+
+
+def _current_review(ctx, shown):
+    shown['live_session']()
+    view = inspect_state(ctx)
+    if view['mode'] == 'config_error' or not _writable(ctx):
+        raise ApprovalRefused('config_error')
+    if view != shown['state'] or view['mode'] != 'on':
+        raise ApprovalRefused('conflict')
+    with closing(open_store(ctx, readonly=True)) as db, db:
+        db.execute('BEGIN')
+        current = next(iter(_visible_rows(db, _microseconds(ctx.now()), shown['row']['id'])), None)
+    if current is None:
+        raise ApprovalRefused('expired')
+    if current != shown['row']:
+        raise ApprovalRefused('conflict')
+    return view, current
+
+
+def _authorize_source(ctx, shown, view, row):
+    reason, target = _review_sources(ctx, view, row)
+    if reason:
+        raise ApprovalRefused(reason)
+    if target != shown['target']:
+        raise ApprovalRefused('source_unverified')
+    return target
+
+
+def _approve(ctx, shown, view, row, target):
+    destination = row['destination']
+    payload = {'text': row['text']}
+    try:
+        _payload_schema('suggest', {**payload, 'destination': destination},
+                        'project' if target else 'global')
+    except ValueError:
+        raise ApprovalRefused('invalid_request') from None
+    if reason := _scan(ctx, payload):
+        raise ApprovalRefused(reason)
+    if reason := _scope_reason(ctx, target, row['text']):
+        raise ApprovalRefused(reason)
+
+    source, parent_identity = _destination(ctx, row, target)
+    if (source, parent_identity) != shown['destination']:
+        raise ApprovalRefused('conflict')
+    parent = (ctx.vault / source).parent
+    if destination == 'knowledge':
+        change = knowledge_change(ctx, target, 'note_create', payload, approval_id=row['id'])
+        kind = 'note'
+    else:
+        kind = 'project_rule' if target else 'global_rule'
+        try:
+            _new_item(row['text'])
+        except ValueError:
+            raise ApprovalRefused('invalid_request') from None
+        if _excluded(ctx, source):
+            raise ApprovalRefused('sensitive')
+        if target is None and parent_identity is None:
+            # The strict resolver only permits an absent default directory.
+            parent.mkdir(mode=0o700)
+            parent_identity = _root(parent)
+        with _compact_lock(parent) if target is None else nullcontext():
+            if _destination(ctx, row, target) != (source, parent_identity):
+                raise ApprovalRefused('conflict')
+            change = rule_change(ctx, target, 'rule_add', payload)
+            if change.get('reason') == 'unchanged':
+                current_view, current = _current_review(ctx, shown)
+                _authorize_source(ctx, shown, current_view, current)
+                # A matching rule already exists. Retire the shown row using
+                # the same conditional cleanup as a rejection.
+                reject(ctx, row['id'], row['revision'])
+                return outcome(ctx, row['provenance'][0]['harness'], None, 'unchanged', 'unchanged', kind)
+    if 'reason' in change:
+        raise ApprovalRefused(change['reason'])
+    if change['target'] != source:
+        raise ApprovalRefused('conflict')
+    authority = {'target_kind': kind, 'target': source, 'project_target': target,
+                 'generation': {name: view[name] for name in ('config_id', 'generation')},
+                 'binding': [target, parent_identity]}
+
+    def authorize():
+        current_view, current = _current_review(ctx, shown)
+        current_target = _authorize_source(ctx, shown, current_view, current)
+        if parent_identity is not None and _root(parent) != parent_identity:
+            raise ApprovalRefused('conflict')
+        if kind == 'note' and knowledge_change(ctx, current_target, 'note_create', payload,
+                                                approval_id=row['id']) != change:
+            raise ApprovalRefused('conflict')
+        # The publisher runs the final Markdown rule check on the prepared bytes.
+        return authority
+
+    return publish_approval(ctx, row, change, authority, authorize)
+
+
+def suggestion_action(ctx, action: str, shown: dict, data: dict) -> dict:
+    """Act on a server-consumed review grant under the vault's writer lock."""
+    try:
+        with notes.vault_locked(ctx.vault):
+            view, row = _current_review(ctx, shown)
+            with closing(open_store(ctx, readonly=True)) as db, db:
+                db.execute('BEGIN')
+                if _pending(db, ctx, row):
+                    raise ApprovalRefused('conflict')
+            if action == 'reddet':
+                reject(ctx, row['id'], row['revision'])
+                return {'status': 'rejected'}
+            target = _authorize_source(ctx, shown, view, row)
+            if action == 'duzenle':
+                return edit(ctx, row['id'], row['revision'], data['text'], target=target)
+            if action == 'onayla':
+                return _approve(ctx, shown, view, row, target)
+            raise ApprovalRefused('invalid_request')
+    except (notes.NoteConflict, TimeoutError, _LockError):
+        raise StoreError('lock_timeout') from None

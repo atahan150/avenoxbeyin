@@ -4,11 +4,13 @@ from dataclasses import dataclass
 import secrets
 import time
 
-from beyin_v3_selection_state import _root
+from beyin_v3_selection_state import _hex, _root
 
 
 ACTION_SECONDS = 300
 MAX_ACTIONS = 8192
+SUGGESTIONS_PATH = '/api/oneriler'
+SUGGESTION_ACTIONS = {f'{SUGGESTIONS_PATH}/{action}': action for action in ('duzenle', 'reddet', 'onayla')}
 
 
 class ActionError(Exception):
@@ -85,3 +87,62 @@ def consume(server, session, action, token: str) -> dict:
             raise ActionError('conflict')
         del server.action_tokens[token]
         return grant.view
+
+
+def _render_suggestion(server, session, review):
+    display, shown, actions = review
+    if actions:
+        display['tokens'] = {action: issue(server, session, f'{SUGGESTIONS_PATH}/{action}', shown)
+                             for action in actions}
+    return display
+
+
+def suggestion_list(server, session):
+    from beyin_v3_selection import cli_context
+    from beyin_v3_suggestions import review_views
+
+    context = cli_context(server.core.vault, server.core.state)
+    reviews = review_views(context, readonly=server.read_only)
+    return {'suggestions': [_render_suggestion(server, session, review) for review in reviews]}
+
+
+def perform_suggestion_action(server, session, path, data):
+    from beyin_v3_selection import cli_context
+    from beyin_v3_selection_publish import ApprovalRefused
+    from beyin_v3_suggestions import review_views, suggestion_action
+
+    action = SUGGESTION_ACTIONS[path]
+    fields = {'id', 'revision', 'token'} | ({'text'} if action == 'duzenle' else set())
+    if (data.keys() != fields or not _hex(data['id'], 32)
+            or type(data['revision']) is not int or not 0 < data['revision'] < 2**63
+            or action == 'duzenle' and not isinstance(data['text'], str)):
+        raise ActionError('invalid_request')
+    shown = consume(server, session, path, data['token'])
+    if (data['id'], data['revision']) != (shown['row']['id'], shown['row']['revision']):
+        raise ActionError('conflict')
+    if action == 'onayla':
+        # A review interrupted before replacement needs a new display and click,
+        # including when this process survives the interruption.
+        with server.session_lock:
+            for token, grant in list(server.action_tokens.items()):
+                if (grant.action == path
+                        and grant.view.get('row', {}).get('id') == data['id']
+                        and grant.view['row']['revision'] == data['revision']):
+                    del server.action_tokens[token]
+
+    def live_session():
+        try:
+            with server.session_lock:
+                _session(server, session, time.monotonic())
+        except ActionError as exc:
+            raise ApprovalRefused(exc.reason) from None
+
+    shown['live_session'] = live_session
+    context = cli_context(server.core.vault, server.core.state)
+    result = suggestion_action(context, action, shown, data)
+    if action == 'duzenle':
+        review, = review_views(context, edited=result)
+        return {'suggestion': _render_suggestion(server, session, review)}
+    if result['status'] not in ('written', 'unchanged', 'partial', 'rejected'):
+        raise ActionError(result['reason'])
+    return result
