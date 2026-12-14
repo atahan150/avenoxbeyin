@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Machine-local note counters and session-bound feedback."""
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import datetime, timezone, timedelta
 import hashlib
 import json
@@ -11,6 +11,8 @@ import sqlite3
 import tempfile
 
 from beyin_v3 import _untrusted, effective_visibility, sensitive_fold, sensitive_source
+from beyin_v3_notes import NoteConflict
+from beyin_v3_selection_state import legacy_allowed, legacy_refusal, legacy_write
 
 DATABASE = "note-usage.sqlite3"
 MAX_ENTRIES = 2000
@@ -141,9 +143,9 @@ def _gap(state, session):
     return state / ("feedback-gap-" + hashlib.sha256(session.encode()).hexdigest())
 
 
-def missed_delivery(state, session):
+def missed_delivery(state, session, *, vault=None):
     """A locked counter DB cannot invalidate its own stale feedback target."""
-    if not session or not (state / DATABASE).is_file():
+    if not legacy_allowed(vault, state) or not session or not (state / DATABASE).is_file():
         return
     try:
         with _connect(state, mode="ro") as db:
@@ -166,14 +168,19 @@ def _gap_stat(state, session):
         return None
 
 
-def record_injected(state, records, *, session, turn, now=None, keep_target=False):
+def record_injected(state, records, *, session, turn, now=None, keep_target=False, vault=None):
     """Record the delivered projection in one non-waiting transaction."""
+    if not legacy_allowed(vault, state):
+        return
     gap = _gap_stat(state, session)
     try:
-        won = _record_injected(state, records, session, turn, now, keep_target)
-    except (OSError, ValueError, sqlite3.Error):
+        with legacy_write(vault, state, timeout=0) as allowed:
+            if not allowed:
+                return
+            won = _record_injected(state, records, session, turn, now, keep_target)
+    except (OSError, ValueError, sqlite3.Error, NoteConflict):
         if not keep_target:
-            missed_delivery(state, session)
+            missed_delivery(state, session, vault=vault)
         raise
     # A replay, older delivery or failed commit cannot restore a binding.
     if won and gap and gap == _gap_stat(state, session):
@@ -219,6 +226,8 @@ def _record_injected(state, records, session, turn, now, keep_target):
 
 
 def record_cited(state, event_id, refs, sync):
+    if not legacy_allowed(sync.root, state):
+        return
     # The receipt has already validated the paths and synced the source index.
     sources = {Path(ref).as_posix() for ref in refs}
     ids = {sync.source_ids[source] for source in sources if source in sync.source_ids}
@@ -241,7 +250,11 @@ def record_cited(state, event_id, refs, sync):
     if not targets:
         return
     at = _timestamp(None)
-    with _connect(state, mode="rwc", timeout=1) as db, db:
+    with legacy_write(sync.root, state, timeout=1) as allowed, ExitStack() as stack:
+        if not allowed:
+            return
+        db = stack.enter_context(_connect(state, mode="rwc", timeout=1))
+        stack.enter_context(db)
         db.execute("BEGIN IMMEDIATE")
         _schema(db)
         event = hashlib.sha256(event_id.encode("utf-8")).hexdigest()
@@ -275,7 +288,9 @@ def _delivered_version(db, session, note_id):
     return key if isinstance(key, str) and re.fullmatch("[a-f0-9]{64}", key) else None
 
 
-def record_feedback(state, target, verdict, *, session):
+def record_feedback(state, target, verdict, *, session, vault=None):
+    if not legacy_allowed(vault, state):
+        return legacy_refusal(vault, state)
     if not session or not (state / DATABASE).is_file():
         raise ValueError(NO_SESSION)
     if verdict not in VERDICTS:
@@ -283,7 +298,11 @@ def record_feedback(state, target, verdict, *, session):
     target = target.strip()
     if not target:
         raise ValueError("Geri bildirim için bir not kimliği veya yolu belirtin.")
-    with _connect(state, timeout=1) as db, db:
+    with legacy_write(vault, state) as allowed, ExitStack() as stack:
+        if not allowed:
+            return legacy_refusal(vault, state)
+        db = stack.enter_context(_connect(state, timeout=1))
+        stack.enter_context(db)
         db.execute("BEGIN IMMEDIATE")
         targets = None if _gap_stat(state, session) else _turn(db, session)
         if not targets:
@@ -397,7 +416,7 @@ def flagged_notes(state, store, *, max_notes=None, max_bytes=None):
 
 
 def feedback_hint(state, query, *, session, vault=None):
-    if not session or not query:
+    if not legacy_allowed(vault, state) or not session or not query:
         return ""
     query = query.strip()
     if not query or len(query) > 40:

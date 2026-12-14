@@ -1322,6 +1322,23 @@ def runtime_pin(path, info, maximum):
     return json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique)
 
 
+def _learning_history(flags):
+    if flags == ['--review']:
+        return True
+    if '--list' not in flags:
+        return False
+    options = iter(flags)
+    for option in options:
+        name, separator, _ = option.partition('=')
+        if option in ('--list', '--all'):
+            continue
+        if name not in ('--session', '--scope'):
+            return False
+        if not separator and next(options, '--').startswith('-'):
+            return False
+    return True
+
+
 def cli_gate(mode, command_args, *, invalid=False):
     """Return a fixed rejection or admit a known read or source-indexing path."""
     if invalid or not command_args:
@@ -1342,7 +1359,7 @@ def cli_gate(mode, command_args, *, invalid=False):
     if (command == 'context' and any(flag.partition('=')[0] in ('--file', '--jev') for flag in flags)
             or command == 'journey' and '--write' in flags
             or command == 'observation' and flags not in (['list'], ['list', '--all'])
-            or command == 'learn' and flags != ['--list']):
+            or command == 'learn' and not _learning_history(flags)):
         return cli_error('config_error' if mode == 'config_error' and command == 'journey' else 'invalid_request')
     return None
 

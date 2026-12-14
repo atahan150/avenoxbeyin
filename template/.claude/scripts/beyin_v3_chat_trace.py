@@ -5,7 +5,7 @@ switch and counters stay in state; only an explicit write creates a searchable
 source. Unknown turn origins are deliberately silent. Older Claude Code transcripts are read only
 by the separate, explicitly invoked backfill (beyin_v3_chat_backfill), never from a hook.
 """
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import date, datetime
 import hashlib
 import json
@@ -252,9 +252,11 @@ def _reminder_opt_out(state, session):
         raise ValueError('receipt reminder opt-out markers cannot be read; chat trace write refused') from None
 
 
-def hint(state, harness, payload):
+def hint(state, harness, payload, *, vault=None):
     """Only called on UserPromptSubmit. Fail open; never return a Stop decision."""
-    if not settings(state)['enabled']:
+    from beyin_v3_selection_state import legacy_allowed
+
+    if not legacy_allowed(vault, state) or not settings(state)['enabled']:
         return ''
     from beyin_v3_hook import _get_session_receipt, has_opt_out, prompt_text
     from beyin_v3_sync import atomic
@@ -318,6 +320,10 @@ def write(vault, state, harness, session, text, *, day=None, record=None, checkp
     ledger entry and the note can never be separated by another process taking the lock between them.
     A unified checkpoint pins its original journal date across retries using a content key.
     """
+    from beyin_v3_selection_state import legacy_allowed, legacy_refusal, legacy_write
+
+    if not legacy_allowed(vault, state):
+        return legacy_refusal(vault, state)
     if not settings(state)['enabled']:
         raise ValueError('chat trace is off; explicitly enable it before writing')
     if not isinstance(text, str) or len(text) > 4096 or not text.strip():
@@ -330,8 +336,16 @@ def write(vault, state, harness, session, text, *, day=None, record=None, checkp
     if len(paragraph) > MAX_PARAGRAPH:
         raise ValueError('dated trace paragraph exceeds 450 characters; shorten it explicitly')
     from beyin_v3_sync import SyncEngine, atomic, parse, render
-    from beyin_v3_notes import NoteConflict, locked
-    with _lock(state) as folder:
+    from beyin_v3_notes import NoteConflict, _unlinked, locked
+    folder = Path(state) / SESSIONS
+    _unlinked(folder)
+    _, marker = _marker(folder, harness, session, time.time())
+    if marker['suppressed'] or _reminder_opt_out(state, session):
+        raise ValueError('chat trace was suppressed for this session by [kaydetme]')
+    with legacy_write(vault, state) as allowed, ExitStack() as locks:
+        if not allowed:
+            return legacy_refusal(vault, state)
+        folder = locks.enter_context(_lock(state))
         path, value = _marker(folder, harness, session, time.time())
         if value['suppressed'] or _reminder_opt_out(state, session):
             raise ValueError('chat trace was suppressed for this session by [kaydetme]')

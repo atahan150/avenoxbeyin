@@ -1994,7 +1994,10 @@ def _main(argv=None):
             # After the Stop checkpoint is queued: one block per session when edits have no receipt.
             reminder = receipt_reminder(payload, state, args.harness, event, vault=vault, bridge_cli=command,
                                         grant_origin=grant_origin)
-            if not reminder and args.harness in ('claude', 'antigravity') and (state / 'context-fill.json').is_file():
+            from beyin_v3_selection_state import legacy_allowed
+
+            if (not reminder and args.harness in ('claude', 'antigravity') and (state / 'context-fill.json').is_file()
+                    and legacy_allowed(vault, state)):
                 from beyin_v3_context_fill import context_fill_reminder
                 reminder = context_fill_reminder(payload, state, args.harness, event, transcript_session=original_session)
             if reminder:

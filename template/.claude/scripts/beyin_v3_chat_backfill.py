@@ -580,6 +580,10 @@ def show(vault, state, session, projects_dir=None, page=1):
 
 def write(vault, state, session, text, projects_dir=None):
     """Append an explicit summary dated to the session's first day, then remember the session."""
+    from beyin_v3_selection_state import legacy_allowed, legacy_refusal
+
+    if not legacy_allowed(vault, state):
+        return legacy_refusal(vault, state)
     import beyin_v3_chat_trace as trace
     from beyin_v3_secrets import redact
     _require_enabled(state)
@@ -599,7 +603,14 @@ def write(vault, state, session, text, projects_dir=None):
 
 def skip(vault, state, session, projects_dir=None):
     """Remember that an eligible session has nothing worth keeping; a written one stays written."""
+    from beyin_v3_selection_state import legacy_allowed, legacy_refusal, legacy_write
+
+    if not legacy_allowed(vault, state):
+        return legacy_refusal(vault, state)
     _require_enabled(state)
     _locate(vault, state, session, projects_dir, collect=False)
-    return {'status': 'recorded', 'session': session, 'backfill': _record(state, session, 'skipped')}
+    with legacy_write(vault, state) as allowed:
+        if not allowed:
+            return legacy_refusal(vault, state)
+        return {'status': 'recorded', 'session': session, 'backfill': _record(state, session, 'skipped')}
 

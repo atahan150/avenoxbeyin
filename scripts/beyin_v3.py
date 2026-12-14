@@ -2654,7 +2654,9 @@ def main(argv=None, return_result=False, outside_check=True, *, force_read_only=
             engine = load_engine() if not context_selftest and not skill_plan and args.command not in ("parts", "jev", "project-scope", "ingest-server", "bridge", "chat-trace", "mutation-queue", "devices", "workspace", "lint", "moc", "triage", "feedback", "checkpoint", "session-writes", "session-undo", "receipt-forget-preview", "receipt-forget") else None
             database = state / "memory.sqlite3"
             doctor_without_index = read_only_doctor and not (database.exists() or database.is_symlink())
-            if engine and not doctor_without_index:
+            ledger_reader = restricted and (args.command == 'observation'
+                                             or args.command == 'learn' and not read_only_review)
+            if engine and not doctor_without_index and not ledger_reader:
                 try:
                     store = engine.MemoryStore(state, vault, read_only=restricted or read_only_context or read_only_doctor or read_only_review)
                 except ValueError as exc:
@@ -3876,7 +3878,7 @@ def main(argv=None, return_result=False, outside_check=True, *, force_read_only=
                         "BEYIN_V3_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "PI_SESSION_ID", "CODEX_THREAD_ID"
                     ) if os.environ.get(name)}
                     session = usage.session_key(identities.pop()) if len(identities) == 1 else None
-                result = usage.record_feedback(state, args.target, args.verdict, session=session)
+                result = usage.record_feedback(state, args.target, args.verdict, session=session, vault=vault)
 
         elif args.command == "goal":
             from beyin_v3_checkpoint import goal_setting, session_goal
@@ -4190,7 +4192,7 @@ def main(argv=None, return_result=False, outside_check=True, *, force_read_only=
                 shown = recent_receipts(db, days=7, limit=100, vault=vault, include_session=True,
                                         source_allowed=source_filter(vault, state))
             result = learning_review(vault, shown)
-            if result['pending'] or result['missing_label']:
+            if not restricted and (result['pending'] or result['missing_label']):
                 result['next_step'] = ('Beyanları kaynaklarından doğrulayın. Kalıcıysa aynı kapsamdaki kavram '
                                        'notunu güncelleyin veya oluşturun. Eski iş kaydını değiştirmeyin. '
                                        'Kullanıcı hakkındaki çıkarımlar ayrıca onay gerektirir.')

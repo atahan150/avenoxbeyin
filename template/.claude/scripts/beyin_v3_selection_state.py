@@ -1,6 +1,7 @@
 """Vault-local transition marker and machine-local selective recording settings."""
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -196,6 +197,58 @@ def inspect_state(ctx: Context, *, verify_store=False) -> dict:
         if verify_store:
             view['store_checked'] = True
     return view
+
+
+def _legacy_mode(vault, state):
+    """Resolve a state-only writer through its existing, read-only index binding."""
+    try:
+        state = Path(os.path.abspath(state))
+        if vault is None:
+            from beyin_v3_receipt_preview import _database_signature
+
+            _root(state)
+            index = state / 'memory.sqlite3'
+            signature = _database_signature(index)
+            if signature is None:
+                return (None, 'config_error' if os.path.lexists(state / 'selective') else 'legacy')
+            with closing(sqlite3.Connection(index.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+                db.execute('PRAGMA trusted_schema=OFF')
+                row = db.execute("SELECT value FROM metadata WHERE key='vault_root'").fetchone()
+            if not row or _database_signature(index) != signature:
+                return None, 'config_error'
+            vault = Path(row[0])
+        else:
+            vault = Path(os.path.abspath(vault))
+        return vault, inspect_state(Context(vault, state, lambda: datetime.now(timezone.utc)))['mode']
+    except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error):
+        return None, 'config_error'
+
+
+def legacy_allowed(vault: Path | None, state: Path) -> bool:
+    """Allow old recording only in an unused or verified disabled installation."""
+    return _legacy_mode(vault, state)[1] in ('legacy', 'off')
+
+
+@contextmanager
+def legacy_write(vault, state, *, timeout=15):
+    """Serialize legacy content writes with mode changes when a vault is known."""
+    root, mode = _legacy_mode(vault, state)
+    if mode not in ('legacy', 'off'):
+        yield False
+    elif root is None:
+        # A standalone legacy state without an index has no vault writer lock.
+        yield legacy_allowed(None, state)
+    else:
+        with notes.vault_locked(root, timeout=timeout):
+            current_root, current_mode = _legacy_mode(vault, state)
+            yield current_root == root and current_mode in ('legacy', 'off')
+
+
+def legacy_refusal(vault, state):
+    from beyin_v3_selection import cli_error
+
+    reason = 'config_error' if _legacy_mode(vault, state)[1] == 'config_error' else 'invalid_request'
+    return cli_error(reason)
 
 
 def _publish(path, raw):
