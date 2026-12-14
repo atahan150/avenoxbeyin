@@ -587,8 +587,14 @@ def sweep_jev_cache(state, now=None):
 
 
 def maintain(store, now=None, batch=PRUNE_BATCH):
-    """Bounded background maintenance for the queue worker; throttled to once a day."""
+    """Sweep suggestions on every pass and throttle event maintenance to once a day."""
     now = time.time() if now is None else now
+    if not store.read_only:
+        from datetime import datetime, timezone
+        from beyin_v3_selection_state import Context
+        from beyin_v3_suggestions import maintain_pool
+
+        maintain_pool(Context(store.vault_root, store.state_dir, lambda: datetime.fromtimestamp(now, timezone.utc)))
     result = {'status': 'done', 'events_removed': 0, 'write_log_removed': 0, 'pages_freed': 0, 'temp_files_removed': 0,
               'jev_cache_removed': 0, 'session_markers_removed': 0}
     try:

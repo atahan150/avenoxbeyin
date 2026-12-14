@@ -487,14 +487,24 @@ def finish(db, key: tuple, status: str) -> None:
         raise StoreError('conflict')
 
 
-def purge_suggestions(db, now):
+def consume_suggestion_requests(db, item_id):
+    """Remove acceptance details before the suggestion foreign key is detached."""
+    db.execute(
+        """UPDATE requests SET fingerprint=NULL, suggestion_id=NULL, expires_at=NULL,
+                               status='consumed', accepted_at=0 WHERE suggestion_id=?""", (item_id,))
+
+
+def purge_suggestions(db, now) -> int:
     """Remove expired lessons and their proofs, retaining only live used-key markers."""
     db.execute("DELETE FROM requests WHERE status IN ('suggested', 'consumed') AND accept_until<=?", (now,))
+    # Earlier approved rows already lost their fingerprint, but retained the admission timestamp.
+    db.execute("""UPDATE requests SET status='consumed', accepted_at=0, expires_at=NULL
+                  WHERE status='suggested' AND suggestion_id IS NULL AND fingerprint IS NULL""")
     db.execute(
         """UPDATE requests SET fingerprint=NULL, suggestion_id=NULL, expires_at=NULL,
                                status='consumed', accepted_at=0
            WHERE suggestion_id IN (SELECT id FROM suggestions WHERE expires_at<=?)""", (now,))
-    db.execute('DELETE FROM suggestions WHERE expires_at<=?', (now,))
+    return db.execute('DELETE FROM suggestions WHERE expires_at<=?', (now,)).rowcount
 
 
 def publication_key(db, ctx):

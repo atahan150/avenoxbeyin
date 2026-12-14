@@ -204,6 +204,19 @@ class Core:
         self.statuses = tuple(beyin_v3_sync.TASK_STATUSES)
         self.started_version = self.version()
 
+    def prepare_suggestions(self):
+        from beyin_v3_selection import cli_context
+        from beyin_v3_suggestions import maintain_pool
+
+        if not self.runtime_changed():
+            maintain_pool(cli_context(self.vault, self.state))
+
+    def suggestion_rows(self, *, readonly=True):
+        from beyin_v3_selection import cli_context
+        from beyin_v3_suggestions import rows
+
+        return rows(cli_context(self.vault, self.state), readonly=readonly or self.runtime_changed())
+
     def version(self):
         try:
             return (self.vault / '.beyin-version').read_text(encoding='utf-8').strip()[:40] or None
@@ -1035,6 +1048,8 @@ def serve(core, port=None, read_only=False, open_browser=True, as_json=False):
         return 0
     server = bind(core, port, read_only)
     try:
+        if not read_only:
+            core.prepare_suggestions()
         write_running(core.state, server)
         url = f'http://127.0.0.1:{server.port}/?token={server.launch_token}'
         launch = write_launch_file(core.state, url) if open_browser else None

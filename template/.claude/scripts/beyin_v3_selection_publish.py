@@ -53,7 +53,7 @@ def _save_marker(ctx, ref, marker):
 
 
 @contextmanager
-def _locks(ctx, route):
+def _locks(ctx, route, *, timeout=None):
     if not _root(ctx.vault) or not _root(ctx.state):
         raise _Conflict
     if route == 'queue' and policy._lock_owner(ctx) is not None:
@@ -62,8 +62,13 @@ def _locks(ctx, route):
     with ExitStack() as locks:
         try:
             if route == 'queue':
-                locks.enter_context(_queue_lock(ctx.state))
-            locks.enter_context(notes.vault_locked(ctx.vault))
+                # The queue and vault share the same writer protocol. The bounded
+                # recovery path already proved the state directory exists.
+                if timeout is None:
+                    locks.enter_context(_queue_lock(ctx.state))
+                else:
+                    locks.enter_context(notes.vault_locked(ctx.state, timeout=timeout))
+            locks.enter_context(notes.vault_locked(ctx.vault, timeout=15 if timeout is None else timeout))
         except notes.NoteConflict:
             raise TimeoutError from None
         yield locks
@@ -359,10 +364,9 @@ def _clear_publication_errors(ctx, marker):
 
 
 def _remove_suggestion(db, approval):
-    db.execute('UPDATE requests SET fingerprint=NULL, suggestion_id=NULL '
-               'WHERE suggestion_id=? AND EXISTS (SELECT 1 FROM suggestions WHERE id=? AND revision=?)',
-               (approval[0], *approval))
-    db.execute('DELETE FROM suggestions WHERE id=? AND revision=?', approval)
+    if db.execute('SELECT 1 FROM suggestions WHERE id=? AND revision=?', approval).fetchone():
+        store.consume_suggestion_requests(db, approval[0])
+        db.execute('DELETE FROM suggestions WHERE id=? AND revision=?', approval)
 
 
 def _finish_marker(ctx, ref, marker, status, *, clear_fault=False):
@@ -408,12 +412,22 @@ def _settle(ctx, key, ref, marker, parents, *, report=True, unpublished_only=Fal
     """Observe each target independently and never apply a change."""
     proven, before, conflicts = {}, [], False
     dirty = False
+    expired_suggestion = (marker['route'] == 'suggestion'
+                          and store._microseconds(ctx.now()) >= marker['until'])
     for slot, target in enumerate(marker['targets']):
         parent = parents.get(target['parent_path'])
         try:
             phase, source, state = _classify(ctx, key, ref, slot, marker, parent)
         except _ERRORS:
             conflicts = True
+            # The source can conflict independently of a still-verifiable staging copy.
+            if expired_suggestion and not unpublished_only and parent is not None:
+                if _parent_proof(key, parent) == target['parent']:
+                    temp = _temporary(parent, ref, slot)
+                    if _temporary_identity(key, temp, target) is not None and not target['published']:
+                        target['withdrawn'] = True
+                        _save_marker(ctx, ref, marker)
+                    _discard_temp(key, temp, target)
             continue
         if phase == 'before':
             before.append((parent, slot, target))
@@ -466,7 +480,7 @@ def reconcile(ctx, ref: str) -> dict:
     return _reconcile(ctx, ref, report=True)
 
 
-def _reconcile(ctx, ref, *, report, work_request=None):
+def _reconcile(ctx, ref, *, report, work_request=None, timeout=None):
     if not _hex(ref, 32):
         return policy.cli_error()
     marker = None
@@ -474,7 +488,9 @@ def _reconcile(ctx, ref, *, report, work_request=None):
         _, marker = _key_and_marker(ctx, ref)
         if marker is None:
             return policy.cli_error('invalid_request')
-        with _locks(ctx, marker['route']) as locks:
+        if not isinstance(marker.get('targets'), list) or not {'kind', 'harness', 'session'} <= marker.keys():
+            return policy.cli_error('config_error')
+        with _locks(ctx, marker['route'], timeout=timeout) as locks:
             key, current = _key_and_marker(ctx, ref)
             if current is None:
                 return _result(ctx, marker, 'unchanged', 'unchanged', report=report)
@@ -487,7 +503,7 @@ def _reconcile(ctx, ref, *, report, work_request=None):
                 target = next(target for target in marker['targets'] if target['parent_path'] == marker['compact'])
                 if _parent_proof(key, compact) != target['parent']:
                     raise _Conflict
-                locks.enter_context(_compact_lock(compact))
+                locks.enter_context(_compact_lock(compact, timeout=10 if timeout is None else timeout))
                 _, current = _key_and_marker(ctx, ref)
                 if current != marker:
                     raise _Conflict
@@ -504,7 +520,7 @@ def _reconcile(ctx, ref, *, report, work_request=None):
         return policy.cli_error('config_error')
 
 
-def reconcile_pending(ctx) -> None:
+def reconcile_pending(ctx, *, timeout=None) -> None:
     """Discover only references. Close the read transaction before requesting locks."""
     if policy._lock_owner(ctx) is not None:
         return
@@ -513,7 +529,7 @@ def reconcile_pending(ctx) -> None:
     except _ERRORS:
         return
     for ref in refs:
-        _reconcile(ctx, ref, report=False)
+        _reconcile(ctx, ref, report=False, timeout=timeout)
 
 
 def _manifest(ctx, key, changes, decision):
@@ -694,7 +710,10 @@ def publish(ctx, accepted: dict, changes: tuple[dict, ...]) -> dict:
         if not preflight.get('accepted'):
             return preflight
         fault = _fault_scope(request, route, accepted.get('approval'), preflight)
-        reconcile_pending(ctx)
+        # An approval cannot resume a marker for the shown revision. The review
+        # list or maintenance reconciles it before a new explicit approval.
+        if route != 'suggestion':
+            reconcile_pending(ctx)
         with _locks(ctx, route) as locks:
             decision = policy._publication_check(ctx, accepted, changes, remaining=())
             if not decision.get('accepted'):

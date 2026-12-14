@@ -1910,6 +1910,10 @@ def main(*, grant_origin=None):
         if event == 'SessionStart' and not args.metadata_only:
             from beyin_v3_releases import session_start
             notice += session_start(vault, state)
+            from beyin_v3_selection import cli_context
+            from beyin_v3_suggestions import maintain_pool
+
+            maintain_pool(cli_context(vault, state))
         try:
             settings = read(vault)
         except (ValueError, OSError) as exc:
