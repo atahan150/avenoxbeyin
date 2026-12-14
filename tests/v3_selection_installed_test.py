@@ -313,6 +313,30 @@ class SelectionInstalledTest(SelectionCase):
         for name, raw in ledgers.items():
             self.assertEqual((self.state / name).read_bytes(), raw, name)
 
+    def test_selective_write_skips_secrets_from_any_folder(self):
+        # selective-write is outside OUTSIDE_SECRET_COMMANDS: it scans the whole request
+        # itself, inside and outside the vault, and skips it. The key is synthetic.
+        from v3_package_helpers import install
+        key = 'AKIA' + 'SYNTHETICKEY0042'
+        done = install(self.vault, self.state, self.env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.enable()
+        for label, cwd in (('outside', self.project), ('inside', self.vault)):
+            self.project = cwd
+            with self.subTest(folder=label):
+                for kind, op, payload in (
+                        ('knowledge', 'note_create', {'source': f'notes/{label}.md', 'text': 'Token ' + key}),
+                        ('suggestion', 'suggest', {'text': 'Use ' + key, 'destination': 'knowledge'})):
+                    self.native_id = f'secret-{label}-{op}'
+                    request = self.request(kind, op, opened=self.open_session(self.native_id))
+                    self.identify(request)
+                    request['payload'] = payload
+                    result = self.entry(['selective-write'], request, cwd=cwd)
+                    self.assertNotIn(key.encode(), result.stdout + result.stderr)
+                    self.assertEqual(json.loads(result.stdout)['status'], 'skipped', op)
+                    self.assertEqual(json.loads(result.stdout)['reason'], 'sensitive', op)
+        self.assertEqual(scan(self.vault, {'k': key})['k'] + scan(self.state, {'k': key})['k'], 0)
+
     def test_bounded_suite_contract(self):
         from contextlib import redirect_stdout
         import importlib.util

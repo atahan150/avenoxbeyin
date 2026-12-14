@@ -43,6 +43,9 @@ NOT_COVERED = {
     'ingest', 'note-read', 'feedback', 'goal', 'devices', 'context', 'jev-review', 'jev-memory', 'jev',
     'jev-audit', 'jev-answer', 'history', 'project-scope', 'selftest', 'ingest-server', 'bridge',
     'learn', 'workspace', 'lint', 'moc', 'session-writes', 'session-undo', 'receipt-forget-preview',
+    # Routed before this refusal: its own whole-request secret scan skips the write in any folder
+    # (v3_selection_installed_test.test_selective_write_skips_secrets_from_any_folder).
+    'selective-write',
 }
 
 
