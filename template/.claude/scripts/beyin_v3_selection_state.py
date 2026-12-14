@@ -149,11 +149,13 @@ def never_configured(vault, state) -> bool:
     """Prove an unused installation through any path spelling, without the root identity.
 
     Callers that refuse an aliased or unusable root may keep the old writer only
-    when neither half exists. A file at the state path cannot hold settings.
+    when neither half exists. A file at the state path cannot hold settings, and a
+    missing vault cannot hold the marker: the old writer reports it without writing.
     """
     try:
         vault, state = Path(vault), Path(state)
-        if state.is_relative_to(vault) or not vault.is_dir():
+        # A state root inside the vault can never hold selective settings either.
+        if os.path.lexists(vault) and not vault.is_dir():
             return False
         local = vault / notes.LOCAL_DIRECTORY
         if local.is_symlink() or os.path.lexists(local / 'selective.json'):

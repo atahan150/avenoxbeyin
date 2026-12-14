@@ -1261,7 +1261,11 @@ def legacy_write_reason(vault, state=None):
                 state = resolve_state(vault, Path(raw))
         mode = inspect_state(cli_context(vault, safe_root(str(state))))['mode']
     except (OSError, ValueError, RuntimeError, TypeError):
-        return 'config_error'
+        mode = 'config_error'
+    if mode == 'config_error' and isinstance(state, (str, Path)) and isinstance(vault, Path) \
+            and never_configured(vault, state):
+        # A linked root prefix or a missing vault: no selective half exists, so the old writer decides.
+        return None
     return 'config_error' if mode == 'config_error' else 'invalid_request' if mode == 'on' else None
 
 
