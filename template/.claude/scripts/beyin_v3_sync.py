@@ -35,6 +35,7 @@ from beyin_v3_projections import (EXTERNAL_REASON_PREFIX, _receipt_harness, exte
                                   _record_excluded_dirs, _record_unreadable_sources, _stored_names,
                                   LAST_SYNC_WARNINGS_ROW, RECEIPT_VIEW_SOURCES_ROW, UNREADABLE_SOURCES_ROW)
 from beyin_v3_preferences import read as read_preferences
+from beyin_v3_selection_state import Context as SelectionContext, inspect_state as selection_mode
 from beyin_v3_secret_health import OutsideSecretRefused, record as record_redactions, refusal
 from beyin_v3_timed import contract_error
 from beyin_v3_note_metadata import NoteReplacementRefused, atomic_note, staged_note
@@ -1478,8 +1479,7 @@ class SyncEngine:
         return warnings, conflicts
 
     def _selection_context(self):
-        from beyin_v3_selection_state import Context
-        return Context(self.root, self.state, lambda: datetime.now(timezone.utc))
+        return SelectionContext(self.root, self.state, lambda: datetime.now(timezone.utc))
 
     def _legacy_write_reason(self):
         from beyin_v3_selection import legacy_write_reason
@@ -1677,10 +1677,8 @@ class SyncEngine:
 
         An index-only scan leaves journal replay and vault writes to an explicit sync.
         """
-        from beyin_v3_selection_state import inspect_state
-
         ctx = self._selection_context()
-        mode = inspect_state(ctx)['mode']
+        mode = selection_mode(ctx)['mode']
         if mode not in ('legacy', 'off'):
             if recover_views:
                 from beyin_v3_selection import cli_error
