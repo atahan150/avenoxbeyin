@@ -194,6 +194,24 @@ class SelectionLegacyTest(SelectionCase):
                     self.assertIn(SENTENCE, json.dumps(result[key]))
                 self.assertEqual(self.ledgers(), before)
 
+    def test_package_commands_stay_open(self):
+        # The owner must be able to update, return to the old package and finish an
+        # interrupted transaction in every mode. No package content is an agent write.
+        self.change_mode('on')
+        for mode in ('on', 'config_error'):
+            with self.subTest(mode=mode):
+                if mode == 'config_error':
+                    (self.state / 'selective/config.json').write_text('{}', encoding='utf-8')
+                for command in (['recover'], ['update', '--plan', '--package', str(self.root / 'missing.zip')]):
+                    result = run_python(self.cli, ['--json', *command], self.vault, self.env)
+                    output = result.stdout + result.stderr
+                    for reason in (b'invalid_request', b'config_error'):
+                        self.assertNotIn(reason, output, command)
+        # A rollback right after installation removes that installation: run it last.
+        result = run_python(self.cli, ['--json', 'rollback'], self.vault, self.env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)['status'], 'uninstalled')
+
     def test_state_only_uses_the_bound_vault(self):
         self.change_mode('on')
         directory = self.state / 'selective'

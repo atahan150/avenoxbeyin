@@ -2299,7 +2299,8 @@ def main(argv=None):
                     return selection.cli_response(selection.cli_error())
                 return selection.cli_response(selection.cli_stdin(ctx, sys.stdin))
             # The installed web entry guards its own HTTP reads and writes, including settings recovery.
-            if restricted and selected_argv[:1] != ['web']:
+            # Package update, rollback and recovery carry no agent content and must stay open.
+            if restricted and selected_argv[:1] not in (['web'], ['update'], ['rollback'], ['recover']):
                 leading = selected_argv if selected_argv or not can_default else ['doctor']
                 if leading[:1] == ['mutation-queue']:
                     queue_args, display = selection.queue_display_args(argv)
