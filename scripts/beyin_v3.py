@@ -2423,7 +2423,12 @@ def print_error(error, stream, embedded=False):
 
 
 def _unused_spelling(selection, roots, command_args, force_read_only):
-    """True only for an installation that never used selective recording."""
+    """True only for an installation that never used selective recording.
+
+    Without --vault the required-option usage error comes first and nothing is opened.
+    """
+    if '--vault' not in roots and command_args[:1] != [selection.COMMAND] and not force_read_only:
+        return True
     raw_vault = roots.get('--vault')
     if (force_read_only or command_args[:1] == [selection.COMMAND]
             or not isinstance(raw_vault, str) or not raw_vault.strip()):
