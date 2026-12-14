@@ -17,7 +17,7 @@ import beyin_v3_selection_session as sessions
 from beyin_v3_projects import canonical_directory, read_project_scopes
 from beyin_v3_selection_result import outcome
 from beyin_v3_selection_scope import _table as binding_table, resolve
-from beyin_v3_selection_state import Context, _hex, _root, _unique, inspect_state
+from beyin_v3_selection_state import Context, _hex, _root, _unique, inspect_state, never_configured
 
 
 MAX_REQUEST_BYTES = 1024 * 1024

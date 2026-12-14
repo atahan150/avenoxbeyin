@@ -2205,6 +2205,30 @@ def _print_version(as_json):
     return 0
 
 
+def _unused_installation(vault, directory, local, marker):
+    """True only while neither selective half exists for this vault's pinned state."""
+    import os
+
+    try:
+        if local.is_symlink() or os.path.lexists(marker):
+            return False
+        _guard_scripts_folder(directory)
+        cli = load_cli(directory)
+        raw_state = read_runtime_pin(vault).get('state')
+        if isinstance(raw_state, str) and raw_state.strip() and Path(raw_state).expanduser().is_absolute():
+            state = cli.resolve_state(vault, Path(raw_state))
+        else:
+            state = cli.default_state(vault)
+        # Same proof as beyin_v3_selection_state.never_configured, which a
+        # standalone legacy runtime may not ship.
+        state = Path(state)
+        if state.is_relative_to(vault) or not vault.is_dir():
+            return False
+        return not state.is_dir() or not os.path.lexists(state / 'selective')
+    except Exception:
+        return False
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     vault = Path(__file__).resolve().parent
@@ -2302,9 +2326,12 @@ def main(argv=None):
                 return cli.main(['--vault', str(vault), '--state', str(state), '--json', *leading],
                                 force_read_only=True)
         except Exception:
-            result = {'status': 'error', 'reason': 'config_error', 'notify': False, 'target_kind': 'none'}
-            print(json.dumps(result))
-            return 1
+            if selected or not _unused_installation(vault, directory, local, marker):
+                result = {'status': 'error', 'reason': 'config_error', 'notify': False, 'target_kind': 'none'}
+                print(json.dumps(result))
+                return 1
+            # A path spelling without selective identity keeps the old entry path.
+            cli = config = None
     if argv[:1] in (['launcher'], ['user-launch']):
         module_path = vault / '.claude/scripts/beyin_v3_user_launcher.py'
         spec = importlib.util.spec_from_file_location('beyin_user_launcher', module_path)

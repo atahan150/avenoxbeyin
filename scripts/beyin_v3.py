@@ -2422,6 +2422,22 @@ def print_error(error, stream, embedded=False):
         print(json.dumps(error, ensure_ascii=True), file=stream)
 
 
+def _unused_spelling(selection, roots, command_args, force_read_only):
+    """True only for an installation that never used selective recording."""
+    raw_vault = roots.get('--vault')
+    if (force_read_only or command_args[:1] == [selection.COMMAND]
+            or not isinstance(raw_vault, str) or not raw_vault.strip()):
+        return False
+    try:
+        vault = Path(raw_vault).expanduser().absolute()
+        raw_state = roots.get('--state')
+        state = (Path(raw_state).expanduser().absolute() if isinstance(raw_state, str) and raw_state.strip()
+                 else Path(default_state(vault)))
+        return selection.never_configured(vault, state)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def main(argv=None, return_result=False, outside_check=True, *, force_read_only=False):
     args_list = list(sys.argv[1:] if argv is None else argv)
     restricted = False
@@ -2490,7 +2506,10 @@ def main(argv=None, return_result=False, outside_check=True, *, force_read_only=
                 ctx = selection.cli_context(vault, state)
                 mode = selection.inspect_state(ctx)['mode']
             except (OSError, ValueError, RuntimeError):
-                return selection.cli_response(selection.cli_error('config_error'), embedded=return_result)
+                if not _unused_spelling(selection, roots, command_args, force_read_only):
+                    return selection.cli_response(selection.cli_error('config_error'), embedded=return_result)
+                # A path spelling without selective identity keeps the old diagnostics.
+                ctx, mode = None, 'legacy'
             restricted = force_read_only or mode not in ('legacy', 'off')
             selected = command_args[:1] == [selection.COMMAND]
             if restricted and command_args[:1] == ['mutation-queue']:

@@ -145,6 +145,24 @@ def _valid_store(store):
             and _hex(store['id'], 32) and _hex(store['proof'], 64))
 
 
+def never_configured(vault, state) -> bool:
+    """Prove an unused installation through any path spelling, without the root identity.
+
+    Callers that refuse an aliased or unusable root may keep the old writer only
+    when neither half exists. A file at the state path cannot hold settings.
+    """
+    try:
+        vault, state = Path(vault), Path(state)
+        if state.is_relative_to(vault) or not vault.is_dir():
+            return False
+        local = vault / notes.LOCAL_DIRECTORY
+        if local.is_symlink() or os.path.lexists(local / 'selective.json'):
+            return False
+        return not state.is_dir() or not os.path.lexists(state / 'selective')
+    except (OSError, ValueError):
+        return False
+
+
 def inspect_state(ctx: Context, *, verify_store=False) -> dict:
     """Read-only view for internal use, including both independent approval snapshots."""
     view = {'mode': 'config_error', 'vault_id': None, 'config_id': None, 'generation': None,
