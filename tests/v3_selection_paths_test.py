@@ -272,6 +272,81 @@ class SelectionPathsTest(SelectionCase):
         self.assertEqual(self.cli_result(repeated)['status'], 'unchanged')
         self.assertEqual(tree_bytes(self.vault), after)
 
+    def assert_receipt_view_recovery(self, intervene=None):
+        projections = importlib.import_module('beyin_v3_projections')
+        publish = importlib.import_module('beyin_v3_selection_publish')
+        store = importlib.import_module('beyin_v3_selection_store')
+        results = importlib.import_module('beyin_v3_selection_result')
+        self.file('notes/evidence.md', 'Measured samples.\n')
+        payload = {'event_id': 'interrupted-outcome', 'result': 'Sample measurement completed.',
+                   'refs': ['notes/evidence.md'], 'next_step': 'Verify the sample measurement.'}
+        request = self.envelope('receipt', payload)
+        outcomes = self.vault / 'knowledge/v3/outcomes.md'
+
+        def dispatch(envelope):
+            with working_directory(self.project):
+                return self.policy.dispatch(self.ctx, envelope)
+
+        def fault_refs():
+            with results._fault_store(self.ctx, create=False) as (db, _):
+                return db.execute('SELECT source FROM faults WHERE reason=?',
+                                  ('source_written_pending_index',)).fetchall()
+
+        def checkpoints():
+            with self.store._connect() as db:
+                if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='selective_receipt_checkpoints'").fetchone():
+                    return []
+                return db.execute('SELECT digest, source_digest FROM selective_receipt_checkpoints').fetchall()
+
+        with patch.object(projections, 'project_work_receipts', side_effect=OSError) as projection:
+            interrupted = dispatch(request)
+        self.assertEqual((interrupted['status'], interrupted['reason'], interrupted['notify']),
+                         ('partial', 'source_written_pending_index', True))
+        projection.assert_called_once()
+        ref = interrupted['ref']
+        source, = (self.vault / 'receipts').glob('*.md')
+        before = source.read_bytes(), source.stat().st_ino
+        faults = [(hashlib.sha256(ref.encode()).hexdigest(),)]
+        self.assertEqual(fault_refs(), faults)
+
+        with patch.object(projections, 'project_work_receipts', wraps=projections.project_work_receipts) as projection:
+            if intervene is not None:
+                intervene(dispatch)
+            projection.assert_not_called()
+            self.assertFalse(outcomes.exists())
+            self.assertEqual(checkpoints(), [])
+            self.assertEqual(store.pending_refs(self.ctx), (ref,))
+            _, _, marker, state = publish._admission(self.ctx, {'route': 'direct', 'request': request})
+            self.assertTrue(marker['targets'][0]['published'])
+            self.assertIn(state, ('pending', 'partial'))
+            self.assertEqual(fault_refs(), faults)
+            self.assertEqual(dispatch(request)['status'], 'unchanged')
+            self.assertEqual(dispatch(request)['status'], 'unchanged')
+            projection.assert_called_once()
+
+        self.assertEqual(tuple((self.vault / 'receipts').glob('*.md')), (source,))
+        self.assertEqual((source.read_bytes(), source.stat().st_ino), before)
+        view = outcomes.read_text(encoding='utf-8')
+        self.assertEqual(view.count(payload['result']), 1)
+        self.assertEqual(view.count(payload['next_step']), 1)
+        self.assertEqual(checkpoints(), [(hashlib.sha256(payload['event_id'].encode()).hexdigest(),
+                                          hashlib.sha256(before[0]).hexdigest())])
+        self.assertEqual(store.pending_refs(self.ctx), ())
+        self.assertEqual(fault_refs(), [])
+
+    def test_receipt_view_retry_after_interruption(self):
+        self.assert_receipt_view_recovery()
+
+    def test_receipt_view_retry_after_plain_sync(self):
+        self.assert_receipt_view_recovery(lambda _: self.engine.sync())
+
+    def test_receipt_view_retry_after_other_managed_write(self):
+        def write_other(dispatch):
+            note = self.envelope('note_create', {'source': 'notes/other.md', 'text': 'Another sample note.'})
+            self.assertEqual(dispatch(note)['status'], 'written')
+
+        self.assert_receipt_view_recovery(write_other)
+
     def test_work_view_requires_original_receipt_bytes(self):
         self.file('notes/evidence.md', 'Measured samples.\n')
         first = self.envelope('receipt', {'event_id': 'first-outcome', 'result': 'Attested sample outcome.',

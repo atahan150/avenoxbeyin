@@ -450,6 +450,9 @@ def _settle(ctx, key, ref, marker, parents, *, report=True, unpublished_only=Fal
                 _discard_temp(key, _temporary(parent, ref, slot), target)
     if conflicts:
         return _result(ctx, marker, 'skipped', 'conflict', report=report)
+    if proven and marker['operation'] == 'receipt' and work_request is None:
+        # Index-only recovery leaves the work view and checkpoint for an authorized replay.
+        return _result(ctx, marker, 'partial', _PENDING, ref, report=report)
     if (before and proven and marker['route'] != 'suggestion'
             and store._microseconds(ctx.now()) < marker['until']):
         return _result(ctx, marker, 'partial', _PENDING, ref, report=report)
