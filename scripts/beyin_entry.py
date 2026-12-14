@@ -2270,7 +2270,8 @@ def main(argv=None):
                 if argv != ['selective-write']:
                     return selection.cli_response(selection.cli_error())
                 return selection.cli_response(selection.cli_stdin(ctx, sys.stdin))
-            if restricted:
+            # The installed web entry guards its own HTTP reads and writes, including settings recovery.
+            if restricted and selected_argv[:1] != ['web']:
                 leading = selected_argv if selected_argv or not can_default else ['doctor']
                 if leading[:1] == ['mutation-queue']:
                     queue_args, display = selection.queue_display_args(argv)

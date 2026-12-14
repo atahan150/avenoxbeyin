@@ -1,10 +1,18 @@
 """The local settings preview is read-only and confirms one exact operation."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
+import http.client
 import json
+import re
+import subprocess
+import sys
 from threading import Thread
+import time
 from unittest.mock import patch
+from urllib.parse import urlsplit
+from zipfile import ZipFile
 
+from v3_package_helpers import build_package, run_python
 from v3_selection_helpers import SelectionCase
 import v3_selection_approval_test as approval
 from v3_selection_policy_test import working_directory
@@ -267,3 +275,136 @@ class SelectionSettingsTest(SelectionCase):
         self.assertEqual(current['id'], old['id'])
         self.assertEqual(self.publish('onayla', current)[0], 200)
         self.assertEqual(len(self.notes()), 1)
+
+
+class InstalledSelectionSettingsTest(SelectionCase):
+    def command(self, ctx, *args):
+        return run_python(ctx.vault / 'beyin.py', [*args, '--json'], ctx.vault, self.env)
+
+    @contextmanager
+    def open_web(self, ctx):
+        start = [sys.executable, str(ctx.vault / 'beyin.py'), 'web', 'ac', '--no-browser']
+        running = ctx.state / 'web' / web.RUNNING
+        self.assertFalse(running.exists())
+        with subprocess.Popen(start, cwd=ctx.vault, env=self.env, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as server:
+            try:
+                deadline = time.monotonic() + 15
+                while not running.exists():
+                    self.assertIsNone(server.poll(), 'Installed web ac exited before starting the server')
+                    self.assertLess(time.monotonic(), deadline, 'Installed web ac did not start')
+                    time.sleep(0.05)
+                status = self.command(ctx, 'web', 'durum')
+                self.assertEqual(status.returncode, 0)
+                running_view = json.loads(status.stdout)
+                self.assertEqual(running_view['durum'], 'calisiyor')
+                launch = self.command(ctx, 'web', 'ac', '--no-browser')
+                self.assertEqual(launch.returncode, 0)
+                address = urlsplit(json.loads(launch.stdout)['adres'])
+                self.assertEqual(address.hostname, '127.0.0.1')
+                self.assertEqual(address.port, running_view['port'])
+                yield address
+                stop = self.command(ctx, 'web', 'durdur')
+                self.assertEqual(stop.returncode, 0)
+                self.assertEqual(json.loads(stop.stdout)['durum'], 'durduruldu')
+                self.assertEqual(server.wait(timeout=10), 0)
+                self.assertFalse(running.exists())
+                status = self.command(ctx, 'web', 'durum')
+                self.assertEqual(status.returncode, 0)
+                self.assertEqual(json.loads(status.stdout)['durum'], 'calismiyor')
+            finally:
+                if server.poll() is None:
+                    server.terminate()
+                    try:
+                        server.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        server.kill()
+                        server.wait(timeout=5)
+
+    def request(self, address, method, path, *, data=None, headers=None):
+        with closing(http.client.HTTPConnection('127.0.0.1', address.port, timeout=5)) as connection:
+            sent = {'Host': address.netloc}
+            sent.update(headers or {})
+            if data is not None:
+                sent['Content-Type'] = 'application/json'
+            connection.request(method, path, json.dumps(data) if data is not None else None, sent)
+            response = connection.getresponse()
+            return response, response.read()
+
+    def check_browser(self, address, mode, action, pair, *, confirm):
+        endpoint = '/api/secici/' + action
+        launch_path = address.path + '?' + address.query
+        response, _ = self.request(address, 'GET', launch_path)
+        self.assertEqual(response.status, 303)
+        cookie = response.getheader('Set-Cookie')
+        self.assertTrue(cookie and 'HttpOnly' in cookie and 'SameSite=Strict' in cookie,
+                        'Missing protected browser session cookie')
+        response, _ = self.request(address, 'GET', launch_path)
+        self.assertEqual(response.status, 401)
+        cookie = {'Cookie': cookie.split(';')[0]}
+        response, page = self.request(address, 'GET', '/', headers=cookie)
+        self.assertEqual(response.status, 200)
+        csrf = re.search(rb'name="beyin-csrf" content="([^"]+)"', page)
+        self.assertIsNotNone(csrf)
+        response, body = self.request(address, 'GET', '/api/secici/durum', headers=cookie)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(json.loads(body)['mode'], mode)
+        target = 'off' if mode == 'on' else 'on'
+        data = {'view': json.loads(body)['view'], 'mode': target}
+        same_origin = {'Origin': 'http://' + address.netloc}
+        valid = dict(cookie, **same_origin, **{'X-Beyin-CSRF': csrf.group(1).decode()})
+        before = pair()
+        for headers, expected in ((same_origin, 401), (dict(cookie, **same_origin), 403),
+                                  (dict(valid, Origin='http://127.0.0.1:1'), 403)):
+            response, _ = self.request(address, 'POST', endpoint, data=data, headers=headers)
+            self.assertEqual(response.status, expected)
+        response, body = self.request(address, 'POST', '/api/gorev', data={}, headers=valid)
+        self.assertEqual(response.status, 403)
+        self.assertEqual(json.loads(body)['reason'], 'session_unverified')
+        response, body = self.request(address, 'POST', endpoint, data=data, headers=valid)
+        self.assertEqual(response.status, 200)
+        token = {'token': json.loads(body)['token']}
+        response, _ = self.request(address, 'POST', endpoint, data=token, headers=same_origin)
+        self.assertEqual(response.status, 401)
+        self.assertTrue(pair() == before, 'Preview or rejected request modified settings')
+        if confirm:
+            response, body = self.request(address, 'POST', endpoint, data=token, headers=valid)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.loads(body)['mode'], target)
+            self.assertTrue(pair() != before, 'Confirmed settings operation did not update the pair')
+
+    def test_installed_web_in_restricted_modes(self):
+        self.env['BEYIN_UPDATES_OFF'] = '1'
+        bundle = self.root / 'bundle'
+        package = build_package(self.root / 'runtime.zip', '3.0.1', self.env)
+        with ZipFile(package) as archive:
+            archive.extractall(bundle)
+        installer = bundle / 'scripts/install_v3.py'
+        for mode, action in (('on', 'mod'), ('config_error', 'kurtar')):
+            with self.subTest(mode=mode):
+                ctx = self.context(mode)
+                result = run_python(installer, ['--vault', ctx.vault, '--state', ctx.state,
+                                                '--version', '3.0.1'], bundle, self.env)
+                self.assertEqual(result.returncode, 0, 'Synthetic package installation failed')
+                current = self.selection.inspect_state(ctx)
+                active = self.selection.set_mode(ctx, current, 'on')
+                self.assertEqual(active['mode'], 'on')
+                config = ctx.state / 'selective/config.json'
+                marker = ctx.vault / '.beyin-note-write/selective.json'
+                if mode == 'config_error':
+                    config.write_bytes(b'{')
+                self.assertEqual(self.selection.inspect_state(ctx)['mode'], mode)
+
+                def pair():
+                    return config.read_bytes(), marker.read_bytes()
+
+                for command in ('update', 'rollback', 'recover'):
+                    result = self.command(ctx, command)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(json.loads(result.stdout)['reason'], 'invalid_request')
+                with self.open_web(ctx) as address:
+                    self.check_browser(address, mode, action, pair, confirm=False)
+                self.assertEqual(self.selection.inspect_state(ctx)['mode'], mode)
+                with self.open_web(ctx) as address:
+                    self.check_browser(address, mode, action, pair, confirm=True)
+                self.assertEqual(self.selection.inspect_state(ctx)['mode'], 'off' if mode == 'on' else 'on')
