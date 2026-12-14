@@ -148,7 +148,9 @@ def _payload_schema(op, payload, scope):
         else:
             _text(value, line=name == 'next_step' or op in ('preference_create', 'rule_add', 'rule_update', 'suggest'))
     if op == 'suggest':
-        _expect(len(payload['text']) <= 500)
+        text = payload['text']
+        _expect(len(text) <= 500 and not text.lstrip().startswith(('"', "'", '“', '‘', '«', '‹'))
+                and '`' not in text)
     if op == 'note_create' or 'result' in payload:
         text = payload['text'] if op == 'note_create' else payload['result']
         _expect(not text.lstrip('\ufeff \r\n\t').startswith('---'))
@@ -560,6 +562,11 @@ def evaluate(context, selection: dict, operation: str, proposed_change: dict, *,
         if reason is None and check_source and any(
                 key in proposed_change for key in ('source', 'refs', 'preference_override')):
             reason = _source_policy(ctx, view, proposed_change, target)
+        if reason is None and operation == 'suggest':
+            from beyin_v3_selection_content import _scope_reason, normalize
+            item = normalize(proposed_change['text'])
+            _expect(bool(item))
+            reason = _scope_reason(ctx, target, item)
         if reason is None and operation in ('rule_add', 'rule_update'):
             from beyin_v3_selection_content import _new_item, _scope_reason
             item = _new_item(proposed_change['text' if operation == 'rule_add' else 'new_item'])
@@ -963,12 +970,8 @@ def dispatch(ctx, request: dict, *, route='direct') -> dict:
             return _dispatch_today(ctx, request)
         if op in ('note_create', 'note_update', 'task_create', 'task_update', 'receipt'):
             return _dispatch_source(ctx, request)
-        decision = evaluate(ctx, selection, op, request['payload'])
-        if not decision.get('accepted'):
-            return decision
-        from beyin_v3_selection_publish import reconcile_pending
-        reconcile_pending(ctx)
-        return cli_error()
+        from beyin_v3_suggestions import suggest
+        return suggest(ctx, request)
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
         return cli_error()
     except Exception:

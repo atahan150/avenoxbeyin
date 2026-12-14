@@ -30,6 +30,10 @@ _ROUTES = {
 }
 _FINISHED = {'written', 'queued', 'suggested', 'unchanged', 'skipped', 'pending', 'partial'}
 _ERRORS = (OSError, ValueError, sqlite3.Error)
+_SUGGESTION_SOURCES = """CREATE TABLE IF NOT EXISTS suggestion_sources (
+    suggestion_id TEXT NOT NULL REFERENCES suggestions(id) ON DELETE CASCADE,
+    proof TEXT NOT NULL, PRIMARY KEY (suggestion_id, proof)
+) WITHOUT ROWID"""
 # Retain the unused cutoff column for compatibility with existing version 1 stores.
 _SCHEMA = (
     """CREATE TABLE identity (
@@ -42,6 +46,7 @@ _SCHEMA = (
            count INTEGER NOT NULL, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL,
            edited_at INTEGER, expires_at INTEGER NOT NULL, UNIQUE (scope_key, normalized)
        )""",
+    _SUGGESTION_SOURCES,
     """CREATE TABLE requests (
            vault_id TEXT NOT NULL, harness TEXT NOT NULL, request_id TEXT NOT NULL,
            fingerprint TEXT, status TEXT NOT NULL, accepted_at INTEGER NOT NULL,
@@ -412,6 +417,8 @@ def _reserve(db, ctx, request, route, target, *, resume):
         raise StoreError('config_error')
     clock = decision['accepted_at']
     now = _microseconds(clock)
+    if route == 'suggestion':
+        purge_suggestions(db, now)
     request_key = (vault_id, selection['harness'], selection['request_id'])
     previous = db.execute(
         'SELECT * FROM requests WHERE vault_id=? AND harness=? AND request_id=?', request_key).fetchone()
@@ -478,6 +485,16 @@ def finish(db, key: tuple, status: str) -> None:
         (status, *key, status))
     if row.rowcount != 1:
         raise StoreError('conflict')
+
+
+def purge_suggestions(db, now):
+    """Remove expired lessons and their proofs, retaining only live used-key markers."""
+    db.execute("DELETE FROM requests WHERE status IN ('suggested', 'consumed') AND accept_until<=?", (now,))
+    db.execute(
+        """UPDATE requests SET fingerprint=NULL, suggestion_id=NULL, expires_at=NULL,
+                               status='consumed', accepted_at=0
+           WHERE suggestion_id IN (SELECT id FROM suggestions WHERE expires_at<=?)""", (now,))
+    db.execute('DELETE FROM suggestions WHERE expires_at<=?', (now,))
 
 
 def publication_key(db, ctx):
