@@ -1227,6 +1227,8 @@ class SyncEngine:
 
     def _recover(self, db, note_locks=None):
         completed, conflicts = [], []
+        if self._legacy_writes_blocked():
+            return completed, conflicts
         for entry in sorted(self.journal.glob('*.json')):
             try:
                 intent = json.loads(entry.read_text(encoding='utf-8'))
@@ -1441,11 +1443,22 @@ class SyncEngine:
             db.execute("INSERT OR REPLACE INTO metadata VALUES ('receipt_scan_signature',?)", (signature,))
         return warnings, conflicts
 
+    def _legacy_writes_blocked(self):
+        from beyin_v3_selection_state import Context, inspect_state
+        context = Context(self.root, self.state, lambda: datetime.now(timezone.utc))
+        return inspect_state(context)['mode'] not in ('legacy', 'off')
+
+    def index_existing(self, *, full=False) -> dict:
+        """Index existing Markdown without touching the old journal or publishing views."""
+        return self._sync(full, False, None, index_only=True, existing_only=True)
+
     def sync(self, full=False, recover_views=False, *, index_only=False):
         """Refresh the state index. Full scans ignore cached signatures.
 
         An index-only scan leaves journal replay and vault writes to an explicit sync.
         """
+        if self._legacy_writes_blocked():
+            return self.index_existing(full=full)
         adoption = self._adopt_homepages()
         with ExitStack() as note_locks:
             result = self._sync(full, recover_views, note_locks, index_only)
@@ -1507,10 +1520,13 @@ class SyncEngine:
             return [], aligned
         return resolve_supersedes(rows)[1], False
 
-    def _sync(self, full, recover_views, note_locks, index_only=False):
+    def _sync(self, full, recover_views, note_locks, index_only=False, *, existing_only=False):
         # Serialize recovery, source scan and projection across local processes.
         with self.store._connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            if existing_only or self._legacy_writes_blocked():
+                existing_only = index_only = True
+                recover_views = False
             db.execute('CREATE TABLE IF NOT EXISTS learning_map_epoch('
                        'singleton INTEGER PRIMARY KEY CHECK(singleton=1), nonce BLOB NOT NULL, entries INTEGER NOT NULL)')
             import beyin_v3_projections as projections
@@ -1531,7 +1547,7 @@ class SyncEngine:
                 except (ValueError, TypeError):
                     pass
             db.execute("INSERT OR REPLACE INTO metadata VALUES ('last_sync_time', ?)", (str(now_sec),))
-            if index_only and any(self.journal.glob('*.json')):
+            if index_only and not existing_only and any(self.journal.glob('*.json')):
                 raise ValueError('pending source operation; run sync first')
             completed, recovery_conflicts = ([], []) if index_only else self._recover(db, note_locks)
             receipt_warnings, receipt_conflicts = self._scan_receipts(db, full=full)
@@ -1720,9 +1736,11 @@ class SyncEngine:
                 # summary refers to a private source is decided by this sync, not the previous one.
                 rendered = _receipt_view_contents(self, db)
                 desired_views = {path: rendered.get(path, content) for path, content in desired_views.items()}
-            view_issues = project_receipts(self, db, warnings, recover_views=recover_views,
-                                          recovered=recovered_views, desired=desired_views,
-                                          allow_view_writes=not index_only and provenance_durable and not layout_issue)
+            view_issues = []
+            if not existing_only:
+                view_issues = project_receipts(self, db, warnings, recover_views=recover_views,
+                                              recovered=recovered_views, desired=desired_views,
+                                              allow_view_writes=not index_only and provenance_durable and not layout_issue)
             for issue in view_issues:
                 if is_receipt_view_conflict(issue):
                     warnings.append(dict(issue, kind='receipt_view'))
@@ -1814,6 +1832,8 @@ class SyncEngine:
             prune_write_log(db, time.time(), PRUNE_BATCH)
 
     def _intent(self, relative, old_hash, content, kind, event=None):
+        if self._legacy_writes_blocked():
+            raise RevisionConflict('legacy source publication blocked by selective recording')
         path = self._path(relative)
         entry = self.journal / (_hash(relative) + '.json')
         if entry.exists():

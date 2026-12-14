@@ -1833,6 +1833,8 @@ def _receipt_view_matches(engine, db, relative, raw, tracked, _hash):
 
 def project_receipts(engine, db, warnings=None, recover_views=False, recovered=None, desired=None,
                      allow_view_writes=True):
+    if engine._legacy_writes_blocked():
+        return []
     _hash, atomic, _ = engine.projection_helpers()
     _record_excluded_dirs(engine, db)
     _record_unreadable_sources(engine, db)

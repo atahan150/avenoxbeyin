@@ -581,12 +581,14 @@ def runtime_pin(path, info, maximum):
 
 
 def cli_gate(mode, command_args, *, invalid=False):
-    """Return a fixed rejection or admit a known read path to the full parser."""
+    """Return a fixed rejection or admit a known read or source-indexing path."""
     if invalid or not command_args:
         return cli_error()
     command, *flags = command_args
     if command == COMMAND:
         return cli_error() if flags else None
+    if command == 'sync' and flags in ([], ['--full']):
+        return None
     if command not in _READ_COMMANDS:
         return cli_error('config_error' if mode == 'config_error' and command in _KNOWN_WRITES
                          else 'invalid_request')
