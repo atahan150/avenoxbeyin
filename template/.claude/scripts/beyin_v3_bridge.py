@@ -1623,6 +1623,13 @@ def _main(argv=None):
 
     # Antigravity's Stop contract expects a decision; "stop" lets the agent finish as usual.
     quiet = '{"decision":"stop"}' if args.harness == 'antigravity' and args.native_event == 'Stop' else '{}'
+    selection = None
+
+    def emit(response):
+        if selection is not None and selection['mode'] != 'off':
+            response = json.dumps(dict(json.loads(response), selection=selection))
+        print(response)
+
     try:
         if args.harness == 'pi' and (args.print_config or args.install or args.uninstall):
             raise ValueError('Pi uses the installed extension with --beyin-project-root, not hook JSON')
@@ -1727,8 +1734,6 @@ def _main(argv=None):
             if Path(__file__).resolve() == (vault / '.claude/scripts/beyin_v3_bridge.py').resolve():
                 from beyin_v3_kapi import read_links
                 links = read_links(state, vault, args.harness)
-            if not roots and not links:
-                print(quiet); return 0
 
         if args.install:
             result = install_bridge(vault, state, args.harness, roots, events, args.context_chars, replace=args.replace)
@@ -1765,10 +1770,13 @@ def _main(argv=None):
             payload = json.loads(sys.stdin.read(1_000_000).lstrip('\ufeff').strip() or '{}')
             if not isinstance(payload, dict):
                 raise ValueError('Invalid hook payload')
+        native = payload.get('hook_event_name')
+        original_payload = payload
         if args.harness == 'antigravity':
             from beyin_v3_hook import (antigravity_tool_input, antigravity_session_marker, antigravity_continued_stop,
                                        antigravity_abnormal_stop, _antigravity_nonhuman_start, _antigravity_nonhuman_turn)
             native = args.native_event or payload.get('hookEventName')
+            original_payload = payload.copy()
             if native == 'Stop':
                 quiet = '{"decision":"stop"}'
             conversation = payload.get('conversationId')
@@ -1801,6 +1809,16 @@ def _main(argv=None):
         event = payload.get('hook_event_name')
         if event not in handled_events(args.harness, events) or payload.get('no_memory') is True or os.environ.get('BEYIN_V3_INTERNAL') or os.environ.get('BEYIN_V3_SKIP') == '1':
             print(quiet); return 0
+
+        def observe_selective(scope=None):
+            if args.harness not in ('claude', 'codex', 'antigravity'):
+                return None
+            from datetime import datetime, timezone
+            from beyin_v3_selection_session import observe
+            from beyin_v3_selection_state import Context
+            return observe(Context(vault, state, lambda: datetime.now(timezone.utc)), args.harness, native,
+                           original_payload, bridge_scope=scope)
+
         # The OpenCode service runs in its own directory (home on 2.x) for every session: only the
         # session folder the plugin sends may select a project root, never the process directory.
         if args.harness == 'opencode' and not isinstance(payload.get('cwd'), str):
@@ -1821,11 +1839,25 @@ def _main(argv=None):
             link = linked_root(folders, vault, links)
         # Every workspace of the conversation must be served, not only the first one.
         if link is None and not all(eligible(folder, vault, roots) for folder in folders):
+            if native == 'SessionEnd':
+                # A vanished or detached root cannot keep an already known conversation open.
+                observe_selective()
             print(quiet); return 0
+        # Stable per-project session namespace prevents identical session IDs in
+        # two external projects from satisfying each other's receipt checkpoints.
+        # A linked folder is namespaced by its grant id: a subfolder (Claude Code carries `cd`) is the
+        # same project, and a session that resumes after an unlink and relink is a new one, so
+        # nothing recorded under the old grant can reach the new grant's sessions.
+        owner = repo_root(cwd, roots) if link is None and args.harness != 'antigravity' else None
+        scope = link['id'] if link else str(owner or cwd)
+        if native in EVENTS:
+            selection = observe_selective(scope)
         from beyin_v3_preferences import read
         settings = read(vault)
         if not settings['auto_sync']:
-            print(quiet); return 0
+            emit(quiet); return 0
+        if native in ('PreInvocation', EDIT_EVENT):
+            observe_selective(scope)
         if args.harness == 'antigravity' and native in ('SessionStart', 'PreInvocation') and marker is not None:
             # Only now, once this conversation is one the bridge serves (an allowed project, no
             # skip or no-memory, sync on), does it leave the once-per-conversation marker.
@@ -1834,21 +1866,10 @@ def _main(argv=None):
                 atomic(marker, {'at': time.time()})
             except OSError:
                 pass  # without the marker a later message repeats the bootstrap, as before #903
-        # Stable per-project session namespace prevents identical session IDs in
-        # two external projects from satisfying each other's receipt checkpoints.
-        # A linked folder is namespaced by its grant id: a subfolder (Claude Code carries `cd`) is the
-        # same project, and a session that resumes after an unlink and relink is a new one, so
-        # nothing recorded under the old grant can reach the new grant's sessions.
         payload['cwd'] = str(cwd)
-        scope = link['id'] if link else str(cwd)
         grant_origin = dict(project=link['project'], project_id=link['id']) if link else None
-        owner = None
-        if link is None and args.harness != 'antigravity':
-            owner = repo_root(cwd, roots)
-            if owner is not None:
-                # One verified repo: its subfolders share the root's project id and session namespace.
-                scope = str(owner)
-                grant_origin = origin({'cwd': str(owner)}, args.harness, vault)
+        if owner is not None:
+            grant_origin = origin({'cwd': str(owner)}, args.harness, vault)
         original_session = payload['session_id']
         payload['session_id'] = json.dumps([scope, payload.get('session_id', 'unknown')])
         if payload.get('event_id'):
@@ -1892,7 +1913,7 @@ def _main(argv=None):
         # Never inject Companion/history into an unrelated repository. The agent
         # can explicitly request scoped context after reading this tiny bootstrap.
         if event != 'SessionStart' or not args.context_chars or settings['context_mode'] == 'off':
-            print(quiet); return 0
+            emit(quiet); return 0
         from beyin_v3_companion import receipt_header
         lookup = ''
         if link:
@@ -1940,13 +1961,13 @@ def _main(argv=None):
             except Exception:
                 pass  # The optional block never costs the startup instructions.
         # Do not cut a command, path or JSON token in half for a small budget.
-        print(json.dumps(output_context(args.harness, event, text)) if len(text) <= args.context_chars else '{}')
+        emit(json.dumps(output_context(args.harness, event, text)) if len(text) <= args.context_chars else '{}')
         return 0
     except Exception as exc:
         if args.print_config or args.install or args.uninstall:
             print(f'Bridge error: {exc}', file=sys.stderr)
             return 1
-        print(quiet)  # Never block the host or expose a path/payload in an error.
+        emit(quiet)  # Never block the host or expose a path/payload in an error.
         return 0
 
 

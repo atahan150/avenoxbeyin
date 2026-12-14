@@ -1625,6 +1625,13 @@ def main(*, grant_origin=None):
         return
     notice = ''
     sync_note = ''  # set when a client refuses the state write or the sync worker spawn
+    selection = None
+
+    def emit(response):
+        if selection is not None and selection['mode'] != 'off':
+            response = json.dumps(dict(json.loads(response), selection=selection))
+        print(response)
+
     try:
         # A payload cut at the read limit is not JSON: the handler below answers "{}" and
         # records the error for doctor instead of silently dropping the turn.
@@ -1633,6 +1640,13 @@ def main(*, grant_origin=None):
         else:
             payload = json.loads((sys.stdin.read(1_000_000) if raw_stdin is None else raw_stdin).lstrip("\ufeff").strip() or "{}")
         event = payload.get("hook_event_name", args.event)
+        native = (args.event or payload.get('hookEventName', event)) if args.harness == 'antigravity' else event
+        if (not args.metadata_only and args.harness in ('claude', 'codex', 'antigravity')
+                and native in ('SessionStart', 'SessionEnd', 'PreCompact', 'Stop')):
+            # Observe the native event before Antigravity can synthesize an opening or rewrite its ID.
+            from beyin_v3_selection_session import observe
+            from beyin_v3_selection_state import Context
+            selection = observe(Context(vault, state, lambda: datetime.now(timezone.utc)), args.harness, native, payload)
         if args.harness == "hermes":
             # Hermes plugin hooks: pre_llm_call (first turn -> SessionStart, later ->
             # UserPromptSubmit), on_session_finalize -> SessionEnd. The plugin sends
@@ -1818,7 +1832,7 @@ def main(*, grant_origin=None):
             except Exception:
                 pass
         if not settings['auto_sync']:
-            print(json.dumps(output_context(args.harness, event, notice)) if notice else quiet(args.harness, event))
+            emit(json.dumps(output_context(args.harness, event, notice)) if notice else quiet(args.harness, event))
             return
         turn = None
         observed_keys = set()
@@ -1917,7 +1931,7 @@ def main(*, grant_origin=None):
                 pass
         inject = settings['context_mode'] == 'turn' or (settings['context_mode'] == 'session' and (event == 'SessionStart' or antigravity_compacted))
         if not inject or args.metadata_only or (event == 'UserPromptSubmit' and is_synthetic_prompt(payload)):
-            print(json.dumps(reminder) if reminder else (json.dumps(output_context(args.harness, event, notice)) if notice else quiet(args.harness, event)))
+            emit(json.dumps(reminder) if reminder else (json.dumps(output_context(args.harness, event, notice)) if notice else quiet(args.harness, event)))
             return
         if event in ("SessionStart", "UserPromptSubmit"):
             deferred = not due and not disabled and not sync_note
@@ -1951,7 +1965,7 @@ def main(*, grant_origin=None):
                                "readable yet. Run the local CLI doctor and verify current Markdown sources.")
                     else:
                         msg = skip_notice + ". Read current sources or use beyin.py context for fresh information." + skip_hint
-                    print(json.dumps(output_context(args.harness, event, notice + msg)))
+                    emit(json.dumps(output_context(args.harness, event, notice + msg)))
                     return
             else:
                 store = MemoryStore(state, vault)
@@ -2389,7 +2403,7 @@ def main(*, grant_origin=None):
             record_usage(usage_records if complete else [])
             remember_notice(shown)
             output = output_context(args.harness, event, shown)
-            print(json.dumps(output))
+            emit(json.dumps(output))
         else:
             print(json.dumps(reminder) if reminder else (json.dumps(output_context(args.harness, event, notice)) if notice else quiet(args.harness, event)))
     except Exception as exc:
@@ -2401,11 +2415,11 @@ def main(*, grant_origin=None):
                    (locals().get("skip_notice") or 'V3 automatic check deferred by your interval preference') +
                    ". Read current sources or use beyin.py context for fresh information." +
                    str(locals().get("skip_hint") or ''))
-            print(json.dumps(output_context(args.harness, event, notice + msg)))
+            emit(json.dumps(output_context(args.harness, event, notice + msg)))
             return
         record_error(state, exc)
         if not args.metadata_only and locals().get("event") in ("SessionStart", "UserPromptSubmit"):
-            print(json.dumps(output_context(args.harness, event, notice + failure_notice(exc))))
+            emit(json.dumps(output_context(args.harness, event, notice + failure_notice(exc))))
         else:
             print(quiet(args.harness, locals().get("event") or args.event))
 
