@@ -122,9 +122,19 @@ class AutomaticScope:
         if not path.parts or path.is_absolute() or path.drive or '..' in path.parts:
             return None
         parts = path.parts[:-1]
+        if parts and parts[0] in ('tasks', 'receipts') and 'work_scope' in record:
+            from beyin_v3_selection_work import matches_scope, task_source_matches
+            target = self.target
+            if not matches_scope(record, target):
+                return None
+            if parts[0] == 'tasks' and not task_source_matches(self.ctx, record):
+                return None
+            return 'project:' + target['project'] if target else 'global'
         folder = next((parts[:n] for n in range(len(parts), -1, -1)
                        if parts[:n] in self.folders), None)
         if folder is None:
+            if parts and parts[0] in ('tasks', 'receipts'):
+                return None
             if ('project_id' in record or record.get('project') or record.get('workspace_readers')
                     or parts and parts[0].casefold() in self.conventional
                     or path.name in _RULE_NAMES and not self.shared_rules(record)):
@@ -301,15 +311,16 @@ def _rule_source(ctx, target):
     return (folder / (candidates[0] if candidates else _RULE_NAMES[0])).relative_to(ctx.vault).as_posix()
 
 
-def _excluded(ctx, source):
+def _excluded(ctx, source, *, work_receipt=False):
     from beyin_v3_source_paths import scan_skips_dir
 
     excluded, error, _ = read_exclusions(ctx.state, ctx.vault)
     if error:
         raise ValueError
     excluded = {dir_key(name) for name in excluded}
-    return any(dir_key(part) in excluded or scan_skips_dir(part, sensitive_excluded)
-               for part in Path(source).parts[:-1])
+    return any(dir_key(part) in excluded or (
+        not (work_receipt and index == 0 and part == 'receipts') and scan_skips_dir(part, sensitive_excluded))
+        for index, part in enumerate(Path(source).parts[:-1]))
 
 
 def _item_spans(document):
@@ -459,3 +470,72 @@ def _final_rule_reason(ctx, target, source, before, document, *, text=None):
         if suffix.strip() or prefix.strip() and not re.fullmatch(r'#[ \t]+[^\r\n]+', prefix.strip()):
             return 'invalid_request'
     return None
+
+
+def knowledge_change(ctx, target, op, payload) -> dict:
+    """Prepare a standalone note or one body replacement without a write."""
+    from beyin_v3_projections import render
+    from beyin_v3_selection import _Invalid, _lock_owner, _payload_schema, _read_source, _scan
+    from beyin_v3_selection_publish import _Conflict, snapshot
+    from beyin_v3_sync import SyncEngine, _check_source_size
+    from beyin_v3_timed import is_timed
+
+    if _lock_owner(ctx) is None or op not in ('note_create', 'note_update'):
+        return {'reason': 'invalid_request'}
+    try:
+        _payload_schema(op, payload, 'project' if target else 'global')
+        source = payload['source']
+        engine = SyncEngine.source_reader(ctx)
+        if notes.source_path(engine, source) != ctx.vault / source:
+            return {'reason': 'conflict'}
+        notes.refuse_unicode_alias(ctx.vault, source)
+        if engine.store is not None:
+            notes._refuse_tracked_view(engine, source)
+        raw = _read_source(ctx, source)
+        previous = snapshot(ctx, source) if _root((ctx.vault / source).parent) else None
+        if (hashlib.sha256(raw).hexdigest() if raw is not None else None) != (
+                previous['digest'] if previous else None):
+            return {'reason': 'conflict'}
+        if op == 'note_create':
+            if raw is not None or payload['text'].lstrip().startswith('---'):
+                return {'reason': 'conflict'}
+            if target is None:
+                engine._check_note_create_source(source)
+            metadata = {'kind': 'note', 'visibility': 'internal'}
+            if target:
+                metadata.update(project_id=target['project_id'], project=target['project'])
+            document = render(metadata, payload['text'] + '\n')
+        else:
+            if previous is None or previous['digest'] != payload['expected_source_digest']:
+                return {'reason': 'conflict'}
+            original = notes.decode_utf8(raw)
+            metadata, body = parse(original)
+            if metadata.get('kind') != 'note' or metadata.get('generated') or is_timed(metadata):
+                return {'reason': 'conflict'}
+            crlf = '\r\n' in original
+            matches = notes._anchor_matches(body, payload['old'], crlf)
+            if len(matches) != 1 or matches[0] == (0, len(body)):
+                return {'reason': 'conflict'}
+            first, last = matches[0]
+            offset = len(original) - len(body)
+            document = notes._replace_anchor(original, offset + first, offset + last, payload['new'], crlf)
+            final_metadata, final_body = parse(document)
+            if final_metadata != metadata or len(document) - len(final_body) != offset:
+                return {'reason': 'conflict'}
+            refs = notes.evidence_refs(engine, metadata.get('evidence_refs'), source)
+            if refs:
+                from beyin_v3_selection import _source_policy
+                if reason := _source_policy(ctx, inspect_state(ctx), {'refs': refs}, target):
+                    return {'reason': reason}
+            if document == original:
+                return {'reason': 'unchanged'}
+        notes._human(document)
+        if reason := _scan(ctx, {'target': source, 'document': document}):
+            return {'reason': reason}
+        final = document.encode('utf-8')
+        _check_source_size(len(final))
+        return {'target': source, 'previous': previous, 'final': final}
+    except _Invalid:
+        return {'reason': 'invalid_request'}
+    except (ValueError, _Conflict):
+        return {'reason': 'conflict'}

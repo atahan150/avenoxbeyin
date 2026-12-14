@@ -703,6 +703,18 @@ class SyncEngine:
         engine.writes = None
         return engine
 
+    @classmethod
+    def source_reader(cls, ctx):
+        """Use source validation before a selective write can initialize the index."""
+        database = ctx.state / 'memory.sqlite3'
+        if database.is_symlink():
+            raise ValueError('redirected index')
+        if database.exists():
+            return cls.reader(MemoryStore(ctx.state, ctx.vault, read_only=True, busy_timeout=1))
+        engine = cls.__new__(cls)
+        engine.root, engine.state, engine.store = ctx.vault, ctx.state, None
+        return engine
+
     def snapshot_context(self, **kwargs):
         return self.store.snapshot_context(**kwargs)
 
@@ -1351,6 +1363,21 @@ class SyncEngine:
             if not isinstance(session, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', session):
                 raise ValueError('invalid receipt session')
             event['session'] = session
+        if 'work_scope' in metadata:
+            from beyin_v3_selection_work import RECEIPT_FIELDS
+
+            scope = metadata['work_scope']
+            if (scope not in ('global', 'project') or 'created_at' not in event
+                    or not re.fullmatch('[0-9a-f]{24}', event.get('session', ''))
+                    or scope == 'global' and ('project' in metadata or 'project_id' in metadata)
+                    or scope == 'project' and (
+                        not isinstance(metadata.get('project_id'), str)
+                        or not re.fullmatch('[0-9a-f]{64}', metadata['project_id'])
+                        or not isinstance(metadata.get('project'), str) or not metadata['project'].strip())
+                    or 'next_step' in metadata and (
+                        not isinstance(metadata['next_step'], str) or not metadata['next_step'].strip())):
+                raise ValueError('invalid selective receipt metadata')
+            event.update({field: metadata[field] for field in RECEIPT_FIELDS if field in metadata})
         return event
 
     def _scan_receipts(self, db, *, full=False):
@@ -1399,6 +1426,10 @@ class SyncEngine:
                                                'from the local index; if nobody forgot it, delete the marker and '
                                                'keep or restore its source'})
         if forgotten and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                    "AND name='selective_receipt_checkpoints'").fetchone():
+            db.executemany('DELETE FROM selective_receipt_checkpoints WHERE digest=?',
+                           ((digest,) for digest in forgotten))
+        if forgotten and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                     "AND name='receipt_private_refs'").fetchone():
             db.executemany('DELETE FROM receipt_private_refs WHERE digest=?', ((digest,) for digest in forgotten))
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipt_ref_origins'").fetchone():
@@ -1428,7 +1459,10 @@ class SyncEngine:
                     # Indexed receipts stay authoritative, but a source that no longer matches them means
                     # another device wrote the same event_id and a merge kept its file (#205).
                     old = known[name]
-                    if (_receipt_lf(old['summary']), old['refs'], old.get('links')) != (_receipt_lf(event['summary']), event['refs'], event.get('links')):
+                    from beyin_v3_selection_work import RECEIPT_FIELDS
+                    if ((_receipt_lf(old['summary']), old['refs'], old.get('links')) !=
+                            (_receipt_lf(event['summary']), event['refs'], event.get('links'))
+                            or any(old.get(field) != event.get(field) for field in RECEIPT_FIELDS)):
                         conflicts.append({'source': rel, 'kind': 'receipt_divergence',
                                           'reason': 'receipt source differs from indexed receipt; event_id reused on another device'})
                     continue
@@ -1479,7 +1513,7 @@ class SyncEngine:
                     raw = _read_source(ctx, source)
                     if raw is not None and _hash(raw) == proven[source]['digest']:
                         db.execute('INSERT OR REPLACE INTO selective_rule_sources VALUES (?, ?)', (key, proof))
-        verified = []
+        verified, receipts = [], []
         with self.store._connect() as db:
             db.execute('BEGIN')
             for source, state in proven.items():
@@ -1491,12 +1525,34 @@ class SyncEngine:
                     event = self._receipt_event(source)
                     row = db.execute('SELECT payload FROM receipts WHERE id=?', (event['event_id'],)).fetchone()
                     matches = row is not None and json.loads(row[0]) == event
+                    if matches and event.get('work_scope'):
+                        receipts.append((source, event))
                 else:
                     rows = db.execute('SELECT payload FROM records JOIN markdown_sources USING(id) WHERE source=?',
                                       (source,)).fetchall()
                     matches = len(rows) == 1 and json.loads(rows[0][0]).get('source_sha256') == state['digest']
                 if matches:
                     verified.append(source)
+        if receipts:
+            import beyin_v3_projections as projections
+            from beyin_v3_selection import _lock_owner
+            from beyin_v3_selection_publish import snapshot
+            from beyin_v3_selection_state import inspect_state
+
+            ctx = self._selection_context()
+            if _lock_owner(ctx) is None:
+                raise RevisionConflict('selective receipt verification requires the source lock')
+            if inspect_state(ctx)['mode'] == 'on':
+                with self.store._connect() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    for source, event in receipts:
+                        if snapshot(ctx, source) != proven[source]:
+                            raise RevisionConflict('receipt source changed before view publication')
+                        self._protect_receipt_refs(db, event)
+                    projections.record_work_checkpoints(db, (event for _, event in receipts))
+                    issues = projections.project_work_receipts(self, db)
+                    if issues:
+                        raise RevisionConflict('selective receipt view requires review')
         return tuple(verified)
 
     def sync(self, full=False, recover_views=False, *, index_only=False):
@@ -1926,6 +1982,8 @@ class SyncEngine:
         return entry
 
     def update_task(self, id, expected_revision, changes):
+        if self._legacy_writes_blocked():
+            raise RevisionConflict('legacy source publication blocked by selective recording')
         allowed = {'title', 'status', 'project', 'visibility', 'facts', 'next_action', 'owner', 'priority', 'due_at', 'updated_at', 'supersedes', 'completion_contract', 'completion_criterion', 'evidence_refs'}
         if not isinstance(changes, dict) or set(changes) - allowed:
             raise ValueError('unsupported task metadata changes')
@@ -1937,7 +1995,9 @@ class SyncEngine:
                 changes = dict(changes, visibility=folded)
         _check_task_dates(changes)
         changes, redacted = self._protect_metadata(changes)
-        with self.store._connect() as db:
+        with note_locked(self), self.store._connect() as db:
+            if self._legacy_writes_blocked():
+                raise RevisionConflict('legacy source publication blocked by selective recording')
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT payload FROM records WHERE id=?', (id,)).fetchone()
             if not row:
@@ -2007,6 +2067,8 @@ class SyncEngine:
         return note_read_source(self, source)
 
     def note_edit(self, request):
+        if self._legacy_writes_blocked():
+            raise RevisionConflict('legacy source publication blocked by selective recording')
         if _MODULE_DIR not in sys.path:
             sys.path.insert(0, _MODULE_DIR)
         previous = getattr(self, '_homepage_busy', False)
@@ -2168,6 +2230,8 @@ class SyncEngine:
 
     def note_create(self, source, text, metadata=None, idempotency_key=None, evidence_refs=None, *,
                     until_today=False, now=None):
+        if self._legacy_writes_blocked():
+            raise RevisionConflict('legacy source publication blocked by selective recording')
         if _MODULE_DIR not in sys.path:
             sys.path.insert(0, _MODULE_DIR)
         if not isinstance(text, str) or not text.strip() or (metadata is not None and not isinstance(metadata, dict)):
@@ -2250,6 +2314,8 @@ class SyncEngine:
         # All participating note writers share this vault-local lock, even when
         # clients use different state roots. Acquire it before the DB transaction.
         with note_locked(self) as folder:
+            if self._legacy_writes_blocked():
+                raise RevisionConflict('legacy source publication blocked by selective recording')
             self._refuse_excluded(source)
             self._check_note_create_source(source)
             refuse_unicode_alias(self.root, source)
@@ -2300,6 +2366,8 @@ class SyncEngine:
             return created_details
 
     def task_create(self, source, text, metadata):
+        if self._legacy_writes_blocked():
+            raise RevisionConflict('legacy source publication blocked by selective recording')
         if not isinstance(source, str) or not source.startswith('tasks/') or not source.endswith('.md'):
             raise ValueError('task-create source must be a tasks/ Markdown path')
         validate_source_name(source)
@@ -2348,7 +2416,9 @@ class SyncEngine:
         self._canonical_refs(metadata)
         path = self._path(source)
         intended = render(metadata, text+'\n')
-        with self.store._connect() as db:
+        with note_locked(self), self.store._connect() as db:
+            if self._legacy_writes_blocked():
+                raise RevisionConflict('legacy source publication blocked by selective recording')
             db.execute('BEGIN IMMEDIATE')
             refuse_unicode_alias(self.root, source)
             if path.exists() or db.execute('SELECT 1 FROM records WHERE id=?', (metadata['id'],)).fetchone():
@@ -2446,6 +2516,8 @@ class SyncEngine:
                        (_hash(event['event_id']), _json(origins)))
 
     def receipt(self, event_id, summary, refs, harness, session=None, links=None, *, write_session=..., evidence=None, reason=None):
+        if self._legacy_writes_blocked():
+            raise RevisionConflict('legacy source publication blocked by selective recording')
         if not isinstance(event_id, str) or not event_id.strip() or not isinstance(summary, str) or not summary.strip():
             raise ValueError('event id and summary required')
         source = 'receipts/' + _hash(event_id) + '.md'
@@ -2474,7 +2546,9 @@ class SyncEngine:
             if not isinstance(session, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', session):
                 raise ValueError('invalid receipt session')
             event['session'] = session
-        with self.store._connect() as db:
+        with note_locked(self), self.store._connect() as db:
+            if self._legacy_writes_blocked():
+                raise RevisionConflict('legacy source publication blocked by selective recording')
             db.execute('BEGIN IMMEDIATE')
             if receipt_forgotten(self.root, _hash(event_id)):
                 raise ReceiptConflict('Receipt was explicitly forgotten')

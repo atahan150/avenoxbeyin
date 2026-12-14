@@ -557,7 +557,11 @@ def render_receipt(event):
     """A receipt source as receipt() writes it; SessionStart compares an indexed event with it."""
     metadata = {'kind': 'receipt', 'event_id': event['event_id'], **_receipt_harness(event),
                 'refs': event['refs'], 'visibility': 'internal'}
-    for field in ('links', 'created_at', 'session'):
+    fields = ('links', 'created_at', 'session')
+    if 'work_scope' in event:
+        from beyin_v3_selection_work import RECEIPT_FIELDS
+        fields += RECEIPT_FIELDS
+    for field in fields:
         if event.get(field):
             metadata[field] = event[field]
     return render(metadata, event['summary'] + '\n')
@@ -619,7 +623,7 @@ def review_health(store, today=None, source_verified=False):
 LATEST_RECEIPT_CANDIDATES, LATEST_RECEIPT_REFS = 512, 2048
 
 
-def current_receipt(db, vault, state, sessions=None):
+def current_receipt(db, vault, state, sessions=None, *, accept=None):
     """One opening receipt. A stale index cannot authorize changed source bytes."""
     from beyin_v3_index import dir_key, exclusions
     root = Path(vault).resolve()
@@ -686,7 +690,8 @@ def current_receipt(db, vault, state, sessions=None):
                 meta, _ = parse(text)
                 if effective_visibility(meta) not in ('public', 'internal') or _untrusted(meta):
                     continue
-            return source, event
+            if accept is None or accept(source, event):
+                return source, event
         except (OSError, ValueError, TypeError, RecursionError, KeyError):
             continue
     return None
@@ -962,6 +967,9 @@ def recent_receipts(db, days=7, limit=20, today=None, vault=None, since=None, un
             item.update(session=event.get('session'), client=event.get('client') or event.get('harness'))
         if withhold:
             item['summary_withheld'] = True
+        if not withhold and 'work_scope' in event:
+            from beyin_v3_selection_work import RECEIPT_FIELDS
+            item.update({field: event[field] for field in RECEIPT_FIELDS if field in event})
         if not withhold and isinstance(event.get('links'), list) and event['links']:
             item['links'] = [link for link in event['links'] if isinstance(link, str)]
         if day is not None:
@@ -994,7 +1002,7 @@ def _checkpoint_schema(db, state=None):
     # Start of the latest turn that edited a file (#212); a later conversational turn keeps it.
     if 'edit_at' not in {row[1] for row in db.execute('PRAGMA table_info(receipt_checkpoints)')}:
         db.execute('ALTER TABLE receipt_checkpoints ADD COLUMN edit_at REAL DEFAULT 0')
-    for column in ('project', 'project_id'):
+    for column in ('project', 'project_id', 'work_scope'):
         if column not in {row[1] for row in db.execute('PRAGMA table_info(receipt_checkpoints)')}:
             db.execute(f'ALTER TABLE receipt_checkpoints ADD COLUMN {column} TEXT')
     if state is not None:
@@ -1091,8 +1099,28 @@ def record_checkpoints(engine, events):
                 # Installed matchers send only file-editing tools; remember the turn that edited, not the edit.
                 db.execute('INSERT INTO receipt_checkpoints(harness,session,at,edit_at) VALUES (?,?,0,?) ON CONFLICT(harness,session) DO UPDATE SET edit_at=MAX(edit_at,CASE WHEN turn_at>0 AND turn_at<=excluded.edit_at THEN turn_at ELSE excluded.edit_at END)', values)
             if event.get('project') and event.get('project_id'):
-                db.execute('UPDATE receipt_checkpoints SET project=?,project_id=? WHERE harness=? AND session=?',
+                db.execute('UPDATE receipt_checkpoints SET project=?,project_id=? WHERE harness=? AND session=? AND work_scope IS NULL',
                            (event['project'], event['project_id'], event['harness'], event['session']))
+
+
+def record_work_checkpoints(db, events):
+    """Bind receipt checkpoint scope from the verified work sources."""
+    _checkpoint_schema(db)
+    db.execute('CREATE TABLE IF NOT EXISTS selective_receipt_checkpoints ('
+               'digest TEXT PRIMARY KEY, harness TEXT NOT NULL, session TEXT NOT NULL, '
+               'project_id TEXT, work_scope TEXT NOT NULL, project TEXT)')
+    for event in events:
+        db.execute(
+            'INSERT INTO receipt_checkpoints(harness,session,at,project,project_id,work_scope) VALUES (?,?,?,?,?,?) '
+            'ON CONFLICT(harness,session) DO UPDATE SET project=excluded.project, project_id=excluded.project_id, '
+            'work_scope=excluded.work_scope WHERE receipt_checkpoints.work_scope IS NULL OR '
+            "(excluded.work_scope='project' AND receipt_checkpoints.work_scope='global') OR "
+            '(receipt_checkpoints.work_scope=excluded.work_scope AND receipt_checkpoints.project_id IS excluded.project_id)',
+            (event['harness'], event['session'], 0, event.get('project'), event.get('project_id'), event['work_scope']))
+        # A session can span both explicit global work and its bound project.
+        db.execute('INSERT OR IGNORE INTO selective_receipt_checkpoints VALUES (?,?,?,?,?,?)',
+                   (hashlib.sha256(event['event_id'].encode()).hexdigest(), event['harness'], event['session'],
+                    event.get('project_id'), event['work_scope'], event.get('project')))
 
 
 def _latest_receipts(db):
@@ -1554,7 +1582,7 @@ def receipt_view_plan(engine, db, warnings):
 
 
 def _receipt_view_contents(engine, db, warnings=None, *, include_human_daily=False, receipt_sources=None,
-                           released_format=False, plan_only=False):
+                           released_format=False, plan_only=False, work_only=False):
     """Render receipts without side effects; include_human_daily is for comparison only.
 
     released_format reproduces the bytes V3.10-V3.12 wrote (hash-named links, no
@@ -1581,6 +1609,21 @@ def _receipt_view_contents(engine, db, warnings=None, *, include_human_daily=Fal
     protected = {} if released_format or plan_only else protected_receipt_refs(db, events, engine.root, hidden)
     for event in events:
         source = 'receipts/' + _hash(event['event_id']) + '.md'
+        if work_only:
+            if not event.get('work_scope'):
+                continue
+            checkpoint = db.execute(
+                'SELECT 1 FROM selective_receipt_checkpoints WHERE digest=? AND harness=? AND session=? '
+                'AND project_id IS ? AND work_scope=?',
+                (_hash(event['event_id']), event['harness'], event['session'], event.get('project_id'),
+                 event['work_scope'])).fetchone()
+            if not checkpoint:
+                continue
+            try:
+                if engine._receipt_event(source) != event:
+                    continue
+            except (ValueError, OSError):
+                continue
         if source in historical or not event.get('created_at'):
             continue
         day = receipt_day(event['created_at'], zone)
@@ -1593,8 +1636,9 @@ def _receipt_view_contents(engine, db, warnings=None, *, include_human_daily=Fal
         summary = WITHHELD_SUMMARY if withheld else event['summary']
         # The agent-chosen event id usually names the same work as the summary, so a
         # withheld receipt keeps the bare hash link, as recap shows no event id either.
+        step = event.get('next_step') if not withheld and not released_format else None
         grouped[day].append((_receipt_instant(event['created_at']), event['created_at'], source, summary,
-                             '' if withheld else event['event_id']))
+                             '' if withheld else event['event_id'], step or ''))
     desired = {}
     # Ownership checks must reproduce the complete pre-limit view.
     outcomes = deque(maxlen=None if receipt_sources is not None or released_format else OUTCOMES_LIMIT)
@@ -1605,7 +1649,7 @@ def _receipt_view_contents(engine, db, warnings=None, *, include_human_daily=Fal
     missing_warned = set()
     for day, items in sorted(grouped.items()):
         entries = []
-        for _, at, source, summary, event_id in sorted(items):
+        for _, at, source, summary, event_id, step in sorted(items):
             filename = source[len('receipts/'):]
             if existing_receipts is not None and filename not in existing_receipts:
                 link = _missing_receipt_link(source, event_id)
@@ -1618,8 +1662,10 @@ def _receipt_view_contents(engine, db, warnings=None, *, include_human_daily=Fal
                     })
             else:
                 link = f'[[{source}]]' if released_format else _receipt_link(source, event_id)
-            entries.append(f'## {at}\n\n{summary}\n\nSource: {link}\n')
-            outcomes.append(f'- {day}: {summary}\n  Source: {link}\n')
+            daily_step = f'\n\nNext: {step}' if step else ''
+            outcome_step = f'\n  Next: {step}' if step else ''
+            entries.append(f'## {at}\n\n{summary}{daily_step}\n\nSource: {link}\n')
+            outcomes.append(f'- {day}: {summary}{outcome_step}\n  Source: {link}\n')
         relative = f'daily/{day}.md' if layout == 'flat' else f'daily/v3/{day}.md'
         # Omit human notes before sync claims desired paths as view provenance.
         # A human daily must not affect which receipts qualify for the shared index.
@@ -1835,6 +1881,16 @@ def project_receipts(engine, db, warnings=None, recover_views=False, recovered=N
                      allow_view_writes=True):
     if engine._legacy_writes_blocked():
         return []
+    return _project_receipts(engine, db, warnings, recover_views, recovered, desired, allow_view_writes)
+
+
+def project_work_receipts(engine, db):
+    """Publish only verified selective outcomes during receipt readback."""
+    desired = _receipt_view_contents(engine, db, work_only=True)
+    return _project_receipts(engine, db, [], False, None, desired, True, work_only=True)
+
+
+def _project_receipts(engine, db, warnings, recover_views, recovered, desired, allow_view_writes, *, work_only=False):
     _hash, atomic, _ = engine.projection_helpers()
     _record_excluded_dirs(engine, db)
     _record_unreadable_sources(engine, db)
@@ -1887,7 +1943,8 @@ def project_receipts(engine, db, warnings=None, recover_views=False, recovered=N
             atomic(path, content)
         if tracked != desired_hash:
             db.execute(f'INSERT OR REPLACE INTO {_receipt_view_table(relative)} VALUES (?,?)', (relative, desired_hash))
-    conflicts.extend(_retire_stale_views(engine, db, desired, _hash, recover_views=recover_views, recovered=recovered))
+    if not work_only:
+        conflicts.extend(_retire_stale_views(engine, db, desired, _hash, recover_views=recover_views, recovered=recovered))
     refresh_gaps(engine, db)
     return conflicts
 

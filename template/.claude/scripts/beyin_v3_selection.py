@@ -144,11 +144,12 @@ def _payload_schema(op, payload, scope):
         elif name == 'destination':
             _expect(value in _DESTINATIONS[scope])
         else:
-            _text(value, line=op in ('preference_create', 'rule_add', 'rule_update', 'suggest'))
+            _text(value, line=name == 'next_step' or op in ('preference_create', 'rule_add', 'rule_update', 'suggest'))
     if op == 'suggest':
         _expect(len(payload['text']) <= 500)
-    if op == 'note_create':
-        _expect(payload['text'].lstrip().splitlines()[0].strip() != '---')
+    if op == 'note_create' or 'result' in payload:
+        text = payload['text'] if op == 'note_create' else payload['result']
+        _expect(not text.lstrip('\ufeff \r\n\t').startswith('---'))
 
 
 def _write_schema(selection, op, payload):
@@ -247,13 +248,14 @@ def _read_source(ctx, source):
     return raw
 
 
-def _source_policy(ctx, view, payload, target):
+def _source_policy(ctx, view, payload, target, *, replay=False):
     from beyin_v3 import (MemoryStore, RETIRED_STATUSES, _rejected_inference, _status_word, _untrusted,
                           effective_visibility, sensitive_excluded)
     from beyin_v3_companion import directory
     from beyin_v3_index import dir_key, read as read_exclusions
     from beyin_v3_source_paths import scan_skips_dir, scan_skips_file, stamped_copy
     from beyin_v3_sync import NOTE_CREATE_RESERVED_ROOTS, parse
+    from beyin_v3_timed import is_timed
 
     source = payload.get('source')
     if source:
@@ -280,6 +282,10 @@ def _source_policy(ctx, view, payload, target):
         raise ValueError
     excluded = {dir_key(name) for name in excluded}
     references = list(payload.get('refs', ()))
+    work_scope = None
+    if references:
+        from beyin_v3_selection_content import AutomaticScope
+        work_scope = AutomaticScope(ctx, view, target)
     if 'preference_override' in payload:
         references.append(payload['preference_override'])
     for name in dict.fromkeys([*references, *([source] if source else [])]):
@@ -290,8 +296,9 @@ def _source_policy(ctx, view, payload, target):
             return 'sensitive'
         matched = max((folder for folder in folders if parts[:len(folder)] == folder),
                       key=len, default=None)
-        if matched is not None and (target is None or matched != Path(target['folder']).parts
-                                    or matched in blocked):
+        if (matched is not None and (target is None or matched != Path(target['folder']).parts
+                                     or matched in blocked)
+                or matched is None and parts[0].casefold() in ('projects', 'projeler')):
             return 'ambiguous_scope'
         try:
             raw = _read_source(ctx, name)
@@ -306,22 +313,30 @@ def _source_policy(ctx, view, payload, target):
         if _untrusted(metadata):
             return 'sensitive'
         project = target['project_id'] if target else None
-        if metadata.get('project_id') not in (None, project):
+        managed_ref = name != source and work_scope is not None and 'work_scope' in metadata
+        if (metadata.get('project_id') not in (None, project)
+                or not managed_ref and metadata.get('project') and (
+                    target is None or matched != Path(target['folder']).parts
+                    or metadata['project'] != target['project'])):
             return 'ambiguous_scope'
+        if name in references and work_scope is not None:
+            if is_timed(metadata):
+                return 'sensitive'
+            if work_scope.record_scope(dict(metadata, source=name)) is None:
+                return 'ambiguous_scope'
         if name == source:
-            if 'expected_source_digest' not in payload or hashlib.sha256(raw).hexdigest() != payload['expected_source_digest']:
+            if metadata.get('kind') != 'note' or metadata.get('generated') or is_timed(metadata):
                 return 'conflict'
-            if metadata.get('kind', 'note') != 'note' or metadata.get('generated'):
+            if not replay and (
+                    hashlib.sha256(raw).hexdigest() != payload.get('expected_source_digest')
+                    or len(notes._anchor_matches(body, payload['old'], '\r\n' in document)) != 1):
                 return 'conflict'
-            if body.count(payload['old']) != 1:
-                return 'conflict'
-            reason = _scan(ctx, {'metadata': metadata, 'body': body.replace(payload['old'], payload['new'], 1)})
+            reason = _scan(ctx, document)
         else:
             if effective_visibility(metadata) == 'private':
                 return 'sensitive'
             if name == payload.get('preference_override'):
                 from beyin_v3_selection_content import AutomaticScope
-                from beyin_v3_timed import is_timed
                 scope = AutomaticScope(ctx, view, target).record_scope(dict(metadata, source=name))
                 wanted = 'project:' + target['project'] if target else 'global'
                 if scope != wanted:
@@ -380,7 +395,7 @@ def _publication_target(ctx, op, payload, target, selection):
 
 
 def _prepared_permit(ctx, selection, op, payload, target, prepared, *,
-                     bind_rule_text=True, preference_reservation=None):
+                     bind_rule_text=True, preference_reservation=None, check_knowledge=False):
     """Check the writer's final document while it owns the vault lock."""
     from beyin_v3 import _untrusted, effective_visibility, sensitive_source
     from beyin_v3_sync import parse
@@ -396,8 +411,7 @@ def _prepared_permit(ctx, selection, op, payload, target, prepared, *,
     current = _read_source(ctx, source)
     if op == 'task_update':
         version = payload['expected_revision']
-        prior = parse(notes.decode_utf8(current))[0] if current is not None else {}
-        if type(expected) is not int or expected != version or prior.get('revision') != version:
+        if type(expected) is not int or expected != version or current is None:
             return None, 'conflict'
     else:
         before = hashlib.sha256(current).hexdigest() if current is not None else None
@@ -412,8 +426,9 @@ def _prepared_permit(ctx, selection, op, payload, target, prepared, *,
     if sensitive_source(source) or _untrusted(metadata):
         return None, 'sensitive'
     kind = _KINDS[selection['class']]
-    required_kind = {'note': 'note', 'preference': 'preference', 'task': 'task'}
-    if op != 'receipt' and kind in required_kind and metadata.get('kind') != required_kind[kind]:
+    required = {'note': 'note', 'preference': 'preference', 'task': 'task', 'receipt': 'receipt'}.get(
+        'receipt' if op == 'receipt' else kind)
+    if required and metadata.get('kind') != required:
         return None, 'conflict'
     if metadata.get('project_id') not in (None, target['project_id'] if target else None):
         return None, 'ambiguous_scope'
@@ -447,6 +462,23 @@ def _prepared_permit(ctx, selection, op, payload, target, prepared, *,
         reason = result.get('reason')
         if reason == 'unchanged' or reason is None and result.get('final') != raw:
             reason = 'conflict'
+    elif op in ('note_create', 'note_update') and check_knowledge:
+        from beyin_v3_selection_content import knowledge_change
+        change = knowledge_change(ctx, target, op, payload)
+        if op == 'note_create' and change.get('final') != raw:
+            # The common writer also accepts existing trusted builders' Markdown
+            # spelling. Its semantic document still has to equal the admitted note.
+            if 'final' in change:
+                intended, wanted_body = parse(notes.decode_utf8(change['final']))
+                actual, actual_body = parse(document)
+                if target is None and actual == {'kind': 'note'} and actual_body == wanted_body:
+                    change = {'final': raw}
+        if change.get('final') != raw:
+            reason = change.get('reason', 'conflict')
+    elif op in ('task_create', 'task_update', 'receipt'):
+        change, = _build_source(ctx, selection, op, payload, target, None)
+        if change.get('final') != raw:
+            reason = change.get('reason', 'conflict')
     if reason:
         return None, reason
     return _Permit(ctx, owner, op, source, hashlib.sha256(raw).hexdigest(), expected), None
@@ -581,7 +613,7 @@ def _publication_check(ctx, accepted, changes, *, remaining=None):
     target, session, kind = (decision[name] for name in ('target', 'session', 'target_kind'))
     source = _publication_target(ctx, op, payload, target, selection)
     if (source is None or changes[0]['target'] != source
-            or len(changes) > 1 and not callable(accepted.get('authorize_extra'))):
+            or len(changes) > 1 and (kind in ('task', 'receipt') or not callable(accepted.get('authorize_extra')))):
         return outcome(ctx, selection['harness'], session, 'skipped', 'ambiguous_scope', kind)
     if op in ('rule_add', 'rule_update') and (
             len(changes) != 1 or 'rule_parent' in accepted
@@ -621,7 +653,7 @@ def _publication_check(ctx, accepted, changes, *, remaining=None):
         prepared = {'target': source, 'expected': expected, 'final': change['final']}
         _, reason = _prepared_permit(ctx, selection, op, payload, target, prepared,
                                      bind_rule_text='rule_parent' in accepted,
-                                     preference_reservation=preference_reservation)
+                                     preference_reservation=preference_reservation, check_knowledge=True)
         if reason:
             if reason == 'invalid_request':
                 return cli_error()
@@ -818,6 +850,91 @@ def _dispatch_today(ctx, request):
         return result('error', 'storage_error')
 
 
+def _build_source(ctx, selection, op, payload, target, session):
+    if op in ('note_create', 'note_update'):
+        from beyin_v3_selection_content import knowledge_change
+        return (knowledge_change(ctx, target, op, payload),)
+    from beyin_v3_selection_work import work_changes
+    if op == 'receipt':
+        reference = selection['session']
+        record = sessions.lookup(ctx, selection['harness'], reference)
+        if record is None or session is not None and session != record['raw_digest']:
+            return ({'reason': 'session_unverified'},)
+        aliases = [digest for digest in record['digests'] if digest != record['raw_digest']]
+        if sessions._SHORT.fullmatch(reference):
+            session = reference.lower()
+        else:
+            session = aliases[0] if len(aliases) == 1 else record['raw_digest']
+    return work_changes(ctx, target, op, payload, harness=selection['harness'],
+                        session=session, created_at=_issued_at(selection).isoformat())
+
+
+def _dispatch_source(ctx, request):
+    from beyin_v3_selection_publish import _admission, _transaction, publish, reconcile, reconcile_pending
+    from beyin_v3_selection_store import finish, reserve
+
+    op, selection, payload = request['op'], request['selection'], request['payload']
+    decision = evaluate(ctx, selection, op, payload, check_freshness=False, check_source=False)
+    if not decision.get('accepted'):
+        return decision
+    session, target, kind = (decision[key] for key in ('session', 'target', 'target_kind'))
+
+    def result(reason):
+        status = ('unchanged' if reason == 'unchanged' else 'error'
+                  if reason in ('config_error', 'invalid_request', 'storage_error', 'lock_timeout',
+                                'session_unverified') else 'skipped')
+        return outcome(ctx, selection['harness'], session, status, reason, kind)
+
+    accepted = {'route': 'direct', 'request': request}
+    reconcile_pending(ctx)
+    try:
+        with notes.vault_locked(ctx.vault):
+            checked = evaluate(ctx, selection, op, payload, check_freshness=False, check_source=False)
+            if not checked.get('accepted'):
+                return checked
+            if checked['target'] != target or checked['session'] != session:
+                return result('conflict')
+            _, ref, marker, state = _admission(ctx, accepted)
+            if marker is not None and any(item['published'] for item in marker['targets']):
+                if reason := _source_policy(ctx, inspect_state(ctx), payload, target, replay=True):
+                    return result(reason)
+                with _transaction(ctx) as (db, _):
+                    reserved = reserve(db, ctx, request, 'direct', target or {}, resume=True)
+                if not reserved.get('accepted'):
+                    return result(reserved.get('reason', reserved.get('status', 'conflict')))
+                return reconcile(ctx, ref)
+            # Repeated updates keep their original fingerprint even though their
+            # source digest or revision changed as a result of the first write.
+            if state in ('written', 'unchanged') and marker is None:
+                if reason := _source_policy(ctx, inspect_state(ctx), payload, target, replay=True):
+                    return result(reason)
+                with _transaction(ctx) as (db, _):
+                    reserved = reserve(db, ctx, request, 'direct', target or {}, resume=True)
+                return result(reserved.get('reason', reserved.get('status', 'conflict')))
+            if state is None and abs(ctx.now() - _issued_at(selection)) > timedelta(minutes=5):
+                return result('expired')
+            if op in ('note_create', 'note_update') and (
+                    reason := _source_policy(ctx, inspect_state(ctx), payload, target)):
+                return result(reason)
+            changes = _build_source(ctx, selection, op, payload, target, session)
+            reason = changes[0].get('reason')
+            if reason is not None:
+                if reason != 'unchanged' or marker is not None:
+                    return result(reason if reason != 'unchanged' else 'conflict')
+                with _transaction(ctx) as (db, _):
+                    reserved = reserve(db, ctx, request, 'direct', target or {}, resume=True)
+                    if reserved.get('accepted'):
+                        finish(db, reserved['key'], 'unchanged')
+                return result(reserved.get('reason', reserved.get('status', 'unchanged')))
+            parent = (ctx.vault / changes[0]['target']).parent
+            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            return publish(ctx, accepted, changes)
+    except (notes.NoteConflict, TimeoutError):
+        return result('lock_timeout')
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        return result('storage_error')
+
+
 def dispatch(ctx, request: dict, *, route='direct') -> dict:
     """Route bodyless controls and admitted selective writes."""
     try:
@@ -840,6 +957,8 @@ def dispatch(ctx, request: dict, *, route='direct') -> dict:
             return _dispatch_rule(ctx, request)
         if op == 'preference_create':
             return _dispatch_today(ctx, request)
+        if op in ('note_create', 'note_update', 'task_create', 'task_update', 'receipt'):
+            return _dispatch_source(ctx, request)
         decision = evaluate(ctx, selection, op, request['payload'])
         if not decision.get('accepted'):
             return decision

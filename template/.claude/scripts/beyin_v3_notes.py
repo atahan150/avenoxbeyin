@@ -517,6 +517,8 @@ def read(engine, source):
 
 
 def apply(engine, request, *, finalize=None):
+    if engine._legacy_writes_blocked():
+        raise NoteConflict('legacy source publication blocked by selective recording')
     committed = {}
     try:
         return _apply(engine, request, committed, finalize)
@@ -1012,6 +1014,8 @@ def _apply(engine, request, committed, finalize=None):
     idempotency_key = check_idempotency_key(request.get('idempotency_key'))
     refs = evidence_refs(engine, request.get('evidence_refs'), existing=False)
     with locked(engine) as folder:
+        if engine._legacy_writes_blocked():
+            raise NoteConflict('legacy source publication blocked by selective recording')
         path = source_path(engine, source)  # Revalidate after waiting for the lock.
         source = path.relative_to(engine.root).as_posix()
         _refuse_tracked_view(engine, source)

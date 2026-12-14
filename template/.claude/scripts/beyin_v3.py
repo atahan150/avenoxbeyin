@@ -2420,6 +2420,15 @@ class MemoryStore:
 
     def submit_receipt(self, event_id, summary, refs, harness, links=None):
         self._require_writable()
+        from beyin_v3_notes import vault_locked
+        from beyin_v3_selection_state import Context, inspect_state
+        ctx = Context(self.vault_root, self.state_dir, lambda: datetime.now(timezone.utc))
+
+        def require_legacy():
+            if inspect_state(ctx)['mode'] not in ('legacy', 'off'):
+                raise ReceiptConflict('legacy receipt publication blocked by selective recording')
+
+        require_legacy()
         if not isinstance(event_id, str) or not event_id.strip():
             raise ValueError("event_id required")
         if not isinstance(summary, str) or not summary.strip():
@@ -2436,7 +2445,8 @@ class MemoryStore:
                 raise ValueError("links must be http(s) URLs without spaces or credentials")
             event["links"] = list(links)
         payload = _json(event)
-        with self._connect() as db:
+        with vault_locked(self.vault_root), self._connect() as db:
+            require_legacy()
             db.execute("BEGIN IMMEDIATE")
             if receipt_forgotten(self.vault_root, hashlib.sha256(event_id.encode('utf-8')).hexdigest()):
                 raise ReceiptConflict('Receipt was explicitly forgotten')

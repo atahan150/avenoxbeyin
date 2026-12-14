@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 import sys
 import time
@@ -195,6 +196,7 @@ def _group_receipt_sessions(receipt_result: dict) -> list[dict]:
         # receipt_result['items'] is newest-first; reverse within a session so summaries read chronologically.
         ordered = list(reversed(group['items']))
         summaries = []
+        next_steps = []
         seen_summaries = set()
         visible_refs = []
         seen_refs = set()
@@ -212,6 +214,9 @@ def _group_receipt_sessions(receipt_result: dict) -> list[dict]:
                 if text and text not in seen_summaries:
                     seen_summaries.add(text)
                     summaries.append(text)
+                step = plain_text(item.get('next_step', ''))
+                if step and step not in next_steps:
+                    next_steps.append(step)
             for ref in item.get('refs') or []:
                 cleaned = plain_text(ref)
                 if cleaned and cleaned not in seen_refs:
@@ -229,6 +234,7 @@ def _group_receipt_sessions(receipt_result: dict) -> list[dict]:
         sessions.append({
             'day': plain_text(group['day']),
             'summaries': summaries,
+            **({'next_steps': next_steps} if next_steps else {}),
             'all_withheld': bool(withheld_count and not summaries),
             'withheld_count': withheld_count,
             'refs': visible_refs,
@@ -314,7 +320,7 @@ def _parse_iso_day(raw) -> date | None:
         return None
 
 
-def _collect_tasks(store, db, local_today: date, allowed) -> tuple[list[dict], list[dict], bool]:
+def _collect_tasks(store, db, local_today: date, allowed, *, scope=None) -> tuple[list[dict], list[dict], bool]:
     """Collect visible, trusted, open tasks split into non-overdue and overdue lists."""
     try:
         from beyin_v3 import RETIRED_STATUSES, _status_word, _trusted_record, effective_visibility
@@ -367,6 +373,10 @@ def _collect_tasks(store, db, local_today: date, allowed) -> tuple[list[dict], l
             is_task = 'task' in top_folded or 'gorev' in top_folded
         if not is_task or not allowed(source):
             continue
+        if scope is not None:
+            from beyin_v3_bridge import _fresh
+            if scope.record_scope(record) != 'global' or not _fresh(scope.ctx.vault, record, selection_scope=scope):
+                continue
 
         status = _status_word(record) or 'active'
         body_text = str(record.get('text') or '')
@@ -382,7 +392,7 @@ def _collect_tasks(store, db, local_today: date, allowed) -> tuple[list[dict], l
             continue
 
         seen_sources.add(source)
-        title = str(record.get('title') or '').strip()
+        title = str((body_text if scope is not None and record.get('work_scope') else record.get('title')) or '').strip()
         if not title and body_text:
             for line in _unfenced_thread_lines(body_text.splitlines()):
                 sline = line.strip()
@@ -401,6 +411,8 @@ def _collect_tasks(store, db, local_today: date, allowed) -> tuple[list[dict], l
                 'due_date': due_date.isoformat(),
                 'days_overdue': (local_today - due_date).days,
                 'status': status,
+                **({'next_step': plain_text(record.get('next_action', ''))}
+                   if scope is not None and record.get('next_action') else {}),
             })
         else:
             open_tasks.append({
@@ -409,6 +421,8 @@ def _collect_tasks(store, db, local_today: date, allowed) -> tuple[list[dict], l
                 'due_date': due_date.isoformat() if due_date is not None else None,
                 'due_today': due_date == local_today,
                 'status': status,
+                **({'next_step': plain_text(record.get('next_action', ''))}
+                   if scope is not None and record.get('next_action') else {}),
             })
 
     overdue_tasks.sort(key=lambda item: (item['due_date'], _turkish_key(item['title'])))
@@ -591,35 +605,32 @@ def collect_daily_summary(
     local_today = today or datetime.now(timezone.utc).astimezone().date()
     now_ts = time.time() if now is None else now
 
-    from beyin_v3_timed import is_timed, utc_now
+    from beyin_v3_timed import utc_now
     from beyin_v3_selection_content import automatic_scope
-    from beyin_v3_sync import parse
-    from beyin_v3_selection import _read_source
     from beyin_v3_selection_state import Context
     ctx = Context(vault, Path(state), utc_now) if state is not None else None
     scope = automatic_scope(ctx) if ctx is not None else None
 
-    def permanent_ref(source):
-        try:
-            if not allowed(source, reference=True):
-                return False
-            raw = _read_source(ctx, source)
-            return raw is not None and not is_timed(parse(raw.decode('utf-8'))[0])
-        except (OSError, ValueError, TypeError):
-            return False
-
     items = receipt_result.get('items') or []
     if items and scope is not None:
-        # Older receipts can still refer to temporary preferences from before
-        # selective writes. Keep their counts, withholding the derived prose.
+        from beyin_v3_selection_work import receipt_visible
+        from beyin_v3_sync import SyncEngine
+
+        def visible(item):
+            try:
+                event = SyncEngine.reader(store)._receipt_event(item['source'])
+                row = db.execute('SELECT payload FROM receipts WHERE id=?', (event['event_id'],)).fetchone()
+                return (row is not None and json.loads(row[0]) == event
+                        and receipt_visible(db, scope, item['source'], event))
+            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                return False
+
         receipt_result = dict(receipt_result, items=[
-            dict(item, summary='', refs=[], links=[], summary_withheld=True)
-            if any(not permanent_ref(ref) for ref in item.get('refs', ())
-                   if isinstance(ref, str) and ref.casefold().endswith('.md'))
-            else item for item in items])
+            dict(item, summary='', refs=[], links=[], next_step='', summary_withheld=True)
+            if not visible(item) else item for item in items])
     sessions = _group_receipt_sessions(receipt_result)
-    thread_nexts, threads_unavailable = _collect_thread_nexts(vault, state)
-    open_tasks, overdue_tasks, tasks_unavailable = _collect_tasks(store, db, local_today, allowed)
+    thread_nexts, threads_unavailable = _collect_thread_nexts(vault, state) if scope is None else ([], False)
+    open_tasks, overdue_tasks, tasks_unavailable = _collect_tasks(store, db, local_today, allowed, scope=scope)
     inbox = _collect_inbox(vault, state, now_ts, allowed)
     unreadable_notes = _collect_unreadable_notes(sync_result, allowed)
     over_limit_files, limits_unavailable = _collect_over_limit_files(vault, state, store, allowed, scope=scope)
@@ -728,6 +739,8 @@ def format_human(result: dict) -> str:
         done_lines.append('Oturum özetleri ajanların kayıtlarına dayanır. Bağımsız olarak doğrulanmamıştır.')
         for session in sessions:
             done_lines.append(_format_session_line(session, multi_day=days > 1))
+            for step in session.get('next_steps', ()):
+                done_lines.append(_ensure_period(f'- Sıradaki adım: {step}'))
     elif summary.get('partial'):
         done_lines.append('Kaynaklar eksik olduğu için oturum kayıtlarının tamamı kontrol edilemedi.')
     else:
@@ -770,6 +783,8 @@ def format_human(result: dict) -> str:
         else:
             due_part = ''
         pending_lines.append(f'- Açık görev: "{title}"{st_part}{due_part}.')
+        if step := task.get('next_step'):
+            pending_lines.append(_ensure_period(f'- Sıradaki adım: {step}'))
     if len(open_tasks) > MAX_OPEN_TASKS_SHOWN:
         extra = len(open_tasks) - MAX_OPEN_TASKS_SHOWN
         pending_lines.append(f'- Ayrıca {extra} açık görev daha bulunuyor.')
@@ -829,6 +844,8 @@ def format_human(result: dict) -> str:
             f'- "{title}" görevinin son tarihi {due_date} idi ({days_overdue} gün geçti); '
             'görevi tamamlayın ya da yeni bir son tarih belirleyin.'
         )
+        if step := task.get('next_step'):
+            attention_lines.append(_ensure_period(f'- Sıradaki adım: {step}'))
         attention_count += 1
     if len(overdue_tasks) > MAX_OVERDUE_TASKS_SHOWN:
         extra = len(overdue_tasks) - MAX_OVERDUE_TASKS_SHOWN

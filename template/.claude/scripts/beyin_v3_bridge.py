@@ -222,14 +222,20 @@ def _visible(record):
     return effective_visibility(record) in ('public', 'internal') and not _untrusted(record)
 
 
-def _fresh(vault, record):
+def _fresh(vault, record, *, selection_scope=None):
     """Indexed source still exists inside the vault and matches the indexed hash."""
     from beyin_v3_hygiene import sensitive_source
     if sensitive_source(record.get('source')):
         return False
     try:
-        target = (vault / record['source']).resolve()
         from beyin_v3 import inside_nested_checkout
+        if selection_scope is not None:
+            from beyin_v3_selection import _read_source
+            if inside_nested_checkout(vault, vault / record['source']):
+                return False
+            raw = _read_source(selection_scope.ctx, record['source'])
+            return raw is not None and hashlib.sha256(raw).hexdigest() == record.get('source_sha256')
+        target = (vault / record['source']).resolve()
         return (target.is_relative_to(vault) and not inside_nested_checkout(vault, target) and target.is_file() and
                 hashlib.sha256(target.read_bytes()).hexdigest() == record.get('source_sha256'))
     except (KeyError, TypeError, ValueError, OSError):
@@ -262,31 +268,28 @@ def review_notice(vault, state):
 
 
 def scoped_receipt(db, vault, state, scope):
-    """Read only receipts tied to the proved project, with currently permitted refs."""
+    """Read the newest source proved to belong to this automatic context."""
     import sqlite3
     from beyin_v3_projections import current_receipt
-    from beyin_v3_selection import _read_source
-    from beyin_v3_sync import parse
-    from beyin_v3_timed import is_timed
+    from beyin_v3_selection_work import receipt_visible
 
-    if not scope.target:
+    target = scope.target
+    sessions = set()
+    try:
+        if target:
+            sessions.update(row[0] for row in db.execute(
+                'SELECT session FROM receipt_checkpoints WHERE project_id=?', (target['project_id'],)))
+        sessions.update(row[0] for row in db.execute(
+            'SELECT session FROM selective_receipt_checkpoints WHERE project_id IS ? AND work_scope=?',
+            (target['project_id'], 'project') if target else (None, 'global')))
+    except sqlite3.Error:
+        pass  # older indexes have only the legacy checkpoint table
+    if not sessions:
         return None
     try:
-        sessions = {row[0] for row in db.execute(
-            'SELECT session FROM receipt_checkpoints WHERE project_id=?', (scope.target['project_id'],))}
-        found = current_receipt(db, vault, state, sessions) if sessions else None
-        if found:
-            for source in found[1].get('refs', ()):
-                metadata = {}
-                if source.casefold().endswith('.md'):
-                    raw = _read_source(scope.ctx, source)
-                    if raw is None:
-                        return None
-                    metadata, _ = parse(raw.decode('utf-8'))
-                if is_timed(metadata) or scope.record_scope(dict(metadata, source=source)) is None:
-                    return None
-        return found
-    except (sqlite3.Error, OSError, ValueError, TypeError):
+        return current_receipt(db, vault, state, sessions,
+                               accept=lambda source, event: receipt_visible(db, scope, source, event))
+    except sqlite3.Error:
         return None
 
 
@@ -309,11 +312,9 @@ def project_context(vault, state, project_id, project_name, budget=1200, today_i
         selection_scope = automatic_scope(Context(Path(vault), Path(state), lambda: datetime.now(timezone.utc)))
     if selection_scope is not None:
         target = selection_scope.target
-        if target is None:
-            return ''
-        project_id, project_name = target['project_id'], target['project']
+        project_id, project_name = (target['project_id'], target['project']) if target else (None, '')
         other_count = False
-    if budget < 80 or not project_id:
+    if budget < 80 or selection_scope is None and not project_id:
         return ''
     import sqlite3
     from datetime import date
@@ -328,11 +329,12 @@ def project_context(vault, state, project_id, project_name, budget=1200, today_i
     try:
         db.execute('PRAGMA query_only=ON')
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        summary = ''
+        summary, receipt_step = '', ''
         if selection_scope is not None:
             found = scoped_receipt(db, vault, state, selection_scope)
             if found:
                 summary = _one_line(found[1]['summary'], 600)
+                receipt_step = _one_line(found[1].get('next_step'), 200)
         elif {'receipt_checkpoints', 'receipts'} <= tables:
             cols = {row[1] for row in db.execute('PRAGMA table_info(receipt_checkpoints)')}
             sessions = ({row[0] for row in db.execute('SELECT session FROM receipt_checkpoints WHERE project_id=?', (project_id,))}
@@ -358,22 +360,26 @@ def project_context(vault, state, project_id, project_name, budget=1200, today_i
             for record in records:
                 if not _is_task(record) or _status_word(record) not in ('active', 'waiting', 'inbox') or record.get('id') in superseded:
                     continue
+                managed = selection_scope is not None and 'work_scope' in record
                 try:
                     due = date.fromisoformat(str(record.get('due_at') or '')[:10]).isoformat()
                 except ValueError:
-                    continue
-                if due > today or not _fresh(vault, record):
+                    if not managed:
+                        continue
+                    due = today
+                if due > today or not _fresh(vault, record, selection_scope=selection_scope):
                     continue
                 # An explicit identity is authoritative, including a mismatch or invalid value.
                 # Display-name fallback is only for legacy records without this field.
                 if selection_scope is not None:
-                    match = not is_timed(record) and selection_scope.record_scope(record) == 'project:' + project_name
+                    wanted_scope = 'project:' + project_name if project_id else 'global'
+                    match = not is_timed(record) and selection_scope.record_scope(record) == wanted_scope
                 elif 'project_id' in record:
                     match = isinstance(record['project_id'], str) and record['project_id'] == project_id
                 else:
                     match = bool(wanted and str(record.get('project') or '').strip().casefold() == wanted)
                 if match:
-                    title = _one_line(record.get('title'), 160)
+                    title = _one_line(record.get('text') if managed else record.get('title'), 160)
                     if title:
                         current.append((due, title, _one_line(record.get('next_action'), 200)))
                 elif other_count:
@@ -382,7 +388,7 @@ def project_context(vault, state, project_id, project_name, budget=1200, today_i
         db.close()
     if not summary and not current and not other_due:
         return ''
-    header = f'Project context ({project_name}):'
+    header = f'Project context ({project_name}):' if project_id else 'Work context:'
     tail = f'(bu proje disinda {other_due} tarihi gelmis gorev)' if other_due else ''
     room = budget - len(header) - (len(tail) + 1 if tail else 0)
     body = []
@@ -392,8 +398,13 @@ def project_context(vault, state, project_id, project_name, budget=1200, today_i
         if clipped:
             body.append('Son kayit: ' + clipped)
             room -= len(body[-1]) + 1
+            step = _one_line(receipt_step, room - len('Sonraki adim: ') - 1)
+            if step:
+                body.append('Sonraki adim: ' + step)
+                room -= len(body[-1]) + 1
     if current:
-        heading, note_room = 'Tarihi gelen gorevler:', len('(+999 tarihi gelen gorev sigmadi)') + 1
+        heading = 'Acik gorevler:' if selection_scope is not None else 'Tarihi gelen gorevler:'
+        note_room = len('(+999 tarihi gelen gorev sigmadi)') + 1
         room -= len(heading) + 1 + note_room  # heading and a possible omission note are reserved
         task_lines = []
         for due, title, action in sorted(current):
