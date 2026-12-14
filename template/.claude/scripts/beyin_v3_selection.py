@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
-from uuid import UUID
+from uuid import RFC_4122, UUID
 
 import beyin_v3_notes as notes
 import beyin_v3_selection_session as sessions
@@ -89,7 +89,7 @@ def _issued_at(selection):
     _expect(isinstance(raw, str) and len(raw) == 36 and isinstance(stamp, str) and _TIMESTAMP.fullmatch(stamp))
     identifier = UUID(raw)
     instant = datetime.fromisoformat(stamp)
-    _expect(str(identifier) == raw and identifier.version == 7
+    _expect(str(identifier) == raw and identifier.variant == RFC_4122 and identifier.version == 7
             and identifier.int >> 80 == (instant - _UUID_EPOCH) // timedelta(milliseconds=1))
     return instant
 
@@ -410,12 +410,13 @@ def _prepared_permit(ctx, selection, op, payload, target, prepared):
     return _Permit(ctx, owner, op, source, hashlib.sha256(raw).hexdigest(), expected), None
 
 
-def evaluate(context, selection: dict, operation: str, proposed_change: dict) -> dict:
-    """Preflight payload or a writer's payload plus prepared document, entirely in memory."""
+def evaluate(context, selection: dict, operation: str, proposed_change: dict, *, check_freshness=True) -> dict:
+    """Check current permission. The reservation ledger can defer the first-acceptance window."""
     ctx = context
     prepared = None
     if isinstance(proposed_change, dict) and proposed_change.keys() == {'payload', 'prepared'}:
         proposed_change, prepared = proposed_change['payload'], proposed_change['prepared']
+    check_freshness = check_freshness or prepared is not None
     try:
         _write_schema(selection, operation, proposed_change)
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
@@ -464,10 +465,10 @@ def evaluate(context, selection: dict, operation: str, proposed_change: dict) ->
         if now.tzinfo is None or now.utcoffset() != timedelta(0):
             return result('error', 'config_error')
         issued = _issued_at(selection)
-        if abs(now - issued) > timedelta(minutes=5):
+        if check_freshness and abs(now - issued) > timedelta(minutes=5):
             return result('skipped', 'expired')
         expires = None
-        if kind == 'today':
+        if kind == 'today' and check_freshness:
             import time
             from beyin_v3_timed import next_local_day_start
             if time.localtime(now.timestamp())[:3] != time.localtime(issued.timestamp())[:3]:

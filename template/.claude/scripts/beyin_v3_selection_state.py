@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import stat
 import tempfile
 from typing import Callable
@@ -23,7 +24,7 @@ class Context:
 
 _COMMON = {'schema', 'vault_id', 'config_id', 'generation'}
 _CONFIG = _COMMON | {'mode'}
-_MARKER = _COMMON | {'phase', 'state_root_digest', 'config_digest'}
+_MARKER = _COMMON | {'phase', 'state_root_digest', 'config_digest', 'store'}
 _UNAVAILABLE = {'code': 503, 'reason': 'config_error'}
 _CONFLICT = {'code': 409, 'reason': 'conflict'}
 
@@ -133,10 +134,16 @@ def _valid(data, fields):
     if fields == _CONFIG:
         return data['mode'] in ('on', 'off')
     return (data['phase'] in ('transition', 'complete') and _hex(data['config_digest'], 64)
-            and _hex(data['state_root_digest'], 64))
+            and _hex(data['state_root_digest'], 64)
+            and (_valid_store(data['store']) or data['phase'] == 'transition' and data['store'] is None))
 
 
-def inspect_state(ctx: Context) -> dict:
+def _valid_store(store):
+    return (isinstance(store, dict) and store.keys() == {'id', 'proof'}
+            and _hex(store['id'], 32) and _hex(store['proof'], 64))
+
+
+def inspect_state(ctx: Context, *, verify_store=False) -> dict:
     """Read-only view for internal use, including both independent approval snapshots."""
     view = {'mode': 'config_error', 'vault_id': None, 'config_id': None, 'generation': None,
             'config': {'exists': None, 'readable': False}, 'marker': {'exists': None, 'readable': False}}
@@ -172,13 +179,21 @@ def inspect_state(ctx: Context) -> dict:
     if 'state_root_digest' in marker and marker['state_root_digest'] != state:
         return view
     view['vault_id'] = vault_id
+    from beyin_v3_selection_store import recovery_evidence, valid_binding
+    store = marker.get('store')
+    view['store'] = store if _valid_store(store) else None
     good_config, good_marker = _valid(config, _CONFIG), _valid(marker, _MARKER)
     generations = [part['generation'] for part, valid in ((config, good_config), (marker, good_marker)) if valid]
     view['generation'] = max(generations, default=None)
     if (good_config and good_marker and marker['phase'] == 'complete'
             and all(config[key] == marker[key] for key in _COMMON)
-            and marker['config_digest'] == view['config']['digest']):
+            and marker['config_digest'] == view['config']['digest']
+            and valid_binding(ctx, vault_id, view['store'], deep=verify_store)):
         view.update(mode=config['mode'], config_id=config['config_id'])
+    else:
+        view['store_evidence'] = recovery_evidence(ctx)
+        if verify_store:
+            view['store_checked'] = True
     return view
 
 
@@ -203,6 +218,8 @@ def _publish(path, raw):
 
 
 def _write(ctx, view, mode, local):
+    from beyin_v3_selection_store import _prepare_store
+
     directory = ctx.state / 'selective'
     if not view['roots']['state']:
         ctx.state.mkdir(mode=0o700, parents=True)
@@ -217,7 +234,7 @@ def _write(ctx, view, mode, local):
               'config_id': view['config_id'] or secrets.token_hex(16),
               'generation': (view['generation'] or 0) + 1}
     raw = _encode(dict(common, mode=mode))
-    marker = dict(common, state_root_digest=roots['state'], config_digest=_digest(raw))
+    marker = dict(common, state_root_digest=roots['state'], config_digest=_digest(raw), store=view.get('store'))
     transition = _encode(dict(marker, phase='transition'))
     _publish(local / 'selective.json', transition)
     if _root(ctx.state) != roots['state']:
@@ -232,6 +249,12 @@ def _write(ctx, view, mode, local):
     notes._fsync_parent(directory)
     if _snapshot(directory / 'config.json')[0] != view['config']:
         return dict(_CONFLICT)
+    marker['store'] = _prepare_store(ctx, common['vault_id'], marker['store'],
+                                     first=view['mode'] == 'legacy',
+                                     recover=view['mode'] == 'config_error',
+                                     new_directory=view['selective'] is None)
+    if _root(ctx.state) != roots['state'] or _directory(directory) != identity:
+        return dict(_UNAVAILABLE)
     _publish(directory / 'config.json', raw)
     if _root(ctx.vault) != roots['vault'] or _directory(local) != lock_directory:
         return dict(_UNAVAILABLE)
@@ -253,7 +276,7 @@ def set_mode(ctx: Context, view: dict, mode: str, *, recover=False) -> dict:
         if not _root(ctx.vault):
             return dict(_UNAVAILABLE)
         with notes.vault_locked(ctx.vault) as local:
-            current = inspect_state(ctx)
+            current = inspect_state(ctx, verify_store=view.get('store_checked') is True)
             if current != view:
                 return dict(_CONFLICT)
             if recover != (current['mode'] == 'config_error') or (current['mode'] == 'legacy' and mode != 'on'):
@@ -261,5 +284,5 @@ def set_mode(ctx: Context, view: dict, mode: str, *, recover=False) -> dict:
             if recover and not current['vault_id']:
                 return dict(_UNAVAILABLE)
             return _write(ctx, current, mode, local)
-    except (OSError, ValueError, notes.NoteConflict):
+    except (OSError, ValueError, sqlite3.Error, notes.NoteConflict):
         return dict(_UNAVAILABLE)
