@@ -2461,7 +2461,17 @@ def main(argv=None, return_result=False, outside_check=True, *, force_read_only=
                 print(json.dumps(result))
                 return 1
         if selection is not None:
-            roots, command_args, json_count, invalid = selection.source_roots(args_list)
+            queue_args, display = selection.queue_display_args(args_list)
+            roots, command_args, json_count, invalid = selection.source_roots(queue_args)
+            human_queue = '--human' in display and '--json' not in display
+            if command_args[:1] == ['mutation-queue']:
+                json_count = display.count('--json')
+                invalid |= display.count('--human') > 1
+            else:
+                probe_args = [arg for arg in args_list if arg != '--human'] if human_queue else args_list
+                roots, command_args, json_count, invalid = selection.source_roots(probe_args)
+                if command_args[:1] != ['doctor']:
+                    roots, command_args, json_count, invalid = selection.source_roots(args_list)
             if (not force_read_only and not invalid and json_count <= 1
                     and '--vault' not in roots and command_args[:1] == ['note-read']):
                 # The missing option is known without opening paths or parsing the note argument.
@@ -2483,6 +2493,19 @@ def main(argv=None, return_result=False, outside_check=True, *, force_read_only=
                 return selection.cli_response(selection.cli_error('config_error'), embedded=return_result)
             restricted = force_read_only or mode not in ('legacy', 'off')
             selected = command_args[:1] == [selection.COMMAND]
+            if restricted and command_args[:1] == ['mutation-queue']:
+                result = (selection._queue_result('invalid_request') if invalid or json_count > 1 else
+                          selection.queue_cli(ctx, mode, command_args[1:], sys.stdin, read_only=force_read_only))
+                if not return_result and human_queue:
+                    utf8_output()
+                return selection.queue_cli_response(result, embedded=return_result, human=human_queue)
+            if restricted and command_args[:1] == ['doctor'] and human_queue and not return_result:
+                from beyin_entry import human_result, print_human
+
+                result, code = main(probe_args, return_result=True, outside_check=outside_check,
+                                    force_read_only=force_read_only)
+                print_human(human_result(result, 'doctor'))
+                return code
             if restricted or selected:
                 managed = (selection.managed_json_command(command_args)
                            if mode == 'on' and not force_read_only and not invalid and json_count <= 1 else None)
@@ -3429,9 +3452,10 @@ def main(argv=None, return_result=False, outside_check=True, *, force_read_only=
             try:
                 _ensure_scripts_path()
                 import beyin_v3_mutation as mutation
-                result['mutation_queue'] = mutation.doctor(state)
+                result['mutation_queue'] = mutation.doctor(state, vault=vault)
             except Exception as exc:
-                result['mutation_queue'] = {'status': 'unavailable', 'error': type(exc).__name__}
+                result['mutation_queue'] = ({'status': 'unavailable', 'reason': 'config_error'} if restricted else
+                                            {'status': 'unavailable', 'error': type(exc).__name__})
             try:
                 _ensure_scripts_path()
                 import beyin_v3_usage as usage
@@ -3883,7 +3907,7 @@ def main(argv=None, return_result=False, outside_check=True, *, force_read_only=
             if args.status is not None and not args.list:
                 raise ValueError("--status filters --list")
             if args.enable or args.disable:
-                result = mutation.set_enabled(state, args.enable)
+                result = mutation.set_enabled(state, args.enable, vault=vault)
             elif args.enqueue:
                 payload = request_json(args.file)
                 if not isinstance(payload, dict):
@@ -3894,13 +3918,13 @@ def main(argv=None, return_result=False, outside_check=True, *, force_read_only=
                 # The engine is built only after the switch and queue checks, so an off queue opens nothing.
                 result = mutation.replay_mutations(vault, state, on_write=lambda: mark_session_edit(state, vault))
             elif args.clear_applied:
-                result = mutation.clear_applied(state)
+                result = mutation.clear_applied(state, vault=vault)
             elif args.retry or args.dismiss:
-                result = mutation.resolve(state, args.retry or args.dismiss, retry=bool(args.retry))
+                result = mutation.resolve(state, args.retry or args.dismiss, retry=bool(args.retry), vault=vault)
             elif args.list:
-                result = mutation.list_mutations(state, status=args.status)
+                result = mutation.list_mutations(state, status=args.status, vault=vault)
             else:
-                result = mutation.status(state)
+                result = mutation.status(state, vault=vault)
         elif args.command == "devices":
             _ensure_scripts_path()
             import beyin_v3_devices as devices_mod

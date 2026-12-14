@@ -23,7 +23,7 @@ Records written before this field replay as before, against the runtime's own va
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from types import SimpleNamespace
 import datetime
 import hashlib
@@ -31,6 +31,8 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import sqlite3
+import stat
 import tempfile
 import time
 import unicodedata
@@ -72,14 +74,16 @@ def read_settings(state):
         return {"enabled": False}, False
 
 
-def set_enabled(state, enabled):
+def set_enabled(state, enabled, *, vault=None):
     _, valid = read_settings(state)
     if not valid:
         raise ValueError(SETTINGS_FILE + " in the runtime state is invalid; fix or remove it first")
     from beyin_v3_sync import atomic
     Path(state).mkdir(parents=True, exist_ok=True)
-    atomic(Path(state) / SETTINGS_FILE, json.dumps({"schema": 1, "enabled": bool(enabled)}) + "\n")
-    return status(state)
+    _, mode = _queue_context(state, vault)
+    with _queue_lock(state) if mode not in ('legacy', 'off') else nullcontext():
+        atomic(Path(state) / SETTINGS_FILE, json.dumps({"schema": 1, "enabled": bool(enabled)}) + "\n")
+    return status(state, vault=vault)
 
 
 def _require_enabled(state):
@@ -199,13 +203,26 @@ def _bound_vault(state, vault):
 
 
 def enqueue_mutation(state, action, source, payload, vault=None, mutation_id=None):
+    from beyin_v3_selection import enqueue_selected
+    from beyin_v3_notes import vault_locked
+
+    if vault is not None and Path(state).resolve().is_relative_to(Path(vault).resolve()):
+        raise ValueError('runtime must be outside vault')
+    ctx, mode = _queue_context(state, vault)
+    if mode not in ('legacy', 'off'):
+        if ctx is not None and source is None and mutation_id is None:
+            return enqueue_selected(ctx, action, payload)
+        return _queue_refusal(mode)
     _require_enabled(state)
     _check_payload(action, source, payload)
     if mutation_id is not None and (not isinstance(mutation_id, str) or not _CLIENT_ID.fullmatch(mutation_id)):
         raise ValueError("mutation_id must be 8-64 letters, digits, '_' or '-'")
     # The CLI always passes its vault; a library call without one records no binding.
     binding = None if vault is None else _bound_vault(state, vault)
-    with _queue_lock(state):
+    with _queue_lock(state), vault_locked(ctx.vault) if ctx is not None else nullcontext():
+        _, mode = _queue_context(state, vault)
+        if mode not in ('legacy', 'off'):
+            return _queue_refusal(mode)
         privacy = None
         if vault is not None:
             # First-use initializers can both observe no binding; only the committed
@@ -338,7 +355,7 @@ def _enqueue_mutation(
     state_dir.mkdir(parents=True, exist_ok=True)
     if client_id is not None:
         # A caller-chosen id makes a resend of the same mutation a no-op.
-        for item in list_mutations(state_dir):
+        for item in _legacy_list(state_dir):
             if item["mutation_id"] == client_id:
                 if ((item.get("action"), item.get("source"), item.get("payload")) != (action, source, payload) or
                         (binding is not None and item.get("vault_binding", binding) != binding)):
@@ -392,7 +409,7 @@ def _enqueue_mutation(
     return mutation
 
 
-def list_mutations(state: str | Path, status: str | None = None) -> list[dict]:
+def _legacy_list(state: str | Path, status: str | None = None) -> list[dict]:
     """List queued mutations, optionally filtered by status."""
     if status is not None and status not in VALID_STATUSES:
         raise ValueError(f"invalid status filter: {status}; must be one of {VALID_STATUSES}")
@@ -471,7 +488,7 @@ def _save_all_mutations(state: str | Path, mutations: list[dict]) -> None:
 
 def _ack(state_dir, mutation):
     """Persist one mutation's outcome before the next one runs (crash window: one mutation)."""
-    latest = list_mutations(state_dir)
+    latest = _legacy_list(state_dir)
     _save_all_mutations(state_dir, [mutation if item['mutation_id'] == mutation['mutation_id'] else item
                                     for item in latest])
 
@@ -490,6 +507,8 @@ def isolate_conflict(vault: str | Path, mutation: dict, sync_engine=None) -> str
     engine = sync_engine
     if engine is None:
         raise ValueError('conflict isolation requires the validated replay engine')
+    if _queue_context(engine.state, vault)[1] not in ('legacy', 'off'):
+        raise ValueError('invalid_request')
     source = mutation['source']
     if source.startswith('tasks/'):
         from beyin_v3_notes import _unlinked
@@ -644,11 +663,19 @@ def _task_reflects(engine, payload):
 
 
 def replay_mutations(vault, state, sync_engine=None, *, on_write=None):
+    from beyin_v3_notes import vault_locked
+
+    ctx, mode = _queue_context(state, vault)
+    if mode not in ('legacy', 'off'):
+        return _replay_selected_queue(ctx, mode)
     _require_enabled(state)
     if not _queue_path(state).is_file():
         return {'status': 'succeeded', 'total': 0, 'replayed': 0, 'applied': 0,
                 'conflicts': 0, 'failed': 0, 'mutations': []}
-    with _queue_lock(state):
+    with _queue_lock(state), vault_locked(ctx.vault):
+        _, mode = _queue_context(state, vault)
+        if mode not in ('legacy', 'off'):
+            return _queue_refusal(mode)
         return _replay_mutations(vault, state, sync_engine, on_write=on_write)
 
 
@@ -660,7 +687,7 @@ def _replay_mutations(vault: str | Path, state: str | Path, sync_engine=None, *,
     """
     vpath = Path(vault)
     state_dir = Path(state)
-    all_mutations = list_mutations(state_dir)
+    all_mutations = _legacy_list(state_dir)
     pending = [m for m in all_mutations if m.get("status") == "pending"]
 
     if not pending:
@@ -707,6 +734,9 @@ def _present_bytes(path):
 def _apply_pending(vpath, state_dir, sync_engine, pending, total):
     from beyin_v3_notes import source_path, NoteConflict
     from beyin_v3_sync import parse, ReceiptConflict, RevisionConflict, SyncEngine
+    _, mode = _queue_context(state_dir, vpath)
+    if mode not in ('legacy', 'off'):
+        return _queue_refusal(mode)
     binding = _vault_binding(sync_engine.root)
 
     applied_count = 0
@@ -865,17 +895,23 @@ def _apply_pending(vpath, state_dir, sync_engine, pending, total):
     return result
 
 
-def clear_applied(state: str | Path) -> dict:
+def clear_applied(state: str | Path, *, vault=None) -> dict:
+    from beyin_v3_notes import vault_locked
+
+    ctx, mode = _queue_context(state, vault)
+    if mode not in ('legacy', 'off'):
+        return _queue_refusal(mode)
     if not _queue_path(state).is_file():
         return {"status": "succeeded", "pruned": 0, "remaining": 0}
-    with _queue_lock(state):
-        return _clear_applied(state)
+    with _queue_lock(state), vault_locked(ctx.vault) if ctx is not None else nullcontext():
+        _, mode = _queue_context(state, vault)
+        return _clear_applied(state) if mode in ('legacy', 'off') else _queue_refusal(mode)
 
 
 def _clear_applied(state: str | Path) -> dict:
     """Remove applied and dismissed mutations, leaving pending, conflict and failed entries."""
     state_dir = Path(state)
-    all_mutations = list_mutations(state_dir)
+    all_mutations = _legacy_list(state_dir)
     remaining = [m for m in all_mutations if m.get("status") not in ("applied", "dismissed")]
     pruned = len(all_mutations) - len(remaining)
     if pruned:
@@ -910,7 +946,7 @@ def receipt_records(state, digest):
     """Read-only count of queue records carrying the receipt with this filename hash."""
     if not _queue_path(state).is_file():
         return 0
-    return sum(_carries_receipt(m, digest) for m in list_mutations(state))
+    return sum(_carries_receipt(m, digest) for m in _legacy_list(state))
 
 
 def forget_receipt(state, digest):
@@ -922,7 +958,7 @@ def forget_receipt(state, digest):
     if not _queue_path(state).is_file():
         return 0
     with _queue_lock(state):
-        mutations = list_mutations(state)
+        mutations = _legacy_list(state)
         matched = [m for m in mutations if _carries_receipt(m, digest)]
         if matched:
             _add_tombstones(state, [m if m.get("status") == "applied" else dict(m, status="dismissed")
@@ -931,12 +967,23 @@ def forget_receipt(state, digest):
         return len(matched)
 
 
-def resolve(state, mutation_id, retry=False):
-    """Retry (back to pending) or dismiss one reviewed conflict/failed mutation."""
+def resolve(state, mutation_id, retry=False, *, vault=None, read_only=False):
+    """Resolve a legacy conflict or recheck an admitted selective item."""
+    from beyin_v3_selection import _run_selected_queue_item
+    from beyin_v3_notes import vault_locked
+
+    ctx, mode = _queue_context(state, vault)
+    if read_only or mode == 'config_error':
+        return _queue_refusal(mode)
+    if mode == 'on':
+        return _run_selected_queue_item(ctx, item_id=mutation_id, dismiss=not retry)
     if not _queue_path(state).is_file():
         raise ValueError("unknown mutation id")
-    with _queue_lock(state):
-        mutations = list_mutations(state)
+    with _queue_lock(state), vault_locked(ctx.vault) if ctx is not None else nullcontext():
+        _, mode = _queue_context(state, vault)
+        if mode not in ('legacy', 'off'):
+            return _queue_refusal(mode)
+        mutations = _legacy_list(state)
         item = next((m for m in mutations if m["mutation_id"] == mutation_id), None)
         if item is None:
             raise ValueError("unknown mutation id")
@@ -951,7 +998,7 @@ def resolve(state, mutation_id, retry=False):
                                                "conflict_paths")}
 
 
-def status(state: str | Path) -> dict:
+def _legacy_status(state: str | Path) -> dict:
     """Read-only status for the mutation-queue command and doctor; never creates anything."""
     settings, valid = read_settings(state)
     result = {"enabled": settings["enabled"], "valid": valid,
@@ -961,7 +1008,7 @@ def status(state: str | Path) -> dict:
     try:
         queue_file = _queue_path(state)
         result["queue_exists"] = queue_file.is_file()
-        all_mutations = list_mutations(state) if result["queue_exists"] else []
+        all_mutations = _legacy_list(state) if result["queue_exists"] else []
         _read_tombstones(state)
     except ValueError as exc:
         result.update(status="invalid", error=str(exc)[:240])
@@ -973,7 +1020,7 @@ def status(state: str | Path) -> dict:
     return result
 
 
-def doctor(state: str | Path) -> dict:
+def _legacy_doctor(state: str | Path) -> dict:
     """Read-only diagnostic for doctor: only the switch while the queue is off and absent."""
     settings, valid = read_settings(state)
     try:
@@ -982,4 +1029,173 @@ def doctor(state: str | Path) -> dict:
         exists = True  # a linked queue file is reported as invalid below
     if valid and not settings["enabled"] and not exists:
         return {"enabled": False}
-    return status(state)
+    return _legacy_status(state)
+
+
+def _queue_context(state, vault=None):
+    from beyin_v3_selection import cli_context, safe_root
+    from beyin_v3_selection_state import inspect_state
+    from beyin_v3_notes import _unlinked
+
+    try:
+        state = safe_root(str(state))
+        if vault is None:
+            # The old API also accepts a state path alone. An initialized index can
+            # provide its bound vault, but an unverified state can only yield counts.
+            index = state / 'memory.sqlite3'
+            _unlinked(index)
+            if index.is_file():
+                with closing(sqlite3.connect(index.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+                    row = db.execute("SELECT value FROM metadata WHERE key='vault_root'").fetchone()
+                    vault = row[0] if row else None
+            if vault is None:
+                return None, 'config_error' if os.path.lexists(state / 'selective') else 'legacy'
+        ctx = cli_context(safe_root(str(vault)), state)
+        return ctx, inspect_state(ctx)['mode']
+    except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error):
+        return None, 'config_error'
+
+
+def _queue_refusal(mode):
+    from beyin_v3_selection import _queue_result
+    return _queue_result('config_error' if mode == 'config_error' else 'invalid_request')
+
+
+def _selected_entries(ctx):
+    from beyin_v3_selection import _queue_dir, _read_queue_envelope, _QUEUE_ERRORS
+    from beyin_v3_selection_publish import _key_and_marker
+    from beyin_v3_selection_store import _private
+
+    queue = _queue_dir(ctx)
+    if not _private(queue, directory=True):
+        return
+    signing_key, _ = _key_and_marker(ctx)
+    for path in sorted(queue.glob('*.json')):
+        if not _DEVICE_ID.fullmatch(path.stem):
+            continue
+        try:
+            yield path.stem, _read_queue_envelope(path, signing_key)
+        except (*_QUEUE_ERRORS, RecursionError):
+            yield path.stem, None
+
+
+def _selected_status(state, ctx, mode, *, reconcile=False, status_filter=None):
+    from beyin_v3_selection import prepare_selected_queue, _QUEUE_ERRORS
+    from beyin_v3_selection_store import _microseconds, open_store
+
+    settings, valid = read_settings(state)
+    result = {'status': 'ok', 'reason': 'ok', 'enabled': settings['enabled'], 'valid': valid,
+              'pending_count': 0, 'applied_count': 0, 'failed_count': 0, 'skipped_count': 0,
+              'conflict_count': 0, 'dismissed_count': 0, 'legacy_count': 0}
+    try:
+        old = _queue_path(state)
+        info = old.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError
+        flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+                 | getattr(os, 'O_BINARY', 0))
+        # Count pre-existing jobs without decoding or carrying their fields.
+        with os.fdopen(os.open(old, flags), 'rb') as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                raise ValueError
+            result['legacy_count'] = sum(bool(line.strip()) for line in stream)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        result.update(status='invalid', reason='invalid_queue')
+    if mode == 'config_error' or ctx is None or not valid:
+        result.update(status='unavailable', reason='config_error')
+    else:
+        if reconcile:
+            prepare_selected_queue(ctx)
+        try:
+            now = _microseconds(ctx.now())
+            with closing(open_store(ctx, readonly=True)) as db:
+                for _, envelope in _selected_entries(ctx):
+                    if envelope is None:
+                        result['failed_count'] += 1
+                        continue
+                    if envelope['status'] == 'skipped':
+                        field = 'dismissed_count' if envelope['reason'] == 'dismissed' else 'skipped_count'
+                    else:
+                        key = envelope['key']
+                        row = db.execute('SELECT status, expires_at FROM requests '
+                                         'WHERE vault_id=? AND harness=? AND request_id=?', key).fetchone()
+                        if (now >= envelope['accept_until'] or row is None
+                                or row['expires_at'] is not None and now >= row['expires_at']):
+                            field = 'skipped_count'
+                        else:
+                            field = 'applied_count' if row['status'] in ('written', 'unchanged') else 'pending_count'
+                    result[field] += 1
+        except (*_QUEUE_ERRORS, KeyError, TypeError):
+            result.update(status='unavailable', reason='config_error')
+    if result['status'] == 'ok':
+        if result['failed_count']:
+            result.update(status='needs_attention', reason='invalid_queue')
+        elif result['pending_count']:
+            result.update(status='pending', reason='pending')
+        elif not result['enabled']:
+            result['reason'] = 'queue_disabled'
+    if status_filter is not None:
+        result['count'] = (result.get(status_filter + '_count', 0)
+                           if status_filter in (*VALID_STATUSES, 'skipped') else 0)
+    return result
+
+
+def _replay_selected_queue(ctx, mode):
+    from beyin_v3_selection import (_QUEUE_ERRORS, _queue_result, _queue_switch, _run_selected_queue_item,
+                                     prepare_selected_queue)
+    from beyin_v3_selection_publish import _locks
+
+    if mode != 'on' or ctx is None:
+        return _queue_refusal(mode)
+    prepare_selected_queue(ctx)
+    if reason := _queue_switch(ctx):
+        return _queue_result(reason)
+    counts = {'applied': 0, 'conflicts': 0, 'skipped': 0, 'failed': 0, 'replayed': 0}
+    try:
+        with _locks(ctx, 'queue'):
+            if reason := _queue_switch(ctx):
+                return _queue_result(reason)
+            pending = sorted((envelope['accepted_at'] if envelope else 0, item_id)
+                             for item_id, envelope in _selected_entries(ctx)
+                             if envelope is None or envelope['status'] == 'queued')
+            for _, item_id in pending:
+                result = _run_selected_queue_item(ctx, item_id=item_id, prepare=False)
+                status, reason = result['status'], result['reason']
+                if status != 'unchanged':
+                    counts['replayed'] += 1
+                    field = ('applied' if status == 'written' else 'conflicts' if reason == 'conflict' else
+                             'skipped' if status == 'skipped' else 'failed')
+                    counts[field] += 1
+    except _QUEUE_ERRORS:
+        return _queue_result('storage_error')
+    return dict(counts, status='succeeded')
+
+
+def list_mutations(state: str | Path, status: str | None = None, *, vault=None, read_only=False):
+    """Return aggregate queue state whenever selective storage is in effect."""
+    ctx, mode = _queue_context(state, vault)
+    if mode in ('legacy', 'off'):
+        return _legacy_list(state, status)
+    return _selected_status(state, ctx, mode, reconcile=not read_only, status_filter=status)
+
+
+def status(state: str | Path, *, vault=None, read_only=False) -> dict:
+    ctx, mode = _queue_context(state, vault)
+    if mode in ('legacy', 'off'):
+        result = _legacy_status(state)
+        if mode == 'off' and result['queue_exists']:
+            result['legacy_queue_may_replay'] = True
+        return result
+    return _selected_status(state, ctx, mode, reconcile=not read_only)
+
+
+def doctor(state: str | Path, *, vault=None) -> dict:
+    ctx, mode = _queue_context(state, vault)
+    if mode in ('legacy', 'off'):
+        result = _legacy_doctor(state)
+        if mode == 'off' and result.get('queue_exists'):
+            result['legacy_queue_may_replay'] = True
+        return result
+    return _selected_status(state, ctx, mode)

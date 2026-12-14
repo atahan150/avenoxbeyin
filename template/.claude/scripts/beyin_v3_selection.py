@@ -1372,3 +1372,460 @@ def cli_response(result, *, embedded=False):
         return result, code
     print(json.dumps(result, ensure_ascii=True))
     return code
+
+
+_QUEUE_ACTIONS = {
+    'note_create': ('note_create', 'preference_create'), 'note_update': ('note_update',),
+    'task_create': ('task_create',), 'task_update': ('task_update',), 'receipt': ('receipt',),
+}
+_QUEUE_LIMIT = 8 * MAX_REQUEST_BYTES
+_QUEUE_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error, TimeoutError)
+_QUEUE_TERMINAL = frozenset({'session_closed', 'expired', 'no_save', 'dismissed'})
+
+
+def _queue_request(action, request):
+    _validate(request)
+    _expect(isinstance(action, str) and request['op'] in _QUEUE_ACTIONS.get(action, ()))
+
+
+def _queue_result(reason, *, status=None):
+    if status is None:
+        status = ('error' if reason in ('config_error', 'invalid_request', 'storage_error', 'lock_timeout',
+                                         'session_unverified', 'queue_disabled') else 'skipped')
+    return {'status': status, 'reason': reason}
+
+
+def _queue_reply(result):
+    # In particular, never forward a publication reference or any builder diagnostics.
+    return {name: result[name] for name in ('status', 'reason')}
+
+
+def _queue_dir(ctx):
+    from beyin_v3_selection_store import _directory_for
+    return _directory_for(ctx) / 'queue'
+
+
+def _queue_path(ctx, signing_key, key):
+    from beyin_v3_selection_store import _mac
+    return _queue_dir(ctx) / (_mac(signing_key, 'queue-id', key)[:32] + '.json')
+
+
+def _read_queue_envelope(path, signing_key):
+    from beyin_v3_selection_store import _mac, _private, _read_private
+
+    if not _private(path.parent, directory=True):
+        return None
+    identity = _private(path)
+    if identity is None:
+        return None
+    raw = _read_private(path, identity, _QUEUE_LIMIT + 1)
+    _expect(len(raw) <= _QUEUE_LIMIT)
+    value = json.loads(raw, object_pairs_hook=_unique)
+    _expect(isinstance(value, dict) and value.keys() == {'envelope', 'proof'})
+    envelope, proof = value['envelope'], value['proof']
+    _expect(_hex(proof, 64) and hmac.compare_digest(proof, _mac(signing_key, 'queue', [path.stem, envelope])))
+    _expect(isinstance(envelope, dict))
+    return envelope
+
+
+def _write_queue_envelope(path, signing_key, envelope):
+    from beyin_v3_selection_state import _encode
+    from beyin_v3_selection_store import _mac, _private, _windows_private
+    from beyin_v3_sync import atomic
+
+    if _private(path.parent, directory=True) is None:
+        path.parent.mkdir(mode=0o700)
+        if os.name == 'nt':
+            _windows_private(path.parent, True, create=True)
+    prior = _private(path)
+    parent = _private(path.parent, directory=True)
+
+    def verify():
+        _expect(_private(path.parent, directory=True) == parent and _private(path) == prior)
+
+    value = {'envelope': envelope, 'proof': _mac(signing_key, 'queue', [path.stem, envelope])}
+    raw = _encode(value)
+    _expect(len(raw) <= _QUEUE_LIMIT)
+    def private_temp(temp):
+        if os.name == 'nt':
+            _windows_private(temp, False, create=True)
+        _expect(_private(temp) is not None)
+
+    atomic(path, raw.decode('ascii'), prepare_replace=private_temp, before_replace=verify)
+
+
+def _queue_row(db, key):
+    return db.execute('SELECT * FROM requests WHERE vault_id=? AND harness=? AND request_id=?', key).fetchone()
+
+
+def _queue_authority(ctx, request, decision, signing_key):
+    from beyin_v3_selection_store import _mac
+
+    selection = request['selection']
+    record = sessions.lookup(ctx, selection['harness'], selection['session'])
+    _expect(record is not None and record['raw_digest'] == decision['session'])
+    return _mac(signing_key, 'queue-authority', [
+        decision['session'], record['session'], record['current_roots'], record['opening_roots'],
+        record['binding'], decision['target'], selection['generation'],
+    ])
+
+
+def _queue_change(ctx, request, target, session, reservation):
+    op, selection, payload = (request[name] for name in ('op', 'selection', 'payload'))
+    if op == 'preference_create':
+        from beyin_v3_selection_content import today_change
+        return today_change(ctx, target, dict(payload, request_id=selection['request_id'],
+                                             expires_at=reservation['expires_at']), reservation['accepted_at'])
+    change, = _build_source(ctx, selection, op, payload, target, session)
+    return change
+
+
+def _queue_target_proof(ctx, request, target, change):
+    from beyin_v3_selection_publish import _missing_parents, snapshot
+
+    op, selection, payload = (request[name] for name in ('op', 'selection', 'payload'))
+    source = _publication_target(ctx, op, payload, target, selection)
+    parent, identity, missing = _missing_parents((ctx.vault / source).parent)
+    return {'source': source, 'parent': parent.relative_to(ctx.vault).as_posix(), 'identity': identity,
+            'previous': None if missing else snapshot(ctx, source), 'final': hashlib.sha256(change['final']).hexdigest()
+            if 'final' in change else None}
+
+
+def _queue_switch(ctx):
+    from beyin_v3_mutation import read_settings
+    settings, valid = read_settings(ctx.state)
+    mode = inspect_state(ctx)['mode']
+    if not valid or mode == 'config_error':
+        return 'config_error'
+    if mode != 'on':
+        return 'no_save'
+    return None if settings['enabled'] else 'queue_disabled'
+
+
+def enqueue_selected(ctx, action: str, request: dict) -> dict:
+    """Commit acceptance before publishing one authenticated, private envelope."""
+    from beyin_v3_selection_publish import _locks, _transaction
+    from beyin_v3_selection_store import _mac, finish, reserve
+
+    try:
+        _queue_request(action, request)
+        if reason := _queue_switch(ctx):
+            return _queue_result(reason)
+        op, selection, payload = (request[name] for name in ('op', 'selection', 'payload'))
+        with _locks(ctx, 'queue'):
+            if reason := _queue_switch(ctx):
+                return _queue_result(reason)
+            decision = evaluate(ctx, selection, op, payload, check_freshness=False, report=False)
+            if not decision.get('accepted'):
+                return _queue_reply(decision)
+            target, session = decision['target'], decision['session']
+            with _transaction(ctx) as (db, signing_key):
+                reservation = reserve(db, ctx, request, 'queue', target or {})
+                if 'key' not in reservation:
+                    return _queue_reply(reservation)
+                key = reservation['key']
+                path = _queue_path(ctx, signing_key, key)
+                db.execute('CREATE TABLE IF NOT EXISTS queue_admissions ('
+                           'id TEXT PRIMARY KEY, proof TEXT NOT NULL, accept_until INTEGER NOT NULL) WITHOUT ROWID')
+                row = _queue_row(db, key)
+                db.execute('DELETE FROM queue_admissions WHERE accept_until<=?', (row['accepted_at'],))
+                seal = db.execute('SELECT proof FROM queue_admissions WHERE id=?', (path.stem,)).fetchone()
+                existing = _read_queue_envelope(path, signing_key)
+                if existing is not None:
+                    if existing.get('status') == 'skipped':
+                        return _queue_result(existing['reason'])
+                    if (seal is None or not hmac.compare_digest(seal[0], _mac(signing_key, 'queue-acceptance', existing))
+                            or existing['authority'] != _queue_authority(ctx, request, decision, signing_key)):
+                        return _queue_result('conflict')
+                    if reservation.get('state') == 'reserved':
+                        finish(db, key, 'queued')
+                    if reservation.get('state') in ('written', 'unchanged'):
+                        return _queue_result('unchanged', status='unchanged')
+                    return dict(_queue_result('queued', status='queued'), mutation_id=path.stem)
+                if not reservation['accepted'] and reservation['state'] != 'reserved':
+                    return _queue_result('conflict')
+                change = _queue_change(ctx, request, target, session, reservation)
+                if 'reason' in change and change['reason'] != 'unchanged':
+                    db.rollback()
+                    return _queue_result(change['reason'])
+                proof = _queue_target_proof(ctx, request, target, change)
+                if 'final' in change:
+                    expected = payload['expected_revision'] if op == 'task_update' else (
+                        proof['previous']['digest'] if proof['previous'] else None)
+                    _, reason = _prepared_permit(
+                        ctx, selection, op, payload, target,
+                        {'target': proof['source'], 'final': change['final'], 'expected': expected},
+                        preference_reservation=(reservation['accepted_at'], reservation['expires_at'])
+                        if op == 'preference_create' else None, check_knowledge=True)
+                    if reason:
+                        db.rollback()
+                        return _queue_result(reason)
+                # The caller's raw conversation id is unnecessary after admission. A short
+                # receipt id is kept because its spelling also selects the receipt alias.
+                record = sessions.lookup(ctx, selection['harness'], selection['session'])
+                reference = selection['session']
+                stored = dict(request, selection=dict(selection, session=(
+                    reference if op == 'receipt' and sessions._SHORT.fullmatch(reference) else record['session'])))
+                envelope = {'schema': 1, 'status': 'queued', 'key': key, 'action': action, 'request': stored,
+                            'accepted_at': row['accepted_at'], 'accept_until': row['accept_until'],
+                            'authority': _queue_authority(ctx, request, decision, signing_key), 'target': proof}
+                if reservation['expires_at'] is not None:
+                    envelope['expires_at'] = reservation['expires_at']
+                proof = _mac(signing_key, 'queue-acceptance', envelope)
+                if seal is None and reservation['accepted']:
+                    db.execute('INSERT INTO queue_admissions VALUES (?, ?, ?)', (path.stem, proof, row['accept_until']))
+                elif seal is None or not hmac.compare_digest(seal[0], proof):
+                    return _queue_result('conflict')
+            _write_queue_envelope(path, signing_key, envelope)
+            with _transaction(ctx) as (db, _):
+                finish(db, key, 'queued')
+            return dict(_queue_result('queued', status='queued'), mutation_id=path.stem)
+    except (notes.NoteConflict, TimeoutError):
+        return _queue_result('lock_timeout')
+    except (_Invalid, TypeError, KeyError, RecursionError, OverflowError):
+        return _queue_result('invalid_request')
+    except _QUEUE_ERRORS:
+        return _queue_result('storage_error')
+
+
+def prepare_selected_queue(ctx):
+    """On an eligible read or replay, only reconcile already-published sources."""
+    from beyin_v3_selection_publish import reconcile_pending
+
+    try:
+        if (inspect_state(ctx, verify_store=True)['mode'] == 'on'
+                and all(os.access(path, os.W_OK) and (os.name == 'nt' or path.stat().st_mode & 0o200)
+                        for path in (ctx.vault, ctx.state, ctx.state / 'selective',
+                                     ctx.state / 'selective/suggestions.sqlite3'))):
+            reconcile_pending(ctx)
+    except _QUEUE_ERRORS:
+        pass
+
+
+def _skip_queue(path, signing_key, envelope, reason):
+    if reason in _QUEUE_TERMINAL:
+        # Once skipped, even a later configuration change cannot resume the request.
+        # Drop the content from the active file and retain only authenticated status.
+        _write_queue_envelope(path, signing_key, {'key': envelope['key'], 'status': 'skipped', 'reason': reason})
+    return _queue_result(reason)
+
+
+def _replay_queue(ctx, path, signing_key, envelope, *, dismiss=False):
+    from beyin_v3_selection_publish import _admission, _create_parents, _missing_parents, _transaction
+    from beyin_v3_selection_publish import _reconcile, publish, snapshot
+    from beyin_v3_selection_store import _mac, _microseconds, finish, reserve
+    from beyin_v3_timed import parse_instant
+    from beyin_v3_selection_content import _excluded
+
+    key = tuple(envelope['key'])
+    _expect(path == _queue_path(ctx, signing_key, key))
+    if envelope['status'] == 'skipped':
+        _expect(envelope['reason'] in _QUEUE_TERMINAL)
+        return _queue_result(envelope['reason'])
+    request = envelope['request']
+    _queue_request(envelope['action'], request)
+    op, selection, payload = (request[name] for name in ('op', 'selection', 'payload'))
+    _expect(key == (inspect_state(ctx)['vault_id'], selection['harness'], selection['request_id']))
+
+    now = _microseconds(ctx.now())
+    expiry = parse_instant(envelope.get('expires_at'))
+    expiry_us = _microseconds(expiry) if expiry else None
+    record = sessions.lookup(ctx, selection['harness'], selection['session'], closed=True)
+    if record and record['closed']:
+        return _skip_queue(path, signing_key, envelope, 'session_closed')
+    if now >= envelope['accept_until'] or expiry_us is not None and now >= expiry_us:
+        return _skip_queue(path, signing_key, envelope, 'expired')
+
+    with _transaction(ctx) as (db, _):
+        row = _queue_row(db, key)
+        if (row is None or row['accepted_at'] != envelope['accepted_at']
+                or row['accept_until'] != envelope['accept_until'] or row['expires_at'] != expiry_us):
+            return _queue_result('conflict')
+        seal = db.execute('SELECT proof FROM queue_admissions WHERE id=?', (path.stem,)).fetchone()
+        if seal is None or not hmac.compare_digest(seal[0], _mac(signing_key, 'queue-acceptance', envelope)):
+            return _queue_result('conflict')
+
+    decision = evaluate(ctx, selection, op, payload, check_freshness=False, check_source=False, report=False)
+    if not decision.get('accepted'):
+        if decision['reason'] in _QUEUE_TERMINAL:
+            return _skip_queue(path, signing_key, envelope, decision['reason'])
+        return _queue_reply(decision)
+    target = decision['target']
+    if _queue_authority(ctx, request, decision, signing_key) != envelope['authority']:
+        return _queue_result('conflict')
+    with _transaction(ctx) as (db, _):
+        accepted = reserve(db, ctx, request, 'queue', target or {}, resume=True)
+    if reason := accepted.get('reason'):
+        return _queue_result(reason)
+    if 'key' not in accepted or tuple(accepted['key']) != key:
+        return _queue_result('conflict')
+    if reason := _source_policy(ctx, inspect_state(ctx), payload, target, replay=True):
+        return _queue_result(reason)
+
+    proof = envelope['target']
+    source = _publication_target(ctx, op, payload, target, selection)
+    if proof['source'] != source or proof['identity'] != _root(ctx.vault / proof['parent']):
+        return _queue_result('conflict')
+    if _excluded(ctx, source, work_receipt=op == 'receipt'):
+        return _queue_result('sensitive')
+    if dismiss:
+        if row['status'] not in ('reserved', 'queued'):
+            return _queue_result('conflict')
+        return _skip_queue(path, signing_key, envelope, 'dismissed')
+    # The authenticated file can survive a stop between its rename and acknowledgment.
+    if accepted.get('state') == 'reserved':
+        with _transaction(ctx) as (db, _):
+            finish(db, key, 'queued')
+        accepted['accepted'] = True
+    admission = {'route': 'queue', 'request': request}
+    _, ref, marker, state = _admission(ctx, admission)
+    if marker is not None and any(item['published'] for item in marker['targets']):
+        result = _reconcile(ctx, ref, report=False, work_request=request if op == 'receipt' else None)
+        return _queue_reply(result)
+    plan = _missing_parents((ctx.vault / source).parent)
+    previous = None if plan[2] else snapshot(ctx, source)
+    if state in ('written', 'unchanged'):
+        if proof['final'] is not None and (previous is None or previous['digest'] != proof['final']):
+            return _queue_result('conflict')
+        return _queue_result('unchanged', status='unchanged')
+    if not accepted['accepted'] or previous != proof['previous']:
+        return _queue_result('conflict')
+    if reason := _source_policy(ctx, inspect_state(ctx), payload, target):
+        return _queue_result(reason)
+    change = _queue_change(ctx, request, target, decision['session'], accepted)
+    if reason := change.get('reason'):
+        if reason != 'unchanged' or proof['final'] is not None:
+            return _queue_result(reason if reason != 'unchanged' else 'conflict')
+        with _transaction(ctx) as (db, _):
+            finish(db, key, 'unchanged')
+        return _queue_result('unchanged', status='unchanged')
+    if hashlib.sha256(change['final']).hexdigest() != proof['final']:
+        return _queue_result('conflict')
+    if plan[2]:
+        _create_parents(plan)
+    return _queue_reply(publish(ctx, admission, (change,)))
+
+
+def replay_selected(ctx, key: tuple) -> dict:
+    return _run_selected_queue_item(ctx, key=key)
+
+
+def _run_selected_queue_item(ctx, *, key=None, item_id=None, dismiss=False, prepare=True):
+    from beyin_v3_selection_publish import _key_and_marker, _locks
+
+    if prepare:
+        prepare_selected_queue(ctx)
+    try:
+        if reason := _queue_switch(ctx):
+            return _queue_result(reason)
+        with _locks(ctx, 'queue'):
+            if reason := _queue_switch(ctx):
+                return _queue_result(reason)
+            signing_key, _ = _key_and_marker(ctx)
+            if item_id is None:
+                path = _queue_path(ctx, signing_key, key)
+            elif _hex(item_id, 32):
+                path = _queue_dir(ctx) / (item_id + '.json')
+            else:
+                return _queue_result('invalid_request')
+            envelope = _read_queue_envelope(path, signing_key)
+            if not envelope or key is not None and tuple(envelope['key']) != key:
+                return _queue_result('conflict')
+            return _replay_queue(ctx, path, signing_key, envelope, dismiss=dismiss)
+    except (notes.NoteConflict, TimeoutError):
+        return _queue_result('lock_timeout')
+    except (_Invalid, KeyError, TypeError, json.JSONDecodeError, UnicodeError, OverflowError, RecursionError):
+        return _queue_result('conflict')
+    except _QUEUE_ERRORS:
+        return _queue_result('storage_error')
+
+
+def queue_display_args(argv):
+    """Extract display flags without reinterpreting a path or a queue argument."""
+    args, display = [], []
+    tokens = iter(argv)
+    for arg in tokens:
+        if arg in ('--human', '--json'):
+            display.append(arg)
+            continue
+        args.append(arg)
+        if arg in ('--vault', '--state', '--file', '--status', '--retry', '--dismiss'):
+            value = next(tokens, None)
+            if value is not None:
+                args.append(value)
+    return args, display
+
+
+def queue_cli(ctx, mode, flags, stream, *, read_only=False):
+    """Interpret the selected queue's fixed grammar before the full parser."""
+    import beyin_v3_mutation as mutation
+
+    if not flags:
+        return mutation.status(ctx.state, vault=ctx.vault, read_only=read_only)
+    if flags == ['--list'] or (
+            len(flags) == 3 and flags[:2] == ['--list', '--status']
+            and flags[2] in (*mutation.VALID_STATUSES, 'skipped')):
+        return mutation.list_mutations(ctx.state, flags[2] if len(flags) == 3 else None,
+                                       vault=ctx.vault, read_only=read_only)
+    if mode == 'config_error' or read_only:
+        return _queue_result('config_error' if mode == 'config_error' else 'invalid_request')
+    if flags in (['--enqueue', '--file', '-'], ['--enqueue', '--file=-']):
+        try:
+            if reason := _queue_switch(ctx):
+                return _queue_result(reason)
+            if stream.isatty():
+                return _queue_result('invalid_request')
+            raw = stream.buffer.read(MAX_REQUEST_BYTES + 1)
+            _expect(len(raw) <= MAX_REQUEST_BYTES)
+            value = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique)
+            _expect(isinstance(value, dict) and value.keys() == {'action', 'selection', 'op', 'payload'})
+            action = value.pop('action')
+            return enqueue_selected(ctx, action, value)
+        except (AttributeError, ValueError, TypeError, RecursionError):
+            return _queue_result('invalid_request')
+        except OSError:
+            return _queue_result('storage_error')
+    if flags == ['--replay']:
+        return mutation._replay_selected_queue(ctx, mode)
+    if len(flags) == 2 and flags[0] in ('--retry', '--dismiss'):
+        return _run_selected_queue_item(ctx, item_id=flags[1], dismiss=flags[0] == '--dismiss')
+    if flags in (['--enable'], ['--disable']):
+        from beyin_v3_selection_publish import _locks
+        try:
+            with _locks(ctx, 'queue'):
+                if inspect_state(ctx)['mode'] != 'on':
+                    return _queue_result('config_error')
+                return mutation.set_enabled(ctx.state, flags == ['--enable'], vault=ctx.vault)
+        except (notes.NoteConflict, *_QUEUE_ERRORS):
+            return _queue_result('storage_error')
+    return _queue_result('invalid_request')
+
+
+def queue_human(result):
+    """Render only the public queue result, including on a restricted entry."""
+    if 'pending_count' in result:
+        return ('Çevrimdışı kuyruk ' + ('açık' if result['enabled'] else 'kapalı') +
+                f". {result['pending_count']} bekleyen, {result.get('skipped_count', 0)} atlanan, "
+                f"{result.get('failed_count', 0)} başarısız, {result.get('legacy_count', 0)} eski kayıt."
+                + (' Kuyruk durumu doğrulanamadı.' if result['reason'] == 'config_error' else ''))
+    if 'replayed' in result:
+        return (f"{result['applied']} uygulandı, {result['skipped']} atlandı, "
+                f"{result['conflicts']} çakışma, {result['failed']} başarısız.")
+    return {
+        'queued': 'İş kuyruğa alındı.',
+        'written': 'Bekleyen iş uygulandı.',
+        'unchanged': 'İş zaten uygulanmış.',
+        'expired': 'Bekleyen işin süresi doldu.',
+        'session_closed': 'Oturum kapandığı için iş atlandı.',
+        'queue_disabled': 'Çevrimdışı kuyruk kapalı.',
+        'config_error': 'Çevrimdışı kuyruk ayarı doğrulanamadı.',
+        'invalid_request': 'Kuyruk isteği geçersiz. Kuyruğa eklemek için standart girdiyi kullanın.',
+        'conflict': 'Bekleyen işin kabulü veya hedefi doğrulanamadı.',
+    }.get(result.get('reason'), 'Bekleyen iş uygulanmadı.')
+
+
+def queue_cli_response(result, *, embedded=False, human=False):
+    if not embedded and human:
+        print(queue_human(result))
+        return cli_response(result, embedded=True)[1]
+    return cli_response(result, embedded=embedded)

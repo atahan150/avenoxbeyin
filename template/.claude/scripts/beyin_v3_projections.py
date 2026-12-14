@@ -1899,6 +1899,7 @@ def project_work_receipts(engine, db, ctx=None, request=None, proof=None):
 
 
 def _authorize_work_view(engine, ctx, request, proof):
+    from dataclasses import replace
     from beyin_v3_selection import LegacyWriteDenied, _lock_owner, _publication_target, evaluate
     from beyin_v3_selection_publish import _admission, snapshot
     from beyin_v3_selection_store import _mac
@@ -1912,6 +1913,8 @@ def _authorize_work_view(engine, ctx, request, proof):
         raise LegacyWriteDenied(decision['reason'])
     source = _publication_target(ctx, 'receipt', payload, None, selection)
     key, _, marker, state = _admission(ctx, {'request': request, 'route': 'direct'})
+    if marker is None and _lock_owner(replace(ctx, vault=ctx.state)) is not None:
+        key, _, marker, state = _admission(ctx, {'request': request, 'route': 'queue'})
     binding = [selection['generation'], decision['target'], decision['session'], 'receipt', [source]]
     if (state not in ('pending', 'partial') or marker is None or marker['phase'] != 'ready'
             or marker['operation'] != 'receipt' or marker['authority'] != _mac(key, 'authority', binding)

@@ -1298,10 +1298,14 @@ def human_result(result, command, installed_version=None):
         return '\n'.join(lines)
 
     if command == 'mutation-queue':
+        if 'reason' in result or 'legacy_count' in result:
+            from beyin_v3_selection import queue_human
+            return queue_human(result)
         if isinstance(result.get('enabled'), bool):
             return ('Cevrimdisi mutasyon kuyrugu: ' + ('acik' if result['enabled'] else 'kapali (acmak icin: beyin.py mutation-queue --enable)') +
                     '; ' + str(result.get('pending_count', 0)) + ' bekleyen, ' + str(result.get('conflict_count', 0)) +
-                    ' cakisma, ' + str(result.get('failed_count', 0)) + ' basarisiz.')
+                    ' cakisma, ' + str(result.get('failed_count', 0)) + ' basarisiz.' +
+                    (' Eski kuyruk yeniden çalışabilir.' if result.get('legacy_queue_may_replay') else ''))
         if 'replayed' in result:
             text = ('Kuyruk yeniden oynatildi: ' + str(result.get('applied', 0)) + ' uygulandi, ' +
                     str(result.get('conflicts', 0)) + ' cakisma, ' + str(result.get('failed', 0)) + ' basarisiz.')
@@ -1662,23 +1666,29 @@ def human_result(result, command, installed_version=None):
             )
 
         queue = result.get('mutation_queue') or {}
-        if queue.get('valid') is False:
-            lines.append('mutation-queue-settings.json geçersiz; çevrimdışı kuyruk kapalı sayılıyor, dosyayı kontrol edin.')
-        if queue.get('enabled') or queue.get('queue_exists'):
-            steps = []
-            if queue.get('status') != 'invalid':
-                if queue.get('pending_count'):
-                    steps.append('kasaya uygulamak için: ' + py_cmd + ' beyin.py mutation-queue --replay')
-                reviewed = [name for name, key in (('conflict', 'conflict_count'), ('failed', 'failed_count')) if queue.get(key)]
-                if reviewed:
-                    steps.append('incelemek için: ' + py_cmd + ' beyin.py mutation-queue --list' +
-                                 (' --status ' + reviewed[0] if len(reviewed) == 1 else '') +
-                                 '; inceledikten sonra kayıt kimliğiyle --retry ya da --dismiss')
-            lines.append('Çevrimdışı işlem kuyruğu: ' + ('açık' if queue.get('enabled') else 'kapalı') +
-                         (' (kuyruk dosyası okunamadı)' if queue.get('status') == 'invalid' else
-                          ' (' + str(queue.get('pending_count', 0)) + ' bekleyen, ' + str(queue.get('conflict_count', 0)) +
-                          ' çakışma, ' + str(queue.get('failed_count', 0)) + ' başarısız)') +
-                         ''.join('; ' + step for step in steps))
+        if 'legacy_count' in queue:
+            from beyin_v3_selection import queue_human
+            lines.append(queue_human(queue))
+        else:
+            if queue.get('valid') is False:
+                lines.append('mutation-queue-settings.json geçersiz; çevrimdışı kuyruk kapalı sayılıyor, dosyayı kontrol edin.')
+            if queue.get('enabled') or queue.get('queue_exists'):
+                steps = []
+                if queue.get('status') != 'invalid':
+                    if queue.get('pending_count'):
+                        steps.append('kasaya uygulamak için: ' + py_cmd + ' beyin.py mutation-queue --replay')
+                    reviewed = [name for name, key in (('conflict', 'conflict_count'), ('failed', 'failed_count')) if queue.get(key)]
+                    if reviewed:
+                        steps.append('incelemek için: ' + py_cmd + ' beyin.py mutation-queue --list' +
+                                     (' --status ' + reviewed[0] if len(reviewed) == 1 else '') +
+                                     '; inceledikten sonra kayıt kimliğiyle --retry ya da --dismiss')
+                lines.append('Çevrimdışı işlem kuyruğu: ' + ('açık' if queue.get('enabled') else 'kapalı') +
+                             (' (kuyruk dosyası okunamadı)' if queue.get('status') == 'invalid' else
+                              ' (' + str(queue.get('pending_count', 0)) + ' bekleyen, ' + str(queue.get('conflict_count', 0)) +
+                              ' çakışma, ' + str(queue.get('failed_count', 0)) + ' başarısız)') +
+                             ''.join('; ' + step for step in steps))
+        if queue.get('legacy_queue_may_replay'):
+            lines.append('Seçici kayıt kapalı. Eski kuyruk yeniden çalışabilir.')
         devices = result.get('devices') or {}
         if devices.get('valid') is False:
             lines.append('devices.json geçersiz; çoklu cihaz düzeni kapalı sayılıyor, dosyayı kontrol edin.')
@@ -2204,6 +2214,7 @@ def main(argv=None):
         return _print_version('--json' in argv)
     found, can_default = _scan_leading_argv(selected_argv)
     selected = found == 'selective-write'
+    queue_human = '--json' not in argv and ('--human' in argv or sys.stdout.isatty())
     try:
         probe_runtime = (selected or config_path.exists() or config_path.is_symlink()
                          or marker.exists() or marker.is_symlink() or local.is_symlink())
@@ -2261,6 +2272,15 @@ def main(argv=None):
                 return selection.cli_response(selection.cli_stdin(ctx, sys.stdin))
             if restricted:
                 leading = selected_argv if selected_argv or not can_default else ['doctor']
+                if leading[:1] == ['mutation-queue']:
+                    queue_args, display = selection.queue_display_args(argv)
+                    result = (selection.queue_cli(ctx, mode, queue_args[1:], sys.stdin)
+                              if queue_args[:1] == ['mutation-queue'] and len(display) == len(set(display))
+                              else selection._queue_result('invalid_request'))
+                    if queue_human:
+                        print_human(human_result(result, 'mutation-queue'))
+                        return selection.queue_cli_response(result, embedded=True)[1]
+                    return selection.queue_cli_response(result)
                 managed = selection.managed_json_command(leading) if mode == 'on' else None
                 if managed:
                     return selection.cli_response(selection.managed_cli_stdin(
@@ -2268,7 +2288,12 @@ def main(argv=None):
                 refused = selection.cli_gate(mode, leading)
                 if refused is not None:
                     return selection.cli_response(refused)
-                # The bound CLI checks again before parsing, and handles read errors in JSON.
+                # Use the same safe doctor result when the user requests terminal output.
+                if leading[:1] == ['doctor'] and queue_human:
+                    result, code = cli.main(['--vault', str(vault), '--state', str(state), '--json', *leading],
+                                            return_result=True, force_read_only=True)
+                    print_human(human_result(result, 'doctor'))
+                    return code
                 return cli.main(['--vault', str(vault), '--state', str(state), '--json', *leading],
                                 force_read_only=True)
         except Exception:
