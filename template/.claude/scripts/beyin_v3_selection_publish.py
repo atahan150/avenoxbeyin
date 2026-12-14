@@ -571,6 +571,10 @@ def _publication_targets(ctx, key, changes, decision):
     return targets, parents
 
 
+def _publication_ref(key, route, identifier):
+    return store._mac(key, 'publication-ref', [route, identifier])[:32]
+
+
 def _admission(ctx, accepted):
     request, route = accepted['request'], accepted['route']
     with closing(store.open_store(ctx, readonly=True)) as db, db:
@@ -585,7 +589,7 @@ def _admission(ctx, accepted):
             row = db.execute('SELECT status FROM requests WHERE vault_id=? AND harness=? AND request_id=?',
                              identifier).fetchone()
             state = row['status'] if row else None
-        ref = store._mac(key, 'publication-ref', [route, identifier])[:32]
+        ref = _publication_ref(key, route, identifier)
         return key, ref, store.read_publication(db, key, ref), state
 
 

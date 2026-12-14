@@ -1121,11 +1121,13 @@ def _selected_status(state, ctx, mode, *, reconcile=False, status_filter=None):
                         key = envelope['key']
                         row = db.execute('SELECT status, expires_at FROM requests '
                                          'WHERE vault_id=? AND harness=? AND request_id=?', key).fetchone()
-                        if (now >= envelope['accept_until'] or row is None
+                        if row is not None and row['status'] in ('written', 'unchanged'):
+                            field = 'applied_count'
+                        elif (now >= envelope['accept_until'] or row is None
                                 or row['expires_at'] is not None and now >= row['expires_at']):
                             field = 'skipped_count'
                         else:
-                            field = 'applied_count' if row['status'] in ('written', 'unchanged') else 'pending_count'
+                            field = 'pending_count'
                     result[field] += 1
         except (*_QUEUE_ERRORS, KeyError, TypeError):
             result.update(status='unavailable', reason='config_error')
@@ -1140,6 +1142,27 @@ def _selected_status(state, ctx, mode, *, reconcile=False, status_filter=None):
         result['count'] = (result.get(status_filter + '_count', 0)
                            if status_filter in (*VALID_STATUSES, 'skipped') else 0)
     return result
+
+
+def _pending_selected_entries(ctx):
+    from beyin_v3_selection import _queue_row
+    from beyin_v3_selection_publish import _publication_ref
+    from beyin_v3_selection_store import open_store, publication_key, read_publication
+
+    with closing(open_store(ctx, readonly=True)) as db, db:
+        db.execute('BEGIN')
+        signing_key = publication_key(db, ctx)
+        for item_id, envelope in _selected_entries(ctx):
+            if envelope is None:
+                yield 0, item_id
+            elif envelope['status'] == 'queued':
+                request_key = envelope['key']
+                row = _queue_row(db, request_key)
+                if row is not None and row['status'] in ('written', 'unchanged'):
+                    ref = _publication_ref(signing_key, 'queue', request_key)
+                    if read_publication(db, signing_key, ref) is None:
+                        continue
+                yield envelope['accepted_at'], item_id
 
 
 def _replay_selected_queue(ctx, mode):
@@ -1157,10 +1180,7 @@ def _replay_selected_queue(ctx, mode):
         with _locks(ctx, 'queue'):
             if reason := _queue_switch(ctx):
                 return _queue_result(reason)
-            pending = sorted((envelope['accepted_at'] if envelope else 0, item_id)
-                             for item_id, envelope in _selected_entries(ctx)
-                             if envelope is None or envelope['status'] == 'queued')
-            for _, item_id in pending:
+            for _, item_id in sorted(_pending_selected_entries(ctx)):
                 result = _run_selected_queue_item(ctx, item_id=item_id, prepare=False)
                 status, reason = result['status'], result['reason']
                 if status != 'unchanged':

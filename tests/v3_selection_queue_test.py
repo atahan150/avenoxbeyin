@@ -191,6 +191,66 @@ class SelectionQueueTest(SelectionCase):
             self.now += timedelta(hours=10)
             self.assertEqual(self.replay(request)['reason'], 'expired')
 
+    def test_bulk_replay_ignores_completed_items(self):
+        from beyin_v3_selection_store import pending_refs
+        from v3_selection_today_test import local_clock
+
+        closed = self.note('closed')
+        self.assertEqual(self.enqueue(closed)['status'], 'queued')
+        self.assertEqual(self.replay(closed)['status'], 'written')
+        self.sessions.observe(self.ctx, 'claude', 'SessionEnd', {
+            'session_id': self.native_id, 'cwd': str(self.project), 'hook_event_name': 'SessionEnd'})
+        self.native_id = 'active-conversation'
+        self.open_session()
+
+        edited = self.note('edited')
+        with local_clock('UTC-3'):
+            daily = self.envelope('preference_create', {'text': 'Use ceramic today'}, kind='today')
+            for request in (edited, daily):
+                self.assertEqual(self.enqueue(request)['status'], 'queued')
+                self.assertEqual(self.replay(request)['status'], 'written')
+        self.assertEqual(pending_refs(self.ctx), ())
+        previous = {path: path.read_bytes() for path in self.envelopes()}
+        changed = self.file('notes/edited.md', '---\nkind: note\n---\nOwner amendment.\n')
+        manual_bytes = changed.read_bytes()
+
+        self.now += timedelta(hours=11)
+        pending = self.note('still-pending')
+        self.assertEqual(self.enqueue(pending)['status'], 'queued')
+        result = self.policy.queue_cli(self.ctx, 'on', ['--replay'], None)
+        self.assertEqual(result, dict(status='succeeded', applied=1, replayed=1,
+                                      conflicts=0, skipped=0, failed=0))
+        self.assertEqual({path: path.read_bytes() for path in previous}, previous)
+        self.assertEqual(changed.read_bytes(), manual_bytes)
+        self.assertTrue((self.vault / pending['payload']['source']).is_file())
+        with patch.object(self.policy, 'cli_context', return_value=self.ctx):
+            status = self.mutation.status(self.state, vault=self.vault)
+        self.assertEqual((status['applied_count'], status['pending_count'], status['skipped_count']), (4, 0, 0))
+
+        for request, reason in ((closed, 'session_closed'), (daily, 'expired'), (edited, 'conflict')):
+            self.assertEqual(self.replay(request)['reason'], reason)
+
+    def test_bulk_replay_recovers_pending_receipt(self):
+        from beyin_v3_selection_store import pending_refs
+        from beyin_v3_sync import SyncEngine
+
+        source = self.file('notes/evidence.md', 'Synthetic evidence.\n')
+        request = self.envelope('receipt', {'event_id': 'bulk-recovery', 'result': 'Evidence reviewed',
+                                            'refs': [source.relative_to(self.vault).as_posix()]})
+        self.assertEqual(self.enqueue(request)['status'], 'queued')
+        self.interrupt(request, 'publication')
+        self.assertEqual(len(pending_refs(self.ctx)), 1)
+        receipt, = self.vault.glob('receipts/*.md')
+        previous = receipt.stat().st_ino, receipt.read_bytes()
+        with patch.object(self.publication, '_replace', side_effect=AssertionError):
+            result = self.policy.queue_cli(self.ctx, 'on', ['--replay'], None)
+        self.assertEqual(result, dict(status='succeeded', applied=1, replayed=1,
+                                      conflicts=0, skipped=0, failed=0))
+        self.assertEqual(pending_refs(self.ctx), ())
+        self.assertEqual((receipt.stat().st_ino, receipt.read_bytes()), previous)
+        with SyncEngine(self.vault, self.state).store._connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM selective_receipt_checkpoints').fetchone()[0], 1)
+
     def interrupt(self, request, point):
         runner = self.root / 'interrupt-queue.py'
         runner.write_text('''
