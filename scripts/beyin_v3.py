@@ -2462,6 +2462,15 @@ def main(argv=None, return_result=False, outside_check=True, *, force_read_only=
                 return 1
         if selection is not None:
             roots, command_args, json_count, invalid = selection.source_roots(args_list)
+            if (not force_read_only and not invalid and json_count <= 1
+                    and '--vault' not in roots and command_args[:1] == ['note-read']):
+                # The missing option is known without opening paths or parsing the note argument.
+                result = {'status': 'usage_error', 'error': 'NoteUsageError',
+                          'message': 'the following arguments are required: --vault'}
+                if return_result:
+                    return result, 64
+                print_error(result, sys.stdout)
+                return 64
             try:
                 vault = selection.safe_root(roots.get('--vault'))
                 raw_state = roots.get('--state')
