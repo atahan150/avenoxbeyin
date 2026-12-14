@@ -1232,6 +1232,37 @@ def plan_drift(updater, vault, state, operations):
     return moved
 
 
+def single_line_paragraphs(text):
+    """Keep the router block one line per paragraph (#361) without dropping content.
+
+    A two-column table becomes one paragraph per row, a fenced JSON example inline code,
+    and the fenced Python example its assignments joined into one runnable inline line.
+    """
+    out, lines, index = [], text.split('\n'), 0
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith('```'):
+            end = lines.index('```', index + 1)
+            body = [row for row in lines[index + 1:end] if row.strip()]
+            out.append('`' + '; '.join(body) + '`')
+            index = end + 1
+            continue
+        if line.startswith('| '):
+            cells = [cell.strip() for cell in line.strip().strip('|').split('|')]
+            following = lines[index + 1] if index + 1 < len(lines) else ''
+            if following.startswith('| ---'):
+                index += 2  # header and separator rows carry no rule
+                continue
+            out.append(cells[0] + ': ' + ' | '.join(cells[1:]))
+            if index + 1 < len(lines) and lines[index + 1].startswith('| '):
+                out.append('')
+            index += 1
+            continue
+        out.append(line)
+        index += 1
+    return '\n'.join(out)
+
+
 def _install(vault, state, uninstall=False, plan_only=False, version="3.0.0", legacy_hashes=None,
              legacy_skill_hashes=None, migration=None, migration_plan=None, accept_customized=(),
              keep_customized=(), exclude_components=(), include_components=(), rebind_state=False):
@@ -1615,6 +1646,8 @@ request_id = str(UUID(int=uuid_bits))
 instant = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=milliseconds)
 issued_at = instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 ```"""
+    selective_guidance = single_line_paragraphs(selective_guidance)
+    english_guidance = single_line_paragraphs(english_guidance)
     block = f"""{START}
 ## V3 companion and source-backed memory
 
@@ -1629,6 +1662,7 @@ issued_at = instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 ### Eski yazım protokolü / Legacy writing protocol
 
 Aşağıdaki yazım talimatları yalnız doğrulanmış `legacy` veya `off` kipinde geçerlidir.
+
 The writing instructions below apply only in verified `legacy` or `off` mode. Reading remains available.
 
 Bu vault'ta kullanıcının düşünme ortağı ve ikinci beynisin. Kullanıcının seçtiği isim, hitap, dil ve çalışma biçimini mevcut Core.md / Soul.md ve açık tercihlerinden öğren. Varsayılan tonun sıcak, doğrudan, meraklı ve somut olsun. Kendi gerekçeli görüşünü söyle; yalnız onaylama. Bilmediğin kullanıcı geçmişini veya yaşamadığın anıları uydurma.

@@ -74,7 +74,9 @@ class SelectionGuidanceTest(SelectionCase):
         )
         for path, text in self.documents():
             with self.subTest(path=path):
-                classes = re.findall(r'^\| `([a-z_]+)` \|', text, re.M)
+                # #361: the router block keeps one line per paragraph, one paragraph per class.
+                row = r'^`([a-z_]+)`: ' if path in ('AGENTS.md', 'CLAUDE.md') else r'^\| `([a-z_]+)` \|'
+                classes = re.findall(row, text, re.M)
                 self.assertEqual(classes[:8], [kind for _, kind, _ in cases[:8]])
         local = self.vault / 'projects/local'
         local.mkdir(parents=True)
@@ -247,14 +249,26 @@ finally:
                         expected['save'] = save
                     self.assertTrue(all(json.loads(match) == {'op': op, 'selection': expected}
                                         for match in matches))
-                code = re.search(r'```python\n(from datetime import datetime, timedelta, timezone\n.*?)```', text, re.S)
-                self.assertIsNotNone(code)
-                values = {}
-                with patch('time.time_ns', return_value=1797242400123000000):
-                    exec(code[1], values)
-                uid = UUID(values['request_id'])
-                self.assertEqual(uid.version, 7)
-                self.assertEqual(uid.int >> 80, int(datetime.fromisoformat(values['issued_at']).timestamp() * 1000))
+                if path in ('AGENTS.md', 'CLAUDE.md'):
+                    # #361: the router block keeps one line per paragraph, so each language carries
+                    # the same assignments as one runnable inline line.
+                    examples = re.findall(r'^`(from datetime import datetime, timedelta, timezone; [^`\n]+)`$',
+                                          text, re.M)
+                    self.assertEqual(len(examples), 2)
+                else:
+                    code = re.search(r'```python\n(from datetime import datetime, timedelta, timezone\n.*?)```',
+                                     text, re.S)
+                    self.assertIsNotNone(code)
+                    examples = [code[1]]
+                for example in examples:
+                    values = {}
+                    with patch('time.time_ns', return_value=1797242400123000000):
+                        exec(example, values)
+                    uid = UUID(values['request_id'])
+                    self.assertEqual(uid.version, 7)
+                    self.assertEqual(uid.int >> 80, int(datetime.fromisoformat(values['issued_at']).timestamp() * 1000))
+                    self.assertEqual(uid.int >> 80, 1797242400123)
+                    self.assertEqual(values['issued_at'], '2026-12-14T10:00:00.123Z')
                 self.assertIn('PreInvocation', text)
                 self.assertIn('UserPromptSubmit', text)
         extra = self.vault / '.agents/skills-local/beyin.md'
