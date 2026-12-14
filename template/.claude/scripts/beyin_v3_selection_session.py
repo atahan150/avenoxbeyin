@@ -266,22 +266,27 @@ def _blocked(ctx, view, key, *, missing):
             return False
     # Recheck the marker's attribution under the publication lock. A cleanup
     # after observation does not undo the opt-out that the marker proved.
-    with notes.vault_locked(ctx.vault, timeout=0.15):
-        if inspect_state(ctx) != view:
-            raise ValueError
-        with _store(ctx, view) as connection:
-            if _has_block(connection, key):
-                return True
-            row = _row(connection, key)
-            if row is None:
+    try:
+        with notes.vault_locked(ctx.vault, timeout=0.15):
+            if inspect_state(ctx) != view:
                 raise _Unverified
-            digests = _record(connection, key, row)['digests']
-            if _SHORT.fullmatch(marker):
-                if _matching_digest(connection, view, key[1], marker, True) != key[2]:
+            with _store(ctx, view) as connection:
+                if _has_block(connection, key):
+                    return True
+                row = _row(connection, key)
+                if row is None:
                     raise _Unverified
-            elif marker not in digests:
-                raise _Unverified
-        _write_block(ctx, view, key)
+                digests = _record(connection, key, row)['digests']
+                if _SHORT.fullmatch(marker):
+                    if _matching_digest(connection, view, key[1], marker, True) != key[2]:
+                        raise _Unverified
+                elif marker not in digests:
+                    raise _Unverified
+            _write_block(ctx, view, key)
+    except _Unverified:
+        raise
+    except _ERRORS:
+        pass  # A failed migration does not undo the opt-out already observed for this event.
     return True
 
 
@@ -411,20 +416,24 @@ def event_opt_out(ctx, harness, native, payload, *, known_root=False):
     return block_session(ctx, harness, raw, native_event=(native, payload, known_root))
 
 
-def event_blocked(ctx, harness, payload):
-    """Check opt-outs for an original event, including closed or old-generation sessions."""
+def event_access(ctx, harness, payload):
+    """Choose normal, blocked or read-only handling for an original hook event."""
     view = inspect_state(ctx)
     if view['mode'] == 'legacy':
-        return False
-    if view['mode'] == 'config_error':
-        return True
+        return 'normal'
+    restricted = view['mode'] != 'off'
     raw = _event_identity(harness, payload)
-    if raw is None:
-        return view['mode'] == 'on'
+    if raw is None or not view.get('vault_id'):
+        return 'read_only' if restricted else 'normal'
     try:
-        return _blocked(ctx, view, (view['vault_id'], harness, _hash(raw)), missing=view['mode'] == 'on')
+        blocked_event = _blocked(ctx, view, (view['vault_id'], harness, _hash(raw)), missing=None)
     except _ERRORS:
-        return True
+        return 'read_only'
+    if blocked_event:
+        return 'blocked'
+    if view['mode'] == 'config_error' or (blocked_event is None and restricted):
+        return 'read_only'
+    return 'normal'
 
 
 def block_session(ctx, harness, session, *, native_event=None) -> dict:

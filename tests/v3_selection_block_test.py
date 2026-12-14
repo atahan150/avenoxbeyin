@@ -41,9 +41,9 @@ class SelectionBlockTest(SelectionCase):
             self.fail('Missing selective session opt-out interface: ' + name)
         return function
 
-    def settings(self, *, auto_sync=False):
+    def settings(self, *, auto_sync=False, context_mode='off'):
         (self.vault / '.beyin-preferences.json').write_text(
-            json.dumps({'auto_sync': auto_sync, 'context_mode': 'off'}), encoding='utf-8')
+            json.dumps({'auto_sync': auto_sync, 'context_mode': context_mode}), encoding='utf-8')
 
     def install_hooks(self):
         result = install(self.vault, self.state, self.env)
@@ -319,6 +319,119 @@ class SelectionBlockTest(SelectionCase):
         self.assertFalse(renewed['selection']['can_write'])
         self.event('antigravity', 'bridge', 'Stop', raw, self.outside, fullyIdle=True)
         self.assertEqual(sorted(queue.glob('*.json')), before)
+
+    def test_read_only_context_survives_unverified_write_access(self):
+        self.install_hooks()
+        self.settings(auto_sync=True, context_mode='turn')
+        self.env['BEYIN_V3_NO_RECEIPT_REMINDER'] = '0'
+        companion = importlib.import_module('beyin_v3_companion')
+        source = companion.directory(self.vault) / 'Core.md'
+        source.write_text('# Core\n\nSynthetic basalt observatory directory.\n', encoding='utf-8')
+        engine = importlib.import_module('beyin_v3_sync').SyncEngine(self.vault, self.state)
+        engine.sync(index_only=True)
+        config = self.state / 'selective/config.json'
+        good_config = config.read_bytes()
+        options = {
+            ('claude', 'local'): ('SessionStart', {'source': 'compact'}),
+            ('codex', 'local'): ('UserPromptSubmit', {}),
+            ('antigravity', 'local'): ('PreInvocation', {'invocationNum': 0}),
+            ('claude', 'bridge'): ('SessionStart', {'source': 'compact'}),
+            ('codex', 'bridge'): ('SessionStart', {'source': 'compact'}),
+            ('antigravity', 'bridge'): ('PreInvocation', {'invocationNum': 0}),
+        }
+        self.start(self.sessions, 'verified-opt-out', self.vault)
+        self.assertEqual(self.require('block_session')(self.ctx, 'claude', 'verified-opt-out')['status'], 'written')
+        self.markers.mkdir(exist_ok=True)
+        queue = self.state / 'hook-queue'
+        queue.mkdir(exist_ok=True)
+        pending = queue / 'queued-before-read-only.json'
+        pending.write_text('{}', encoding='utf-8')
+        for condition in ('config-error', 'broken-session-store', 'unseen-continuation'):
+            if condition == 'config-error':
+                config.write_text('{}', encoding='utf-8')
+                opted_out = self.event('claude', 'local', 'SessionStart', 'verified-opt-out',
+                                       self.vault, source='compact')
+                self.assertNotIn('hookSpecificOutput', opted_out)
+            elif condition == 'broken-session-store':
+                config.write_bytes(good_config)
+                self.db.write_bytes(b'not a session database')
+            else:
+                self.db.unlink()
+            for (harness, route), (event, fields) in options.items():
+                with self.subTest(condition=condition, harness=harness, route=route):
+                    root = self.vault if route == 'local' else self.outside
+                    raw = f'read-only-{condition}-{harness}-{route}'
+                    reply = self.event(harness, route, event, raw, root,
+                                       prompt='basalt observatory directory', **fields)
+                    self.assertFalse(reply.get('selection', {}).get('can_write', False))
+                    delivered = json.dumps(reply)
+                    if route == 'bridge':
+                        self.assertIn('Beyin bridge active', delivered)
+                        self.assertNotIn('note-create', delivered)
+                        self.assertNotIn('Receipt session', delivered)
+                    else:
+                        self.assertIn('Synthetic basalt observatory directory', delivered)
+                    target = source if route == 'local' else root / 'external-synthetic.md'
+                    if harness == 'antigravity':
+                        edit = {'toolCall': {'name': 'write_file', 'args': {'Path': str(target)}}}
+                    else:
+                        edit = {'tool_name': 'Write', 'tool_input': {'file_path': str(target)}}
+                    self.event(harness, route, 'PostToolUse', raw, root, **edit)
+                    stop = self.event(harness, route, 'Stop', raw, root, fullyIdle=True)
+                    self.assertEqual(stop, {'decision': 'stop'} if harness == 'antigravity' else {})
+                    self.assertEqual(list(queue.iterdir()), [pending])
+                    self.assertEqual(list(self.markers.iterdir()), [])
+                    self.assertFalse((self.state / 'antigravity-sessions').exists())
+
+    def test_degraded_indexing_keeps_queued_events_and_sources(self):
+        self.install_hooks()
+        self.settings(auto_sync=True, context_mode='turn')
+        self.env.pop('BEYIN_V3_NO_SPAWN')
+        companion = importlib.import_module('beyin_v3_companion')
+        source = companion.directory(self.vault) / 'Core.md'
+        source.write_text('# Core\n\nSynthetic new marble index entry.\n', encoding='utf-8')
+        other_sources = {file: file.read_bytes() for file in self.vault.rglob('*.md') if file != source}
+        prior = self.state / 'hook-queue/queued-before-index-only.json'
+        prior.parent.mkdir(exist_ok=True)
+        payload = json.dumps({'event': 'SessionStart', 'harness': 'claude', 'session': '0' * 24, 'at': 1})
+        prior.write_text(payload, encoding='utf-8')
+        (self.state / 'selective/config.json').write_text('{}', encoding='utf-8')
+        reply = self.event('claude', 'local', 'SessionStart', 'degraded-refresh', self.vault, source='compact')
+        self.assertIn('Synthetic new marble index entry', json.dumps(reply))
+        source.write_text('# Core\n\nSynthetic refreshed copper index entry.\n', encoding='utf-8')
+        reply = self.event('codex', 'bridge', 'SessionStart', 'degraded-bridge-refresh', self.outside, source='compact')
+        self.assertIn('Beyin bridge active', json.dumps(reply))
+        store = importlib.import_module('beyin_v3').MemoryStore(self.state, self.vault, read_only=True)
+        indexed = store.source_snapshot([source.name],
+                                        source_directory=source.parent.relative_to(self.vault).as_posix(),
+                                        budget_chars=2000)
+        self.assertIn('Synthetic refreshed copper index entry', json.dumps(indexed))
+        self.assertEqual(prior.read_text(encoding='utf-8'), payload)
+        self.assertEqual(list(prior.parent.iterdir()), [prior])
+        self.assertFalse((self.state / 'hook-done').exists())
+        self.assertEqual({file: file.read_bytes() for file in self.vault.rglob('*.md') if file != source},
+                         other_sources)
+        self.assertEqual(source.read_text(encoding='utf-8'), '# Core\n\nSynthetic refreshed copper index entry.\n')
+
+    def test_proven_legacy_opt_out_stays_quiet_during_ledger_write_refusal(self):
+        self.install_hooks()
+        self.settings(auto_sync=True, context_mode='turn')
+        companion = importlib.import_module('beyin_v3_companion')
+        source = companion.directory(self.vault) / 'Core.md'
+        source.write_text('# Core\n\nSynthetic violet observatory.\n', encoding='utf-8')
+        importlib.import_module('beyin_v3_sync').SyncEngine(self.vault, self.state).sync(index_only=True)
+        raw = 'blocked-with-legacy-marker'
+        self.start(self.sessions, raw, self.vault)
+        self.markers.mkdir(exist_ok=True)
+        marker = self.markers / (digest(raw) + '.optout')
+        marker.touch()
+        with closing(sqlite3.connect(self.db)) as lock, lock:
+            lock.execute('BEGIN IMMEDIATE')
+            reply = self.event('claude', 'local', 'SessionStart', raw, self.vault, source='resume')
+        self.assertFalse(reply['selection']['can_write'])
+        self.assertNotIn('hookSpecificOutput', reply)
+        self.assertFalse((self.state / 'hook-queue').exists())
+        self.assertTrue(marker.is_file())
 
     def test_legacy_ledger_upgrade_and_root_proof(self):
         raw = 'old-ledger-conversation'

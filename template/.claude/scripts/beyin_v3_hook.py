@@ -1502,7 +1502,7 @@ def _antigravity_nonhuman_start(payload):
             and payload.get('lastUserInput') == '')
 
 
-def _antigravity_turn_event(marker, last_input, latest_checkpoint=None):
+def _antigravity_turn_event(marker, last_input, latest_checkpoint=None, *, read_only=False):
     """The (event, compacted) for the first PreInvocation of a human turn (#903).
 
     Antigravity counts invocationNum per turn, so it is 0 again for every user message, while
@@ -1520,10 +1520,11 @@ def _antigravity_turn_event(marker, last_input, latest_checkpoint=None):
         record = {'at': time.time()}
         if cp is not None:
             record['checkpoint_step'] = cp
-        try:
-            atomic(marker, record)
-        except OSError:
-            pass
+        if not read_only:
+            try:
+                atomic(marker, record)
+            except OSError:
+                pass
         return 'SessionStart', cp is not None
     except (OSError, ValueError):
         return 'UserPromptSubmit', False
@@ -1534,13 +1535,14 @@ def _antigravity_turn_event(marker, last_input, latest_checkpoint=None):
     compacted = cp is not None and (saved_cp is None or cp > saved_cp)
     if compacted:
         record = {'at': data.get('at', time.time()), 'checkpoint_step': cp}
-        try:
-            atomic(marker, record)
-        except OSError:
-            pass
+        if not read_only:
+            try:
+                atomic(marker, record)
+            except OSError:
+                pass
         return 'UserPromptSubmit', True
     pending = data.get('pending')
-    digest = _antigravity_prompt_digest(marker.parent, last_input) if isinstance(pending, str) else None
+    digest = _antigravity_prompt_digest(marker.parent, last_input) if not read_only and isinstance(pending, str) else None
     import hmac
     if digest is not None and hmac.compare_digest(pending.encode('utf-8', 'replace'), digest.encode('ascii')):
         record = {'at': data.get('at', time.time())}
@@ -1552,6 +1554,117 @@ def _antigravity_turn_event(marker, last_input, latest_checkpoint=None):
             pass
         return None, False
     return 'UserPromptSubmit', False
+
+
+def _launch_sync_worker(vault, state, harness, *, maintenance=False, index_only=False):
+    command = [sys.executable, str(Path(__file__).resolve()), "--vault", str(vault),
+               "--state", str(state), "--harness", harness, "--worker"]
+    if maintenance:
+        command.append("--maintenance")
+    if index_only:
+        command.append("--index-only")
+    options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+               "stderr": subprocess.DEVNULL, "close_fds": True}
+    if os.name == "nt":
+        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    else:
+        options["start_new_session"] = True
+    return subprocess.Popen(command, **options)
+
+
+def refresh_read_index(vault, state, harness, event, settings, *, wait):
+    """Use the normal automatic check interval without starting queue processing."""
+    import sqlite3
+    from beyin_v3_preferences import claim_check
+    if os.environ.get("BEYIN_V3_NO_SPAWN") == "1":
+        return
+    try:
+        if claim_check(state, settings, event):
+            process = _launch_sync_worker(vault, state, harness, index_only=True)
+            if wait:
+                process.wait(timeout=SYNC_WAIT)
+    except (OSError, sqlite3.Error, subprocess.TimeoutExpired):
+        pass  # A previous committed index remains readable while the refresh is unavailable.
+
+
+def _read_only_reply(vault, state, harness, native, payload, started):
+    """Deliver source-backed context without the lifecycle recording and reminder paths."""
+    import sqlite3
+    from beyin_v3_preferences import read
+    event, compacted = native, False
+    query = prompt_text(payload)
+    raw = payload.get('session_id')
+    native_start = harness == 'antigravity' and native == 'SessionStart'
+    if harness == 'antigravity':
+        raw = payload.get('conversationId')
+        if native_start:
+            if _antigravity_nonhuman_start(payload):
+                return quiet(harness, native)
+            query = ''
+        elif native == 'PreInvocation':
+            if (type(payload.get('invocationNum')) is not int or payload['invocationNum'] != 0
+                    or _antigravity_nonhuman_turn(payload, native)):
+                return quiet(harness, native)
+            text = payload.get('lastUserInput')
+            query = text if isinstance(text, str) else ''
+            marker = antigravity_session_marker(state, raw) if isinstance(raw, str) and raw else None
+            if marker is None:
+                event = 'SessionStart'
+            else:
+                checkpoint = antigravity_latest_checkpoint(payload.get('transcriptPath'))
+                event, compacted = _antigravity_turn_event(marker, query, checkpoint, read_only=True)
+        elif native == 'Stop' and (payload.get('fullyIdle') is not True or antigravity_abnormal_stop(payload)
+                                   or _antigravity_nonhuman_turn(payload, native)):
+            return quiet(harness, native)
+    if event not in EVENTS or (event == 'UserPromptSubmit' and is_synthetic_prompt(dict(payload, prompt=query))):
+        return quiet(harness, native)
+    try:
+        settings = read(vault)
+        if not settings['auto_sync']:
+            return quiet(harness, native)
+        inject = (event in ('SessionStart', 'UserPromptSubmit')
+                  and (settings['context_mode'] == 'turn'
+                       or settings['context_mode'] == 'session' and (event == 'SessionStart' or compacted)))
+        refresh_read_index(vault, state, harness, event, settings, wait=inject)
+        if not inject:
+            return quiet(harness, native)
+
+        from beyin_v3 import MemoryStore, render_context
+        from beyin_v3_companion import (context as companion_context, client_budget, client_rebudget,
+                                        fit_client, fit_opening_overflow, opening_budget, relevant)
+        from beyin_v3_bridge import working_directory
+        from beyin_v3_projects import resolve_active_project, trusted_project
+        store = MemoryStore(state, vault, read_only=True,
+                            busy_timeout=max(0.1, HOOK_BUDGET - 1.0 - (time.monotonic() - started)))
+        project = payload.get('project')
+        project = project if isinstance(project, str) and project.strip() else None
+        timed_read = {'now': datetime.now(timezone.utc), 'timed_project': trusted_project(vault, payload, harness)}
+        heading = 'V3 read-only context. Recording is unavailable for this session.\n'
+        if event == 'SessionStart' or relevant(query):
+            limit = client_budget(harness, opening_budget(state, settings['context_chars']))
+            rules_project = project or resolve_active_project(vault, working_directory(payload, harness))
+            session = hashlib.sha256(str(raw or 'unknown').encode()).hexdigest()[:24]
+
+            def opening(budget):
+                return companion_context(store, budget, session, harness, query, warning=heading, project=project,
+                                         rules_project=rules_project, ambient_snapshot=not native_start, **timed_read)
+
+            text = opening(limit)
+            smaller = client_rebudget(harness, limit, text)
+            if smaller is not None and smaller < limit:
+                text = opening(smaller)
+                if client_rebudget(harness, smaller, text) is not None:
+                    text = fit_opening_overflow(harness, text, limit)
+        else:
+            limit = client_budget(harness, settings['context_chars'])
+            context = store.context_for(harness, query, project=project, budget_chars=limit, strict=True, **timed_read)
+            text, _ = render_context(context, limit, prefix=heading)
+            smaller = client_rebudget(harness, limit, text)
+            if smaller is not None and smaller < limit:
+                text, _ = render_context(context, smaller, prefix=heading)
+        return json.dumps(output_context(harness, event, fit_client(harness, text))) if text else quiet(harness, native)
+    except (OSError, ValueError, sqlite3.Error):
+        return quiet(harness, native)
 
 
 def main(*, grant_origin=None):
@@ -1566,6 +1679,7 @@ def main(*, grant_origin=None):
     parser.add_argument("--worker", action="store_true")
     parser.add_argument("--drain-queue", action="store_true")
     parser.add_argument("--maintenance", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--index-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--metadata-only", action="store_true", help="Queue lifecycle metadata without injecting vault context")
     args = parser.parse_args()
     vault = args.vault.resolve()
@@ -1629,6 +1743,14 @@ def main(*, grant_origin=None):
         raise ValueError("Runtime state must be outside vault")
     os.umask(0o077)
     from beyin_v3_preferences import read, claim_check, SKIP_REFUSED
+    if args.index_only:
+        try:
+            if args.worker and read(vault)['auto_sync']:
+                from beyin_v3_sync import SyncEngine
+                SyncEngine(vault, state).sync(index_only=True)
+        except Exception:
+            raise SystemExit(1) from None  # Leave the previous index available without a hook error record.
+        return
     if args.worker or args.drain_queue:
         if args.worker and not read(vault)['auto_sync']:
             print(json.dumps({'processed': 0, 'failed': 0, 'paused': True}))
@@ -1642,6 +1764,7 @@ def main(*, grant_origin=None):
     sync_note = ''  # set when a client refuses the state write or the sync worker spawn
     selection = None
     selection_result = None
+    access = 'normal'
 
     def emit(response):
         if selection_result is not None and selection_result['status'] == 'error':
@@ -1662,7 +1785,7 @@ def main(*, grant_origin=None):
         if (not args.metadata_only and args.harness in ('claude', 'codex', 'antigravity')
                 and (native in EVENTS or native == 'PreInvocation') and payload.get('no_memory') is not True
                 and not os.environ.get('BEYIN_V3_INTERNAL') and os.environ.get('BEYIN_V3_SKIP') != '1'):
-            from beyin_v3_selection_session import event_blocked, event_opt_out, observe
+            from beyin_v3_selection_session import event_access, event_opt_out, observe
             from beyin_v3_selection_state import Context
             ctx = Context(vault, state, lambda: datetime.now(timezone.utc))
             selection_result = event_opt_out(ctx, args.harness, native, payload)
@@ -1671,8 +1794,14 @@ def main(*, grant_origin=None):
                 return
             if native in ('SessionStart', 'SessionEnd', 'PreCompact', 'Stop'):
                 selection = observe(ctx, args.harness, native, payload)
-            if selection_result is not None or event_blocked(ctx, args.harness, payload):
+            access = 'blocked' if selection_result is not None else event_access(ctx, args.harness, payload)
+            if access != 'normal' and selection is not None:
+                selection['can_write'] = False
+            if access == 'blocked':
                 emit(quiet(args.harness, native))
+                return
+            if access == 'read_only':
+                emit(_read_only_reply(vault, state, args.harness, native, payload, started))
                 return
         if args.harness == "hermes":
             # Hermes plugin hooks: pre_llm_call (first turn -> SessionStart, later ->
@@ -1871,16 +2000,6 @@ def main(*, grant_origin=None):
             # The queued checkpoint is metadata; the turn's context is not. The vault stays readable
             # under the same sandbox, so only the write is lost here.
             sync_note = STATE_WRITE_REFUSED_NOTE
-        command = [sys.executable, str(Path(__file__).resolve()), "--vault", str(vault),
-                   "--state", str(state), "--harness", args.harness, "--worker"]
-        if event not in ("SessionStart", "UserPromptSubmit"):
-            command.append("--maintenance")  # no hook waits for this worker
-        options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
-                   "stderr": subprocess.DEVNULL, "close_fds": True}
-        if os.name == "nt":
-            options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-        else:
-            options["start_new_session"] = True
         disabled = os.environ.get("BEYIN_V3_NO_SPAWN") == "1"
         cadence_skip = []
         # A refused queue write also prevents claiming the cadence database.
@@ -1892,7 +2011,8 @@ def main(*, grant_origin=None):
         process = None
         if due:
             try:
-                process = subprocess.Popen(command, **options)
+                process = _launch_sync_worker(vault, state, args.harness,
+                                              maintenance=event not in ('SessionStart', 'UserPromptSubmit'))
             except OSError as exc:
                 if not permission_refused(exc):
                     raise
@@ -2434,6 +2554,9 @@ def main(*, grant_origin=None):
         else:
             print(json.dumps(reminder) if reminder else (json.dumps(output_context(args.harness, event, notice)) if notice else quiet(args.harness, event)))
     except Exception as exc:
+        if access == 'read_only':
+            emit(quiet(args.harness, locals().get("event") or args.event))
+            return
         if (locals().get("pending") is True or locals().get("deferred") is True) and type(exc).__module__ == "sqlite3":
             # The previous index stayed locked past the hook budget: the
             # worker is not failing, so keep the pending/deferred notice and record no hook error.

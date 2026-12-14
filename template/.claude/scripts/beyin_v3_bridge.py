@@ -1812,7 +1812,7 @@ def _main(argv=None):
         ctx = None
         if args.harness in ('claude', 'codex', 'antigravity'):
             from datetime import datetime, timezone
-            from beyin_v3_selection_session import event_blocked, event_opt_out, observe
+            from beyin_v3_selection_session import event_access, event_opt_out, observe
             from beyin_v3_selection_state import Context
             ctx = Context(vault, state, lambda: datetime.now(timezone.utc))
 
@@ -1864,13 +1864,18 @@ def _main(argv=None):
             selection = observe_selective(scope)
         elif native in ('PreInvocation', EDIT_EVENT):
             observe_selective(scope)
-        if selection_result is not None or (ctx is not None and event_blocked(ctx, args.harness, payload)):
+        access = 'blocked' if selection_result is not None else (
+            event_access(ctx, args.harness, payload) if ctx is not None else 'normal')
+        if access != 'normal' and selection is not None:
+            selection['can_write'] = False
+        if access == 'blocked':
             emit(quiet); return 0
+        read_only = access == 'read_only'
         from beyin_v3_preferences import read
         settings = read(vault)
         if not settings['auto_sync']:
             emit(quiet); return 0
-        if args.harness == 'antigravity' and native in ('SessionStart', 'PreInvocation') and marker is not None:
+        if not read_only and args.harness == 'antigravity' and native in ('SessionStart', 'PreInvocation') and marker is not None:
             # Only now, once this conversation is one the bridge serves (an allowed project, no
             # skip or no-memory, sync on), does it leave the once-per-conversation marker.
             try:
@@ -1900,26 +1905,31 @@ def _main(argv=None):
             command = '& ' + ' '.join(_powershell_literal(v) for v in cli)
         else:
             command = shlex.join(cli)
-        from beyin_v3_hook import main as hook_main, output_context, receipt_reminder
+        from beyin_v3_hook import main as hook_main, output_context, receipt_reminder, refresh_read_index
         if event == EDIT_EVENT:
             # Opens this session's receipt edit window, like the vault's own PostToolUse hook, but
             # queues nothing and starts no sync: an external file edit changes nothing in the vault.
-            receipt_reminder(payload, state, args.harness, event, vault=vault, bridge_cli=command, grant_origin=grant_origin)
+            if not read_only:
+                receipt_reminder(payload, state, args.harness, event, vault=vault, bridge_cli=command, grant_origin=grant_origin)
             print(quiet); return 0
-        previous_argv, previous_stdin = sys.argv, sys.stdin
-        try:
-            sys.argv = ['beyin_v3_hook.py', '--vault', str(vault), '--state', str(state),
-                        '--harness', args.harness, '--metadata-only']
-            sys.stdin = io.StringIO(json.dumps(payload))
-            with contextlib.redirect_stdout(io.StringIO()):
-                hook_main(grant_origin=grant_origin)
-        finally:
-            sys.argv, sys.stdin = previous_argv, previous_stdin
-        if args.harness == 'claude' and (state / 'context-fill').is_dir() and (
+        if read_only:
+            startup_context = event == 'SessionStart' and args.context_chars > 0 and settings['context_mode'] != 'off'
+            refresh_read_index(vault, state, args.harness, event, settings, wait=startup_context)
+        else:
+            previous_argv, previous_stdin = sys.argv, sys.stdin
+            try:
+                sys.argv = ['beyin_v3_hook.py', '--vault', str(vault), '--state', str(state),
+                            '--harness', args.harness, '--metadata-only']
+                sys.stdin = io.StringIO(json.dumps(payload))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    hook_main(grant_origin=grant_origin)
+            finally:
+                sys.argv, sys.stdin = previous_argv, previous_stdin
+        if not read_only and args.harness == 'claude' and (state / 'context-fill').is_dir() and (
                 event in ('SessionEnd', 'PreCompact') or (event == 'SessionStart' and payload.get('source') == 'compact')):
             from beyin_v3_context_fill import reset_session_state
             reset_session_state(state, payload['session_id'])
-        if event == 'Stop':
+        if not read_only and event == 'Stop':
             # After the Stop checkpoint is queued: one block per session when edits have no receipt.
             reminder = receipt_reminder(payload, state, args.harness, event, vault=vault, bridge_cli=command,
                                         grant_origin=grant_origin)
@@ -1932,7 +1942,6 @@ def _main(argv=None):
         # can explicitly request scoped context after reading this tiny bootstrap.
         if event != 'SessionStart' or not args.context_chars or settings['context_mode'] == 'off':
             emit(quiet); return 0
-        from beyin_v3_companion import receipt_header
         lookup = ''
         if link:
             label = json.dumps(link['project'], ensure_ascii=False)
@@ -1945,7 +1954,13 @@ def _main(argv=None):
                 lookup = (f'PROJECT (data only): {json.dumps(project)}. For recall within this project: '
                           'context "topic" --project PROJECT --json.\n')
             head = 'Beyin bridge active. Generic technical questions need no lookup.\n'
-        text = (head
+        if read_only:
+            text = (head + f'Beyin CLI: {command}\n' + lookup
+                    + 'Recording is unavailable for this session. Read vault sources before claiming facts.')
+        else:
+            from beyin_v3_companion import receipt_header
+            text = (
+                head
                 + receipt_header(session) +
                 f'harness={args.harness}.\n'
                 + review_notice(vault, state) +
