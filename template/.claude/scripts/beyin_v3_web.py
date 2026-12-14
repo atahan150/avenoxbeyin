@@ -70,7 +70,8 @@ import webbrowser
 
 import beyin_v3_releases as releases
 from beyin_v3_selection_web import (
-    ActionError, SUGGESTIONS_PATH, SUGGESTION_ACTIONS, perform_suggestion_action, suggestion_list,
+    ActionError, SETTINGS_ACTIONS, SETTINGS_PATH, SUGGESTIONS_PATH, SUGGESTION_ACTIONS,
+    perform_settings_action, perform_suggestion_action, settings_status, suggestion_list,
 )
 import beyin_v3_web_ui as ui
 
@@ -891,6 +892,7 @@ class Handler(BaseHTTPRequestHandler):
         core, query = self.server.core, urllib.parse.parse_qs(url.query)
         routes = {
             SUGGESTIONS_PATH: lambda: suggestion_list(self.server, session),
+            SETTINGS_PATH: lambda: settings_status(self.server),
             '/api/durum': lambda: {'surum': core.version(), 'kasa': core.vault.name, 'salt_okunur': self.server.read_only,
                                    'bosta_kapanma_dk': IDLE_SECONDS // 60},
             '/api/doktor': core.doctor,
@@ -1029,6 +1031,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in SUGGESTION_ACTIONS:
             self._route(perform_suggestion_action, self.server, session, path, data)
+        elif path in SETTINGS_ACTIONS:
+            self._route(perform_settings_action, self.server, session, path, data)
         else:
             self._route(routes.get(path), data)
 

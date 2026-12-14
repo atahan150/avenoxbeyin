@@ -4,12 +4,20 @@ from dataclasses import dataclass
 import secrets
 import time
 
-from beyin_v3_selection_state import _hex, _root
+from beyin_v3_selection_scope import (
+    _inspect_bindings, change_binding, inspect_bindings, preview_binding, recovery_bindings,
+)
+from beyin_v3_selection_state import _digest, _encode, _hex, _root, inspect_state, set_mode
 
 
 ACTION_SECONDS = 300
 MAX_ACTIONS = 8192
 SUGGESTIONS_PATH = '/api/oneriler'
+SETTINGS_PATH = '/api/secici/durum'
+_SETTINGS_FIELDS = {'mod': {'mode'}, 'kurtar': {'mode'},
+                    'bagla': {'root', 'folder'}, 'ayir': {'id', 'generation'}}
+SETTINGS_ACTIONS = {f'/api/secici/{action}': action for action in _SETTINGS_FIELDS}
+_BINDING_ACTIONS = {'bagla': 'bind', 'ayir': 'unbind'}
 SUGGESTION_ACTIONS = {f'{SUGGESTIONS_PATH}/{action}': action for action in ('duzenle', 'reddet', 'onayla')}
 
 
@@ -145,4 +153,117 @@ def perform_suggestion_action(server, session, path, data):
         return {'suggestion': _render_suggestion(server, session, review)}
     if result['status'] not in ('written', 'unchanged', 'partial', 'rejected'):
         raise ActionError(result['reason'])
+    return result
+
+
+def _public_binding(row):
+    return {key: row[key] for key in ('id', 'generation', 'root', 'folder')}
+
+
+def _public_settings(snapshot):
+    return {'view': _digest(_encode(snapshot)), 'mode': snapshot['mode'],
+            'generation': snapshot['generation'], 'config_readable': snapshot['config']['readable'],
+            'marker_readable': snapshot['marker']['readable'],
+            'bindings_generation': snapshot['bindings_generation'],
+            'bindings': [_public_binding(row) for row in snapshot['bindings']]}
+
+
+def settings_status(server):
+    from beyin_v3_selection import cli_context
+
+    ctx = cli_context(server.core.vault, server.core.state)
+    return _public_settings(inspect_bindings(ctx, verify_store=True))
+
+
+def _prepare_settings(ctx, action, data):
+    fields = _SETTINGS_FIELDS[action]
+    if data.keys() != fields | {'view'} or not _hex(data['view'], 64):
+        return {'reason': 'invalid_request'}
+    state = inspect_state(ctx, verify_store=True)
+    snapshot = _inspect_bindings(ctx, state)
+    display = _public_settings(snapshot)
+    if display['view'] != data['view']:
+        return {'reason': 'conflict'}
+    values = {key: data[key] for key in fields}
+    grant = {'state': state, 'snapshot': snapshot, 'values': values}
+    if action in _BINDING_ACTIONS:
+        if state['mode'] not in ('on', 'off') or snapshot['bindings_generation'] is None:
+            return {'reason': 'config_error'}
+        binding = preview_binding(ctx, snapshot, _BINDING_ACTIONS[action], values)
+        if 'code' in binding:
+            return binding
+        grant['binding'] = binding
+        result = (_public_binding(binding) if action == 'ayir' else
+                  {key: binding[key] for key in ('root', 'folder')})
+    else:
+        mode = values['mode']
+        if mode not in ('on', 'off'):
+            return {'reason': 'invalid_request'}
+        if action == 'kurtar':
+            if state['mode'] != 'config_error':
+                return {'reason': 'conflict'}
+            if not state['vault_id']:
+                return {'reason': 'config_error'}
+            grant['kept'] = recovery_bindings(ctx, snapshot)
+            result = {'mode': mode, 'bindings': [_public_binding(row) for row in grant['kept']]}
+        else:
+            if state['mode'] == 'config_error' or (state['mode'] != 'legacy'
+                                                  and snapshot['bindings_generation'] is None):
+                return {'reason': 'config_error'}
+            if state['mode'] == 'legacy' and mode != 'on':
+                return {'reason': 'conflict'}
+            result = {'mode': mode}
+    return {'view': display, 'result': result, 'grant': grant}
+
+
+def settings_action(ctx, action: str, data: dict, *, shown=None) -> dict:
+    """Prepare an owner change, or apply the server-held preview under the vault lock."""
+    if action not in _SETTINGS_FIELDS or not isinstance(data, dict):
+        return {'reason': 'invalid_request'}
+    if shown is None:
+        return _prepare_settings(ctx, action, data)
+    if data.keys() != {'token'}:
+        return {'reason': 'invalid_request'}
+
+    def check(snapshot, kept):
+        if snapshot != shown['snapshot'] or kept != shown.get('kept'):
+            return {'code': 409, 'reason': 'conflict'}
+        shown['authorize']()
+        return None
+
+    if action in _BINDING_ACTIONS:
+        updated = change_binding(ctx, shown['snapshot'], _BINDING_ACTIONS[action], shown['values'],
+                                 shown=shown['binding'], authorize=shown['authorize'])
+    else:
+        # Reject already stale confirmations before the lock can create local state.
+        if inspect_bindings(ctx, verify_store=True) != shown['snapshot']:
+            return {'code': 409, 'reason': 'conflict'}
+        updated = set_mode(ctx, shown['state'], shown['values']['mode'],
+                           recover=action == 'kurtar', check=check)
+    if 'code' in updated:
+        return updated
+    return _public_settings(inspect_bindings(ctx, verify_store=True))
+
+
+def perform_settings_action(server, session, path, data):
+    from beyin_v3_selection import cli_context
+
+    action = SETTINGS_ACTIONS[path]
+    ctx = cli_context(server.core.vault, server.core.state)
+
+    def authorize():
+        with server.session_lock:
+            _session(server, session, time.monotonic())
+
+    if data.keys() == {'token'}:
+        shown = consume(server, session, path, data['token'])
+        shown['authorize'] = authorize
+        result = settings_action(ctx, action, data, shown=shown)
+    else:
+        authorize()
+        result = settings_action(ctx, action, data)
+    if 'reason' in result:
+        raise ActionError(result['reason'])
+    if 'grant' in result:
+        result['token'] = issue(server, session, path, result.pop('grant'))
     return result

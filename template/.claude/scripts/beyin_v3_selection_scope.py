@@ -93,15 +93,25 @@ def _table(ctx, view):
     return rows, generation, revision
 
 
-def inspect_bindings(ctx: Context) -> dict:
+def inspect_bindings(ctx: Context, *, verify_store=False) -> dict:
     """Read-only snapshot for local binding changes, including the table revision."""
-    view = dict(inspect_state(ctx), bindings=[], bindings_generation=None, bindings_revision=None)
-    if view['vault_id'] and view['selective']:
+    return _inspect_bindings(ctx, inspect_state(ctx, verify_store=verify_store))
+
+
+def _inspect_bindings(ctx, state):
+    view = dict(state, bindings=[], bindings_generation=None, bindings_revision=None)
+    if state['vault_id'] and state['selective']:
         try:
-            rows, generation, revision = _table(ctx, view)
+            rows, generation, revision = _table(ctx, state)
             view.update(bindings=rows, bindings_generation=generation, bindings_revision=revision)
         except (OSError, ValueError, RecursionError):
-            pass
+            path = ctx.state / 'selective' / _BINDINGS
+            try:
+                if (_root(ctx.state) == state['roots']['state']
+                        and _directory(path.parent) == state['selective']):
+                    view['bindings_revision'] = _file_stamp(path.lstat())
+            except (OSError, ValueError):
+                pass
     return view
 
 
@@ -260,7 +270,9 @@ def _binding_candidate(ctx, fields):
             'kapi_id': _permission(root, _kapi_links(ctx, vault))}
 
 
-def _binding_view_error(current, expected):
+def _binding_view_error(current, expected, *, confirmed):
+    if confirmed and current != expected:
+        return dict(_CONFLICT)
     if current['mode'] not in ('on', 'off') or current['bindings_generation'] is None:
         return dict(_UNAVAILABLE)
     if current != expected:
@@ -268,55 +280,122 @@ def _binding_view_error(current, expected):
     return None
 
 
-def change_binding(ctx: Context, view: dict, action: str, fields: dict) -> dict:
-    """Apply a local owner operation against an unchanged inspect_bindings snapshot."""
-    if (not isinstance(fields, dict) or action not in ('bind', 'unbind')
-            or (action == 'bind' and fields.keys() != {'root', 'folder'})
-            or (action == 'unbind' and (fields.keys() != {'id', 'generation'}
-                                       or not _hex(fields['id'], 32) or not _positive(fields['generation'])))):
-        return dict(_INVALID)
-    if action == 'bind':
-        try:
-            _absolute_root(fields['root'])
-            _relative_parts(fields['folder'])
-        except ValueError:
-            return dict(_INVALID)
+def _valid_binding_fields(action, fields):
+    if not isinstance(fields, dict):
+        return False
+    if action == 'unbind':
+        return (fields.keys() == {'id', 'generation'} and _hex(fields['id'], 32)
+                and _positive(fields['generation']))
+    if action != 'bind' or fields.keys() != {'root', 'folder'}:
+        return False
     try:
-        current = inspect_bindings(ctx)
-        if error := _binding_view_error(current, view):
+        _absolute_root(fields['root'])
+        _relative_parts(fields['folder'])
+    except ValueError:
+        return False
+    return True
+
+
+def preview_binding(ctx, view, action, fields):
+    """Resolve the exact row or filesystem objects affected by a binding change."""
+    if not _valid_binding_fields(action, fields):
+        return dict(_INVALID)
+    if action == 'unbind':
+        return next((row for row in view['bindings'] if _binding(row) == fields), dict(_CONFLICT))
+    try:
+        candidate = _binding_candidate(ctx, fields)
+    except _InvalidBindingTarget:
+        return dict(_INVALID)
+    except (OSError, ValueError, RecursionError):
+        return dict(_UNAVAILABLE)
+    if any(row['root'] == candidate['root'] or row['root_id'] == candidate['root_id']
+           for row in view['bindings']):
+        return dict(_CONFLICT)
+    return candidate
+
+
+def recovery_bindings(ctx, view):
+    """Keep only rows whose stored root, target and Kapı identities still match."""
+    kept = []
+    for row in view['bindings']:
+        fields = {name: row[name] for name in ('root', 'folder')}
+        try:
+            candidate = _binding_candidate(ctx, fields)
+        except (OSError, ValueError, RecursionError):
+            continue
+        if all(row[key] == value for key, value in candidate.items()):
+            kept.append(row)
+    return kept
+
+
+def restore_bindings(ctx, state, shown, kept):
+    """Repair bindings while the transition marker still prevents managed writes."""
+    current = _inspect_bindings(ctx, state)
+    if current != shown or recovery_bindings(ctx, current) != kept:
+        return dict(_CONFLICT)
+    if kept == current['bindings'] and current['bindings_generation'] is not None:
+        return None
+    if current['bindings_revision'] is None:
+        # No table to repair, or its object cannot be safely inspected.
+        path = ctx.state / 'selective' / _BINDINGS
+        if (_root(ctx.state) != state['roots']['state']
+                or _directory(path.parent) != state['selective']):
+            return dict(_UNAVAILABLE)
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None
+        return dict(_UNAVAILABLE)
+    generation = (current['bindings_generation'] or 0) + 1
+    return _write_bindings(ctx, state, kept, generation)
+
+
+def _write_bindings(ctx, view, rows, generation):
+    if (_root(ctx.state) != view['roots']['state']
+            or _directory(ctx.state / 'selective') != view['selective']):
+        return dict(_UNAVAILABLE)
+    raw = _encode({'schema': 1, 'vault_id': view['vault_id'], 'bindings': rows,
+                   'generation': generation})
+    if len(raw) > _PROJECT_JSON_LIMIT:
+        return dict(_UNAVAILABLE)
+    _publish(ctx.state / 'selective' / _BINDINGS, raw)
+    return None
+
+
+def change_binding(ctx: Context, view: dict, action: str, fields: dict, *, shown=None, authorize=None) -> dict:
+    """Apply a local owner operation against an unchanged inspect_bindings snapshot."""
+    if not _valid_binding_fields(action, fields):
+        return dict(_INVALID)
+    confirmed = shown is not None
+    try:
+        current = inspect_bindings(ctx, verify_store=confirmed)
+        if error := _binding_view_error(current, view, confirmed=confirmed):
             return error
+        if shown is None:
+            shown = preview_binding(ctx, current, action, fields)
+            if 'code' in shown:
+                return shown
         with notes.vault_locked(ctx.vault):
-            if error := _binding_view_error(inspect_bindings(ctx), current):
+            latest = inspect_bindings(ctx, verify_store=confirmed)
+            if error := _binding_view_error(latest, current, confirmed=confirmed):
                 return error
+            if preview_binding(ctx, current, action, fields) != shown:
+                return dict(_CONFLICT)
             rows = current['bindings']
             generation = current['bindings_generation'] + 1
             if action == 'bind':
-                try:
-                    candidate = _binding_candidate(ctx, fields)
-                except _InvalidBindingTarget:
-                    return dict(_INVALID)
-                if any(row['root'] == candidate['root'] or row['root_id'] == candidate['root_id']
-                       for row in rows):
-                    return dict(_CONFLICT)
-                rows = [*rows, dict(candidate, id=secrets.token_hex(16), generation=generation)]
+                rows = [*rows, dict(shown, id=secrets.token_hex(16), generation=generation)]
             else:
                 rows = [row for row in rows if _binding(row) != fields]
-                if len(rows) == len(current['bindings']):
-                    return dict(_CONFLICT)
-            if error := _binding_view_error(inspect_bindings(ctx), current):
+            latest = inspect_bindings(ctx, verify_store=confirmed)
+            if error := _binding_view_error(latest, current, confirmed=confirmed):
                 return error
-            if action == 'bind':
-                try:
-                    if _binding_candidate(ctx, fields) != candidate:
-                        return dict(_CONFLICT)
-                except _InvalidBindingTarget:
-                    return dict(_CONFLICT)
-            data = {'schema': 1, 'vault_id': current['vault_id'], 'bindings': rows,
-                    'generation': generation}
-            raw = _encode(data)
-            if len(raw) > _PROJECT_JSON_LIMIT:
-                return dict(_UNAVAILABLE)
-            _publish(ctx.state / 'selective' / _BINDINGS, raw)
+            if preview_binding(ctx, current, action, fields) != shown:
+                return dict(_CONFLICT)
+            if authorize is not None:
+                authorize()
+            if error := _write_bindings(ctx, current, rows, generation):
+                return error
             updated = inspect_bindings(ctx)
             if (updated['mode'] in ('on', 'off') and updated['bindings'] == rows
                     and updated['bindings_generation'] == generation):

@@ -79,7 +79,8 @@ def _snapshot(path):
     except FileNotFoundError:
         return {'exists': False, 'readable': False}, {}
     evidence = {'exists': True, 'readable': False, 'identity': [info.st_dev, info.st_ino],
-                'size': info.st_size, 'mtime_ns': info.st_mtime_ns, 'permissions': info.st_mode}
+                'size': info.st_size, 'mtime_ns': info.st_mtime_ns, 'ctime_ns': info.st_ctime_ns,
+                'permissions': info.st_mode}
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino
             or getattr(info, 'st_reparse_tag', 0)):
         evidence['unsafe'] = True
@@ -217,7 +218,7 @@ def _publish(path, raw):
     notes._fsync_parent(path)
 
 
-def _write(ctx, view, mode, local):
+def _write(ctx, view, mode, local, *, recovery=None):
     from beyin_v3_selection_store import _prepare_store
 
     directory = ctx.state / 'selective'
@@ -236,6 +237,10 @@ def _write(ctx, view, mode, local):
     raw = _encode(dict(common, mode=mode))
     marker = dict(common, state_root_digest=roots['state'], config_digest=_digest(raw), store=view.get('store'))
     transition = _encode(dict(marker, phase='transition'))
+    if (_directory(directory) != view['selective']
+            or _side(directory / 'config.json')[1] != view['config']
+            or _side(local / 'selective.json')[1] != view['marker']):
+        return dict(_CONFLICT)
     _publish(local / 'selective.json', transition)
     if _root(ctx.state) != roots['state']:
         return dict(_UNAVAILABLE)
@@ -255,6 +260,11 @@ def _write(ctx, view, mode, local):
                                      new_directory=view['selective'] is None)
     if _root(ctx.state) != roots['state'] or _directory(directory) != identity:
         return dict(_UNAVAILABLE)
+    if recovery is not None and view['selective'] is not None:
+        from beyin_v3_selection_scope import restore_bindings
+
+        if error := restore_bindings(ctx, view, *recovery):
+            return error
     _publish(directory / 'config.json', raw)
     if _root(ctx.vault) != roots['vault'] or _directory(local) != lock_directory:
         return dict(_UNAVAILABLE)
@@ -267,7 +277,7 @@ def _write(ctx, view, mode, local):
     return current
 
 
-def set_mode(ctx: Context, view: dict, mode: str, *, recover=False) -> dict:
+def set_mode(ctx: Context, view: dict, mode: str, *, recover=False, check=None) -> dict:
     """Return the new view, or a fixed code/reason without paths or exception text."""
     if mode not in ('on', 'off') or type(recover) is not bool:
         return {'code': 400, 'reason': 'invalid_request'}
@@ -276,13 +286,22 @@ def set_mode(ctx: Context, view: dict, mode: str, *, recover=False) -> dict:
         if not _root(ctx.vault):
             return dict(_UNAVAILABLE)
         with notes.vault_locked(ctx.vault) as local:
-            current = inspect_state(ctx, verify_store=view.get('store_checked') is True)
+            current = inspect_state(ctx, verify_store=check is not None or view.get('store_checked') is True)
             if current != view:
                 return dict(_CONFLICT)
             if recover != (current['mode'] == 'config_error') or (current['mode'] == 'legacy' and mode != 'on'):
                 return dict(_CONFLICT)
             if recover and not current['vault_id']:
                 return dict(_UNAVAILABLE)
-            return _write(ctx, current, mode, local)
+            recovery = None
+            if recover or check is not None:
+                from beyin_v3_selection_scope import _inspect_bindings, recovery_bindings
+
+                bindings = _inspect_bindings(ctx, current)
+                if recover:
+                    recovery = bindings, recovery_bindings(ctx, bindings)
+                if check is not None and (error := check(bindings, recovery[1] if recover else None)):
+                    return error
+            return _write(ctx, current, mode, local, recovery=recovery)
     except (OSError, ValueError, sqlite3.Error, notes.NoteConflict):
         return dict(_UNAVAILABLE)
