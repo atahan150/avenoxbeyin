@@ -2451,9 +2451,11 @@ def main(argv=None, return_result=False, outside_check=True, *, force_read_only=
             # A deliberately standalone legacy CLI has no runtime to import. Preserve its
             # existing diagnostics only if both explicit roots prove it never used selection.
             clean_legacy = False
+            # The installed entry puts --json before the command.
+            command_at = 5 if args_list[4:5] == ['--json'] else 4
             if (isinstance(exc, ModuleNotFoundError) and exc.name == 'beyin_v3_selection'
-                    and len(args_list) >= 5 and args_list[0] == '--vault' and args_list[2] == '--state'
-                    and not args_list[4].startswith('-')
+                    and len(args_list) > command_at and args_list[0] == '--vault' and args_list[2] == '--state'
+                    and not args_list[command_at].startswith('-')
                     and 'selective-write' not in args_list and not force_read_only):
                 try:
                     vault, state = map(Path, args_list[1:4:2])
