@@ -15,7 +15,7 @@ from beyin_v3_selection_content import (
 from beyin_v3_selection_publish import ApprovalRefused, _publication_ref, publish_approval, reconcile_pending
 from beyin_v3_selection_scope import resolve
 import beyin_v3_selection_session as sessions
-from beyin_v3_selection_result import outcome
+from beyin_v3_selection_result import outcome, recovered
 from beyin_v3_selection_state import _encode, _hex, _root, inspect_state
 from beyin_v3_selection_store import (
     _EPOCH, _MICROSECOND, _RETENTION, _SUGGESTION_SOURCES, StoreError, _microseconds, finish,
@@ -99,12 +99,18 @@ def suggest(ctx, request: dict) -> dict:
                 with closing(open_store(ctx)) as db, db:
                     db.execute('BEGIN IMMEDIATE')
                     result = _save_lesson(db, ctx, request, checked, normalize(payload['text']), original['session'])
+                if result['status'] == 'suggested':
+                    recovered(ctx, harness, session, 'storage_error', fault_scope='suggestion')
+                    recovered(ctx, harness, session, 'lock_timeout', fault_scope='suggestion')
     except (notes.NoteConflict, TimeoutError):
         result = {'status': 'error', 'reason': 'lock_timeout'}
     except (OSError, ValueError, RuntimeError, sqlite3.Error):
         result = {'status': 'error', 'reason': 'storage_error'}
+    if 'notify' in result:
+        return result
     status = result['status']
-    return outcome(ctx, harness, session, status, result.get('reason', status), 'suggestion')
+    return outcome(ctx, harness, session, status, result.get('reason', status), 'suggestion',
+                   fault_scope='suggestion')
 
 
 def _visible_rows(db, now, item_id=None):

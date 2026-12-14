@@ -23,6 +23,53 @@ _TARGETS = frozenset({
     'none', 'global_rule', 'project_rule', 'preference', 'note', 'task', 'receipt', 'suggestion',
 })
 
+_RECORD_TARGETS = {
+    'global_rule': 'genel kuralı',
+    'project_rule': 'proje kararını',
+    'preference': 'günlük tercihi',
+    'note': 'bilgi notunu',
+    'task': 'iş kaydını',
+    'receipt': 'iş sonucunu',
+    'suggestion': 'hafıza önerisini',
+}
+_FAULT_TEXT = {
+    'config_error': 'Hafıza ayarlarında sorun olduğu için',
+    'session_unverified': 'Oturum doğrulanamadığı için',
+    'invalid_request': 'Kayıt isteği geçersiz olduğu için',
+    'storage_error': 'Yerel hafıza deposuna yazılamadığı için',
+    'lock_timeout': 'Hafıza kilidi zamanında açılamadığı için',
+    'internal_error': 'Hafıza işlemi beklenmedik bir hatayla karşılaştığı için',
+}
+
+
+def notice(result: dict) -> str:
+    """Render a public result using only fixed text, never values from the request."""
+    status = result.get('status')
+    if status in ('error', 'partial') and result.get('notify') is not True:
+        return ''
+    if status == 'partial':
+        return 'Kaynak yazıldı. Hafıza doğrulaması henüz tamamlanmadı.'
+    if status == 'error':
+        reason = result.get('reason')
+        target = result.get('target_kind')
+        why = _FAULT_TEXT.get(reason) if isinstance(reason, str) else None
+        why = why or _FAULT_TEXT['internal_error']
+        what = _RECORD_TARGETS.get(target) if isinstance(target, str) else None
+        if reason == 'config_error' and target == 'project_rule':
+            return f'Çalışma tamamlandı. {why} {what} kaydedemedim.'
+        return f'{why} {what} kaydedemedim.' if what else f'{why} hafızaya yazamadım.'
+    if status == 'queued':
+        return 'Hafıza kaydı kuyrukta bekliyor.'
+    if status == 'suggested':
+        return 'Hafıza önerisi henüz onaylanmadı.'
+    if result.get('target_kind') == 'none':
+        return ''
+    if status == 'written':
+        return 'Hafıza kaydı yazıldı.'
+    if status == 'unchanged':
+        return 'Hafıza kaydı zaten güncel.'
+    return ''
+
 
 def _safe_file(path):
     try:
@@ -98,8 +145,8 @@ def _record_fault(ctx, harness, session, reason, ref):
 
 
 def outcome(ctx: Context, harness: str, session: str | None, status: str, reason: str,
-            target_kind: str, *, ref=None) -> dict:
-    """Build the public result. A reference is a server-issued 128-bit hex token."""
+            target_kind: str, *, ref=None, fault_scope=None) -> dict:
+    """Build the public result. A fault scope limits recovery without changing deduplication."""
     if not isinstance(status, str) or not isinstance(reason, str) or reason not in _REASONS.get(status, ()):
         status, reason = 'error', 'internal_error'
     if not isinstance(target_kind, str) or target_kind not in _TARGETS:
@@ -109,12 +156,13 @@ def outcome(ctx: Context, harness: str, session: str | None, status: str, reason
     if ref is not None:
         result['ref'] = ref
     if status in ('error', 'partial'):
-        result['notify'] = _record_fault(ctx, harness, session, reason, ref)
+        result['notify'] = _record_fault(ctx, harness, session, reason,
+                                         fault_scope if status == 'error' else ref)
     return result
 
 
-def recovered(ctx: Context, harness: str, session: str | None, reason: str, *, ref=None) -> None:
-    """Call after recovery is verified. Supply a distinct ref for each pending source."""
+def recovered(ctx: Context, harness: str, session: str | None, reason: str, *, ref=None, fault_scope=None) -> None:
+    """Clear one verified operation fault or the distinct pending source identified by ref."""
     if not isinstance(reason, str):
         return
     if reason == _PENDING:
@@ -123,7 +171,7 @@ def recovered(ctx: Context, harness: str, session: str | None, reason: str, *, r
         # An unreferenced partial marker and named sources recover independently.
         source = _digest(ref.encode('ascii')) if ref is not None else ''
     elif reason in _ERRORS:
-        source = ''
+        source = _digest(fault_scope.encode('ascii')) if fault_scope else ''
     else:
         return
     try:

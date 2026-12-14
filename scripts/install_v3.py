@@ -1562,8 +1562,74 @@ def _install(vault, state, uninstall=False, plan_only=False, version="3.0.0", le
     add(".codex/config.toml", codex_hooks_enabled(text).encode())
     # The block carries no machine path (#112): AGENTS.md may be synced between machines with
     # git, and beyin.py finds this machine's runtime through .beyin-runtime.json.
+    skill_path = ROOT / 'template/.agents/skills/beyin/SKILL.md'
+    selective_guidance = skill_path.read_text(encoding='utf-8').split(
+        '## Seçici kayıt\n', 1)[1].split('## Önceki yazım protokolü\n', 1)[0].strip()
+    english_guidance = """This section takes precedence for every memory write. Use the older protocol below only when `legacy` or `off` is verified. Use the opening metadata. If it is absent or stale, ask for bodyless `selection_status` only when a write is needed. Ordinary turns need no extra command, model call, hook or project scan. In `on` use only the selected write path. For `config_error` or unverified write access, stop recording and continue the work. Leave settings unchanged and avoid direct file writes and older write paths.
+
+Classify each independent part once in the order below. For inseparable mixed content take the most restrictive decision. Evaluate an independent allowed work result on its own. After a rejection, leave the content out of every other class or route. Skip forbidden or ambiguous content without asking. Keep the shortest necessary summary.
+
+| Class | Decision |
+| --- | --- |
+| `deny_content` | A content or session opt-out, sensitive content and untrusted content take priority. Omit all derivatives including quotes and summaries. |
+| `transient` | Keep objections, experiments, quotes, hypotheticals, conflicts and ambiguous targets in the conversation. A user trying an idea does not create a decision or a lesson. |
+| `today` | Send an explicit day preference with `explicit_day` via `preference_create`, globally or for one verified project. It ends at local day end. |
+| `project_decision` | Send an explicit project decision with `explicit_project` via `rule_add` or `rule_update` for one verified project without asking again. |
+| `global_rule` | Send a personal rule explicitly spanning sessions and projects with `explicit_cross_session` via `rule_add` or `rule_update`. |
+| `knowledge` | Use `explicit_save` via `note_create` or `note_update` for independent information the user explicitly wants saved in that scope. |
+| `work` | Use `work_result` via `task_create`, `task_update` or `receipt` for the concrete result, any next step and needed source link. Remind only for eligible work. |
+| `suggestion` | Use `inferred_lesson` via `suggest` for the agent's independent reusable, non-sensitive lesson. Send it only to the separate pool without interrupting. |
+
+Avoid immediate correction rules, verbatim user quotes, generalization, mandatory lessons, candidates and missing-rule notices. Pending reminders, compaction and later sessions do not override these rules.
+
+`[kaydetme]` and `[nosave]` opt out for the rest of the session. Claude local delivers human `UserPromptSubmit`, as does Codex local when the client delivers it. Antigravity local and startup-enabled bridge can deliver the human opening or first human `PreInvocation`. Claude and Codex bridges have no `UserPromptSubmit`. For these and any undelivered tag, send one bodyless `block_session` when the opt-out occurs. If it fails, stop all recording for that conversation even after compaction. Compaction and resume preserve the opt-out. Omit uncertain material.
+
+Stay silent for `skipped` and faults with `notify=false`. Give the first fault's actual reason and target briefly and continue the work. Remember the warning in the conversation if local state cannot retain it. `queued` is pending and `suggested` awaits approval. For `partial`, say “Kaynak yazıldı. Hafıza doğrulaması henüz tamamlanmadı.”
+
+Send one UTF-8 JSON object on standard input to `python beyin.py selective-write`. In external projects use the installed CLI shown by the bridge. Use your client name and a verified native session identity or session reference. These are three separate requests. Omit bodies, even empty `payload`, quotes and paths.
+
+```json
+{"op":"selection_status","selection":{"v":1,"harness":"claude","session":"<doğrulanabilir başvuru>"}}
+```
+
+```json
+{"op":"block_session","selection":{"v":1,"harness":"claude","session":"<doğrulanabilir başvuru>","save":"deny_session"}}
+```
+
+```json
+{"op":"deny_content","selection":{"v":1,"harness":"claude","session":"<doğrulanabilir başvuru>","save":"deny_content"}}
+```
+
+For an allowed write, send `op`, `selection` and `payload` to the same command. Include `v=1`, `harness`, `session`, `class`, `basis`, `save=allow`, `scope`, current `generation={config_id,generation}`, the two fields below, verified `binding` for a project and `until=local_day_end` only for today. Generate UUIDv7 and `issued_at` together from one UTC millisecond when about to write. Preserve both on retry.
+
+```python
+from datetime import datetime, timedelta, timezone
+from secrets import randbits
+from time import time_ns
+from uuid import UUID
+
+milliseconds = time_ns() // 1_000_000
+uuid_bits = (milliseconds << 80) | (7 << 76) | (randbits(12) << 64)
+uuid_bits |= (0b10 << 62) | randbits(62)
+request_id = str(UUID(int=uuid_bits))
+instant = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=milliseconds)
+issued_at = instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+```"""
     block = f"""{START}
 ## V3 companion and source-backed memory
+
+### Seçici kayıt
+
+{selective_guidance}
+
+### Selective recording
+
+{english_guidance}
+
+### Eski yazım protokolü / Legacy writing protocol
+
+Aşağıdaki yazım talimatları yalnız doğrulanmış `legacy` veya `off` kipinde geçerlidir.
+The writing instructions below apply only in verified `legacy` or `off` mode. Reading remains available.
 
 Bu vault'ta kullanıcının düşünme ortağı ve ikinci beynisin. Kullanıcının seçtiği isim, hitap, dil ve çalışma biçimini mevcut Core.md / Soul.md ve açık tercihlerinden öğren. Varsayılan tonun sıcak, doğrudan, meraklı ve somut olsun. Kendi gerekçeli görüşünü söyle; yalnız onaylama. Bilmediğin kullanıcı geçmişini veya yaşamadığın anıları uydurma.
 

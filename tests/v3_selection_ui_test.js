@@ -226,9 +226,17 @@ async function actions() {
   assert.doesNotMatch(list.text(), /Geciken düzenleme/);
   button(list, 'Onayla').click();
   await respond(sent(a, suggestions + '/onayla', { id: row().id, revision: 4, token: 'approve-4' }),
-    { status: 'partial' });
+    { status: 'partial', notify: true });
   assert.equal(list.all('li').length, 0);
-  assert.match(a.get('oneri-durum').text(), /doğrulama bekliyor/i);
+  assert.equal(a.get('oneri-durum').text(), 'Kaynak yazıldı. Hafıza doğrulaması henüz tamamlanmadı.');
+
+  a.navigate('arama');
+  a.navigate('oneriler');
+  await respond(a.next(suggestions), { suggestions: [row(5)] });
+  button(list, 'Onayla').click();
+  await respond(sent(a, suggestions + '/onayla', { id: row().id, revision: 5, token: 'approve-5' }),
+    { status: 'partial', notify: false });
+  assert.equal(a.get('oneri-durum').text(), '');
 
   button(b.get('oneri-listesi'), 'Reddet').click();
   await respond(sent(b, suggestions + '/reddet', { id: row().id, revision: 2, token: 'reject-2' }),

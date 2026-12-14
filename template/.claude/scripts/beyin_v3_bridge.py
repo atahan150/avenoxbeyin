@@ -1687,7 +1687,9 @@ def _main(argv=None):
 
     def emit(response):
         if selection_result is not None and selection_result['status'] == 'error':
-            response = json.dumps(dict(json.loads(response), selection_result=selection_result))
+            from beyin_v3_hook import selection_error_output
+
+            response = selection_error_output(response, selection_result, args.harness, native)
         if selection is not None and selection['mode'] != 'off':
             response = json.dumps(dict(json.loads(response), selection=selection))
         print(response)
@@ -2031,6 +2033,12 @@ def _main(argv=None):
         if read_only:
             text = (head + f'Beyin CLI: {command}\n' + lookup
                     + 'Recording is unavailable for this session. Read vault sources before claiming facts.')
+        elif read_scope is not None:
+            from beyin_v3_companion import SELECTIVE_GUIDANCE
+
+            text = (head + f'Beyin CLI: {command}\n' + lookup
+                    + SELECTIVE_GUIDANCE + 'Read the managed .agents/skills/beyin/SKILL.md beside the vault launcher '
+                    'for the write protocol.')
         else:
             from beyin_v3_companion import receipt_header
             text = (

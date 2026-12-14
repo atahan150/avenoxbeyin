@@ -758,11 +758,15 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, status, data):
         self._send(status, json.dumps(data, ensure_ascii=False).encode('utf-8'))
 
-    def _fail(self, reason):
+    def _fail(self, reason, *, result=None):
         if reason not in HTTP_REASONS:
             reason = 'internal_error'
         status = HTTP_REASONS[reason]
         message = RUNTIME_MESSAGE if reason == 'runtime_changed' else reason
+        if result is not None:
+            from beyin_v3_selection_result import notice
+
+            message = notice(result)
         self._json(status, {'hata': status, 'reason': reason, 'mesaj': message})
 
     def send_error(self, code, message=None, explain=None):
@@ -952,7 +956,7 @@ class Handler(BaseHTTPRequestHandler):
         except WebError as exc:
             self._fail(exc.reason or HTTP_DEFAULT_REASONS.get(exc.status, 'internal_error'))
         except ActionError as exc:
-            self._fail(exc.reason)
+            self._fail(exc.reason, result=exc.result)
         except TimeoutError:
             self._fail('lock_timeout')
         except NoteConflict:

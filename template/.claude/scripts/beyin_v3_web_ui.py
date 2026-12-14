@@ -7,6 +7,9 @@ in beyin_v3_web.py allows only these same-origin files. The palette follows the 
 "Citrus" design (#423): dark slate surfaces with a lemon accent.
 """
 import html
+import json
+
+from beyin_v3_selection_result import notice
 
 APP_CSS = r"""
 :root {
@@ -171,6 +174,9 @@ APP_JS = r"""
       const error = new Error((data && data.mesaj) || ('HTTP ' + response.status));
       error.status = response.status;
       error.reason = data && data.reason;
+      if (data && typeof data.mesaj === 'string' && data.mesaj !== data.reason) {
+        error.selectionNotice = data.mesaj;
+      }
       throw error;
     }
     return data;
@@ -548,9 +554,15 @@ APP_JS = r"""
     return liste;
   }
   function seciciHata(error) {
+    if (error.reason !== 'runtime_changed' && error.selectionNotice !== undefined) {
+      return error.selectionNotice;
+    }
     switch (error.reason) {
       case 'runtime_changed': return 'Beyin güncellendi. Web ekranını yeniden açın.';
-      case 'config_error': return 'Hafıza ayarları okunamadı. Seçici kayıt ayarlarını denetleyin.';
+      case 'config_error':
+      case 'lock_timeout':
+      case 'storage_error':
+      case 'internal_error': return SELECTIVE_FAULT_TEXT[error.reason];
       case 'source_blocked':
       case 'source_unverified': return 'Önerinin kaynağı doğrulanamadı. Güncel listeyi inceleyin.';
       case 'conflict': return 'Görünüm değişti. Güncel bilgileri inceleyin.';
@@ -657,13 +669,13 @@ APP_JS = r"""
         oneriSaatiGuncelle();
         $('oneri-durum').textContent = action === 'duzenle' ?
           (yeni ? 'Düzenleme kaydedildi. Güncel öneriyi inceleyin.' : 'Önerinin süresi doldu.') :
-          sonuc.status === 'partial' ? 'Öneri kaydedildi. Son doğrulama bekliyor.' :
+          sonuc.status === 'partial' ? (sonuc.notify === true ? SELECTIVE_PARTIAL_TEXT : '') :
           action === 'reddet' ? 'Öneri reddedildi.' : 'Öneri onaylandı.';
         odak.focus();
       } catch (error) {
         if (surum === seciciSurum) {
           // An action grant may already have been consumed, even on a failed write.
-          await loadSuggestions(seciciHata(error));
+          await loadSuggestions(seciciHata(error), error.selectionNotice === undefined ? null : error.reason);
           if (seciciGorunum === 'oneriler' && !oturumBitti) { $('oneri-baslik').focus(); }
         }
       }
@@ -681,7 +693,7 @@ APP_JS = r"""
     return kayit;
   }
 
-  async function loadSuggestions(mesaj = '') {
+  async function loadSuggestions(mesaj = '', oncekiNeden = null) {
     if (oturumBitti || seciciGorunum !== 'oneriler') { return; }
     seciciTemizle();
     const surum = seciciSurum;
@@ -704,7 +716,9 @@ APP_JS = r"""
       durum.textContent = mesaj || (oneriSatirlari.size ? '' : 'Bekleyen öneri yok.');
       oneriSaatiGuncelle();
     } catch (error) {
-      if (surum === seciciSurum) { durum.textContent = seciciHata(error); }
+      if (surum === seciciSurum) {
+        durum.textContent = oncekiNeden !== null && error.reason === oncekiNeden ? mesaj : seciciHata(error);
+      }
     }
   }
 
@@ -935,6 +949,14 @@ APP_JS = r"""
   });
 })();
 """
+
+APP_JS = (
+    'const SELECTIVE_PARTIAL_TEXT = ' + json.dumps(notice({'status': 'partial', 'notify': True})) + ';\n'
+    'const SELECTIVE_FAULT_TEXT = ' + json.dumps({
+        reason: notice({'status': 'error', 'reason': reason, 'notify': True})
+        for reason in ('config_error', 'storage_error', 'lock_timeout', 'internal_error')
+    }) + ';\n' + APP_JS
+)
 
 _INDEX = """<!DOCTYPE html>
 <html lang="tr">

@@ -313,8 +313,15 @@ class SelectionBlockTest(SelectionCase):
         before = sorted(queue.glob('*.json'))
         denied = self.event('antigravity', 'bridge', 'PreInvocation', raw, self.outside,
                             invocationNum=0, prompt='[NoSave] synthetic opt-out')
-        self.assertEqual(denied, {'selection_result': {
-            'status': 'error', 'reason': 'storage_error', 'notify': True, 'target_kind': 'none'}})
+        self.assertEqual(denied['selection_result'], {
+            'status': 'error', 'reason': 'storage_error', 'notify': True, 'target_kind': 'none'})
+        from beyin_v3_selection_result import notice
+
+        self.assertEqual(denied['injectSteps'], [{'ephemeralMessage': notice(denied['selection_result'])}])
+        repeated = self.event('antigravity', 'bridge', 'PreInvocation', raw, self.outside,
+                              invocationNum=0, prompt='[NoSave] synthetic opt-out')
+        self.assertFalse(repeated['selection_result']['notify'])
+        self.assertNotIn('injectSteps', repeated)
         renewed = self.event('antigravity', 'bridge', 'SessionStart', raw, self.outside, source='compact')
         self.assertFalse(renewed['selection']['can_write'])
         self.event('antigravity', 'bridge', 'Stop', raw, self.outside, fullyIdle=True)

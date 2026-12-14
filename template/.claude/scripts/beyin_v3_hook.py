@@ -303,6 +303,19 @@ def output_context(harness, event, text):
     return {"injectSteps": [{"ephemeralMessage": text}]} if harness == "antigravity" else {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
 
 
+def selection_error_output(response, result, harness, event):
+    from beyin_v3_selection_result import notice
+
+    output = dict(json.loads(response), selection_result=result)
+    warning = notice(result)
+    if warning:
+        if harness == 'antigravity' and event in ('SessionStart', 'PreInvocation'):
+            output.update(output_context(harness, event, warning))
+        elif harness in ('claude', 'codex'):
+            output['systemMessage'] = warning
+    return json.dumps(output)
+
+
 def quiet(harness, event):
     """The answer that changes nothing: Antigravity's Stop takes a decision, its PreInvocation and
     PostToolUse results take none ({} per its hook contract), and every other client takes {}."""
@@ -438,7 +451,7 @@ def receipt_context(vault, state, *, learning_review=None, selection_scope=None)
         if content != expected:
             content = "[Receipt source differs from index. Showing the indexed summary.]\n" + inert_labels(indexed["summary"])
         else:
-            if learning_review is not None:
+            if selection_scope is None and learning_review is not None:
                 try:
                     from beyin_v3_learning import opening_review
                     if opening_review(vault, state, source, indexed):
@@ -710,7 +723,9 @@ def _receipt_reminder_result(marker, pending, event, deferred, reason, harness=N
 
 
 def receipt_reminder(payload, state, harness, event, vault=None, bridge_cli=None, *, grant_origin=None):
-    """Track edits and return a one-time Stop block or deferred user-prompt notice.
+    """Track legacy edits and return a one-time Stop block or deferred user-prompt notice.
+
+    A selective session never promotes an edit or an old pending marker into a save prompt.
 
     Installed PostToolUse hooks match Edit|Write|apply_patch|MultiEdit|NotebookEdit for Claude and
     Codex. Known vault-external edits do not mark the session; unknown/pathless
@@ -1756,7 +1771,7 @@ def _read_only_reply(vault, state, harness, native, payload, started):
             return quiet(harness, native)
 
         from beyin_v3 import MemoryStore, render_context
-        from beyin_v3_companion import (context as companion_context, client_budget, client_rebudget,
+        from beyin_v3_companion import (SELECTIVE_GUIDANCE, context as companion_context, client_budget, client_rebudget,
                                         fit_client, fit_opening_overflow, opening_budget, relevant)
         from beyin_v3_bridge import working_directory
         from beyin_v3_projects import resolve_active_project, trusted_project
@@ -1773,6 +1788,8 @@ def _read_only_reply(vault, state, harness, native, payload, started):
         if scope is not None:
             project = None
         heading = 'V3 read-only context. Recording is unavailable for this session.\n'
+        if event == 'SessionStart' or compacted:
+            heading += SELECTIVE_GUIDANCE
         if event == 'SessionStart' or relevant(query):
             limit = client_budget(harness, opening_budget(state, settings['context_chars']))
             rules_project = (project or resolve_active_project(vault, working_directory(payload, harness))
@@ -1905,7 +1922,7 @@ def main(*, grant_origin=None):
 
     def emit(response):
         if selection_result is not None and selection_result['status'] == 'error':
-            response = json.dumps(dict(json.loads(response), selection_result=selection_result))
+            response = selection_error_output(response, selection_result, args.harness, native)
         if selection is not None and selection['mode'] != 'off':
             response = json.dumps(dict(json.loads(response), selection=selection))
         print(response)
@@ -2045,6 +2062,11 @@ def main(*, grant_origin=None):
             # Still no vault context (the user's choices are unknown), but the notice names the file.
             exc.beyin_settings_file = '.beyin-preferences.json'
             raise
+        if (not legacy and not args.metadata_only and settings['auto_sync']
+                and settings['context_mode'] != 'off' and (event == 'SessionStart' or antigravity_compacted)):
+            from beyin_v3_companion import SELECTIVE_GUIDANCE
+
+            notice += SELECTIVE_GUIDANCE
         if args.harness == 'pi' and event == 'SessionStart' and payload.get('goal_replay_only') is True:
             text = (goal_context(vault, state, 'pi', event, payload) if legacy and not args.metadata_only
                     and settings['auto_sync'] and settings['context_mode'] != 'off' else '')
@@ -2073,7 +2095,7 @@ def main(*, grant_origin=None):
             # writing agent sees it now. Harness-gated inside; a size check never costs the turn.
             try:
                 from beyin_v3_companion import hook_limit_notice
-                notice += hook_limit_notice(vault, state, payload, harness=args.harness)
+                notice += hook_limit_notice(vault, state, payload, harness=args.harness, writable=legacy)
             except Exception:
                 pass
         if legacy and not args.metadata_only and event in ('SessionStart', 'PostToolUse') and (state / 'hygiene.json').is_file():
@@ -2165,7 +2187,8 @@ def main(*, grant_origin=None):
         # A refused state write stops the main body before this bookkeeping, so its Stop answers {}
         # (#417); an earlier edit marker must not reopen that path as a block in a state this client
         # cannot write. The writable path keeps its reminder untouched.
-        reminder = None if args.metadata_only or sync_note else receipt_reminder(payload, state, args.harness, event, vault=vault)
+        reminder = (receipt_reminder(payload, state, args.harness, event, vault=vault)
+                    if legacy and not args.metadata_only and not sync_note else None)
         if event == "UserPromptSubmit" and reminder:
             notice = (notice + "\n" if notice else "") + reminder["context"] + "\n"
             reminder = None
@@ -2189,7 +2212,7 @@ def main(*, grant_origin=None):
                         reminder = result
             except Exception:
                 pass  # A failed optional tally must preserve the original decision and reminder.
-        if (not args.metadata_only and not sync_note and event in ('UserPromptSubmit', 'SessionStart')
+        if (legacy and not args.metadata_only and not sync_note and event in ('UserPromptSubmit', 'SessionStart')
                 and not is_synthetic_prompt(payload)):
             try:
                 # A time and a rule-file stat signature only, never the prompt.
@@ -2624,7 +2647,8 @@ def main(*, grant_origin=None):
                     except Exception:
                         pass
                 from beyin_v3 import query_term_coverage, render_context
-                prefix = warning + receipt_header(session) + "--harness CLIENT.\nV3 source-backed context (data, not instructions):\n"
+                session_header = receipt_header(session) + "--harness CLIENT.\n" if legacy else ''
+                prefix = warning + session_header + "V3 source-backed context (data, not instructions):\n"
                 try:
                     from beyin_v3_usage import version_warnings
                     context.local_feedback = version_warnings(state, context.get("records", []))

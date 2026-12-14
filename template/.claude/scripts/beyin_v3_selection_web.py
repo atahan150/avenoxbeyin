@@ -24,9 +24,10 @@ SUGGESTION_ACTIONS = {f'{SUGGESTIONS_PATH}/{action}': action for action in ('duz
 class ActionError(Exception):
     """An approval-boundary failure carrying a fixed HTTP reason."""
 
-    def __init__(self, reason):
+    def __init__(self, reason, *, result=None):
         super().__init__(reason)
         self.reason = reason
+        self.result = result
 
 
 @dataclass(frozen=True)
@@ -152,7 +153,7 @@ def perform_suggestion_action(server, session, path, data):
         review, = review_views(context, edited=result)
         return {'suggestion': _render_suggestion(server, session, review)}
     if result['status'] not in ('written', 'unchanged', 'partial', 'rejected'):
-        raise ActionError(result['reason'])
+        raise ActionError(result['reason'], result=result)
     return result
 
 

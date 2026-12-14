@@ -972,6 +972,10 @@ def learning_review_line(review):
 
 def human_result(result, command, installed_version=None):
     status = result.get('status', '')
+    if 'target_kind' in result and 'notify' in result:
+        from beyin_v3_selection_result import notice
+
+        return notice(result)
     if command == 'scheduled-check' and 'status' in result:
         # Exit 4 (needs attention) prints here like a finished check: the check ran and found something.
         texts = {'ok': 'Zamanlanmis denetim: saglikli.',

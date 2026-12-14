@@ -306,6 +306,21 @@ class SelectionApprovalTest(SelectionCase):
         self.assertEqual(path.stat().st_ino, identity)
         self.assertIn('notes/' + path.name, self.indexed_sources())
 
+    def test_first_publication_fault_shows_notice_and_repeat_is_silent(self):
+        from beyin_v3_selection_result import notice
+
+        self.add()
+        messages = []
+        with patch.object(publication, '_stage_changes', side_effect=PermissionError):
+            for _ in range(2):
+                row, = self.view()
+                status, result = self.post('onayla', row)
+                self.assertEqual((status, result['reason']), (503, 'storage_error'))
+                messages.append(result['mesaj'])
+        first = notice({'status': 'error', 'reason': 'storage_error', 'notify': True, 'target_kind': 'note'})
+        self.assertEqual(messages, [first, ''])
+        self.assertEqual(self.notes(), [])
+
     def indexed_sources(self):
         import sqlite3
 
