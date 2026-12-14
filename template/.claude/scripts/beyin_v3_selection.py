@@ -345,26 +345,12 @@ def _publication_target(ctx, op, payload, target, selection):
         folder = target['folder'] if target else 'notes'
         return f"{folder}/tercih-{selection['request_id']}.md"
     if op in ('rule_add', 'rule_update'):
-        if target is None:
-            from beyin_v3_companion import directory
-            folder = directory(ctx.vault, strict=True)
-            return (folder / 'Kurallar.md').relative_to(ctx.vault).as_posix() if folder else None
-        folder = ctx.vault / target['folder']
-        _root(folder)
-        candidates = []
-        for name in ('Kurallar.md', '.rules.md', 'rules.md'):
-            try:
-                (folder / name).lstat()
-            except FileNotFoundError:
-                continue
-            candidates.append(name)
-        if len(candidates) > 1:
-            return None
-        return (folder / (candidates[0] if candidates else 'Kurallar.md')).relative_to(ctx.vault).as_posix()
+        from beyin_v3_selection_content import _rule_source
+        return _rule_source(ctx, target)
     return None
 
 
-def _prepared_permit(ctx, selection, op, payload, target, prepared):
+def _prepared_permit(ctx, selection, op, payload, target, prepared, *, bind_rule_text=True):
     """Check the writer's final document while it owns the vault lock."""
     from beyin_v3 import _untrusted, effective_visibility, sensitive_source
     from beyin_v3_sync import parse
@@ -407,6 +393,20 @@ def _prepared_permit(ctx, selection, op, payload, target, prepared):
         if (visibility.index(effective_visibility(metadata)) > visibility.index(effective_visibility(prior))
                 or prior.get('remote_allowed') is False and metadata.get('remote_allowed') is not False):
             return None, 'conflict'
+    if op == 'rule_add':
+        from beyin_v3_selection_content import _final_rule_reason
+        reason = _final_rule_reason(ctx, target, source, current, document,
+                                    text=payload['text'] if bind_rule_text else None)
+    elif op == 'rule_update':
+        from beyin_v3_selection_content import _excluded, _raw_change
+        if _excluded(ctx, source):
+            return None, 'sensitive'
+        result = _raw_change(ctx, target, op, payload, current)
+        reason = result.get('reason')
+        if reason == 'unchanged' or reason is None and result.get('final') != raw:
+            reason = 'conflict'
+    if reason:
+        return None, reason
     return _Permit(ctx, owner, op, source, hashlib.sha256(raw).hexdigest(), expected), None
 
 
@@ -480,6 +480,10 @@ def evaluate(context, selection: dict, operation: str, proposed_change: dict, *,
         if reason is None and check_source and any(
                 key in proposed_change for key in ('source', 'refs', 'preference_override')):
             reason = _source_policy(ctx, view, proposed_change, target)
+        if reason is None and operation in ('rule_add', 'rule_update'):
+            from beyin_v3_selection_content import _new_item, _scope_reason
+            item = _new_item(proposed_change['text' if operation == 'rule_add' else 'new_item'])
+            reason = _scope_reason(ctx, target, item)
         if reason:
             return result('skipped', reason)
         permit = None
@@ -534,6 +538,10 @@ def _publication_check(ctx, accepted, changes, *, remaining=None):
     if (source is None or changes[0]['target'] != source
             or len(changes) > 1 and not callable(accepted.get('authorize_extra'))):
         return outcome(ctx, selection['harness'], session, 'skipped', 'ambiguous_scope', kind)
+    if op in ('rule_add', 'rule_update') and (
+            len(changes) != 1 or 'rule_parent' in accepted
+            and _root((ctx.vault / source).parent) != accepted['rule_parent']):
+        return outcome(ctx, selection['harness'], session, 'skipped', 'conflict', kind)
     compact = (ctx.vault / source).parent if kind == 'global_rule' else None
     for index in slots:
         change = changes[index]
@@ -549,8 +557,11 @@ def _publication_check(ctx, accepted, changes, *, remaining=None):
         previous = change['previous']
         expected = payload['expected_revision'] if op == 'task_update' else previous['digest'] if previous else None
         prepared = {'target': source, 'expected': expected, 'final': change['final']}
-        _, reason = _prepared_permit(ctx, selection, op, payload, target, prepared)
+        _, reason = _prepared_permit(ctx, selection, op, payload, target, prepared,
+                                     bind_rule_text='rule_parent' in accepted)
         if reason:
+            if reason == 'invalid_request':
+                return cli_error()
             return outcome(ctx, selection['harness'], session, 'skipped', reason, kind)
     if inspect_state(ctx) != view:
         return outcome(ctx, selection['harness'], session, 'skipped', 'conflict', kind)
@@ -572,6 +583,8 @@ def _approval_check(ctx, accepted, changes, slots, view):
     harness = request['selection']['harness']
 
     def skipped(reason):
+        if reason == 'invalid_request':
+            return cli_error()
         return outcome(ctx, harness, None, 'skipped', reason, kind)
 
     authority = accepted['authorize']()
@@ -585,13 +598,17 @@ def _approval_check(ctx, accepted, changes, slots, view):
         if (len(sources) != 1 or Path(sources[0]).name != name or request['selection']['scope'] == 'global'
                 and sources[0] != f'notes/{name}'):
             return skipped('conflict')
-    elif kind == 'global_rule':
-        from beyin_v3_companion import directory
-        companion = directory(ctx.vault, strict=True)
-        if companion is None or sources != ((companion / 'Kurallar.md').relative_to(ctx.vault).as_posix(),):
+    else:
+        from beyin_v3_selection_content import _rule_source
+        # The live approval caller supplies the project proof after rechecking its sources.
+        target = authority.get('project_target')
+        if (kind == 'project_rule') != (target is not None):
+            return skipped('ambiguous_scope')
+        source = _rule_source(ctx, target)
+        if source is None or sources != (source,):
             return skipped('conflict')
     with closing(open_store(ctx, readonly=True)) as db:
-        row = db.execute('SELECT destination FROM suggestions WHERE id=? AND revision=? AND expires_at>?',
+        row = db.execute('SELECT destination,text FROM suggestions WHERE id=? AND revision=? AND expires_at>?',
                          (item, revision, _microseconds(ctx.now()))).fetchone()
     if row is None or row['destination'] != destination or inspect_state(ctx) != view:
         return skipped('conflict')
@@ -606,13 +623,88 @@ def _approval_check(ctx, accepted, changes, slots, view):
             if (change['previous'] is not None or metadata.get('kind') != 'note'
                     or metadata.get('visibility') != 'internal' or metadata.get('remote_allowed') is not False):
                 return skipped('conflict')
+        else:
+            from beyin_v3_selection_content import _final_rule_reason
+            current = _read_source(ctx, source)
+            reason = _final_rule_reason(ctx, target, source, current, final, text=row['text'])
+            if reason:
+                return skipped(reason)
     compact = (ctx.vault / sources[0]).parent if kind == 'global_rule' else None
     return {'accepted': True, 'kind': kind, 'target': None, 'compact': compact, 'session': None,
             'binding': [authority['generation'], authority['binding'], list(sources), item, revision]}
 
 
+def _dispatch_rule(ctx, request):
+    from contextlib import nullcontext
+    from beyin_v3_compact import _compact_lock, _LockError
+    from beyin_v3_selection_content import _excluded, _rule_source, rule_change
+    from beyin_v3_selection_publish import _admission, _transaction, publish, reconcile_pending
+    from beyin_v3_selection_store import finish, reserve
+
+    op, selection, payload = request['op'], request['selection'], request['payload']
+    decision = evaluate(ctx, selection, op, payload, check_freshness=False)
+    if not decision.get('accepted'):
+        return decision
+    kind, session = decision['target_kind'], decision['session']
+
+    def result(reason):
+        status = ('unchanged' if reason == 'unchanged' else 'error'
+                  if reason in ('config_error', 'invalid_request', 'storage_error', 'lock_timeout')
+                  else 'skipped')
+        return outcome(ctx, selection['harness'], session, status, reason, kind)
+
+    reconcile_pending(ctx)
+    accepted = {'route': 'direct', 'request': request}
+    try:
+        with notes.vault_locked(ctx.vault):
+            checked = evaluate(ctx, selection, op, payload, check_freshness=False)
+            if not checked.get('accepted'):
+                return checked
+            if checked['target'] != decision['target'] or checked['session'] != session:
+                return result('conflict')
+            target = checked['target']
+            source = _rule_source(ctx, target)
+            if source is None:
+                return result('ambiguous_scope')
+            if _excluded(ctx, source):
+                return result('sensitive')
+            directory = (ctx.vault / source).parent
+            _, _, marker, state = _admission(ctx, accepted)
+            if state is None and abs(ctx.now() - _issued_at(selection)) > timedelta(minutes=5):
+                return result('expired')
+            parent = _root(directory)
+            if target is None and parent is None:
+                if op != 'rule_add' or state is not None:
+                    return result('conflict')
+                directory.mkdir(mode=0o700)
+                parent = _root(directory)
+            compact_lock = _compact_lock(directory) if target is None else nullcontext()
+            with compact_lock:
+                if _rule_source(ctx, target) != source or not parent or _root(directory) != parent:
+                    return result('conflict')
+                replay = state in ('written', 'unchanged')
+                change = {'reason': 'unchanged'} if replay else rule_change(ctx, target, op, payload)
+                if 'reason' in change:
+                    reason = change['reason']
+                    if reason != 'unchanged':
+                        return result(reason)
+                    if marker is not None:
+                        return result('conflict')
+                    with _transaction(ctx) as (db, _):
+                        reserved = reserve(db, ctx, request, 'direct', target or {}, resume=True)
+                        if reserved.get('accepted'):
+                            finish(db, reserved['key'], 'unchanged')
+                    return result(reserved.get('reason', reserved.get('status', 'unchanged')))
+            accepted['rule_parent'] = parent
+            return publish(ctx, accepted, (change,))
+    except (notes.NoteConflict, TimeoutError):
+        return result('lock_timeout')
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, _LockError):
+        return result('storage_error')
+
+
 def dispatch(ctx, request: dict, *, route='direct') -> dict:
-    """Route bodyless controls and preflight content. No content writer is bound here yet."""
+    """Route bodyless controls and admitted selective writes."""
     try:
         _validate(request)
         if route != 'direct':
@@ -629,6 +721,8 @@ def dispatch(ctx, request: dict, *, route='direct') -> dict:
             return sessions.block_session(ctx, harness, session)
         if op == 'deny_content':
             return outcome(ctx, harness, None, 'skipped', 'no_save', 'none')
+        if op in ('rule_add', 'rule_update'):
+            return _dispatch_rule(ctx, request)
         decision = evaluate(ctx, selection, op, request['payload'])
         if not decision.get('accepted'):
             return decision
