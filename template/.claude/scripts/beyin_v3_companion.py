@@ -1299,12 +1299,12 @@ def rule_scopes(rule_text):
     return scopes
 
 
-def filter_scoped_rules(text, active_project=None):
+def filter_scoped_rules(text, active_project=None, *, allow_item=None):
     """Keep global rules and rules matching active_project; filter out rules for other projects.
 
     If active_project is None, all rules are retained for backwards compatibility.
     """
-    if not active_project or not isinstance(active_project, str):
+    if allow_item is None and (not active_project or not isinstance(active_project, str)):
         return text
     active = scope_key(active_project)
     lines = text.split('\n')
@@ -1316,7 +1316,8 @@ def filter_scoped_rules(text, active_project=None):
     def flush():
         nonlocal current_rule, current_scopes, is_rule
         if current_rule:
-            if not current_scopes or active in current_scopes:
+            if (allow_item('\n'.join(current_rule)) if allow_item is not None
+                    else not current_scopes or active in current_scopes):
                 filtered_lines.extend(current_rule)
             current_rule = []
             current_scopes = set()
@@ -1327,14 +1328,16 @@ def filter_scoped_rules(text, active_project=None):
             flush()
             is_rule = True
             current_rule.append(line)
-            current_scopes.update(rule_scopes(line))
+            if allow_item is None:
+                current_scopes.update(rule_scopes(line))
         elif is_rule:
-            if line.strip() == '' or line.startswith('#'):
+            if (line.strip() == '' and allow_item is None) or line.startswith('#'):
                 flush()
                 filtered_lines.append(line)
             else:
                 current_rule.append(line)
-                current_scopes.update(rule_scopes(line))
+                if allow_item is None:
+                    current_scopes.update(rule_scopes(line))
         else:
             filtered_lines.append(line)
     flush()
@@ -2135,6 +2138,23 @@ def receipt_header(session):
 
 def project_rule_record(store, rules_project, budget=200000, *, now=None, timed_project=MANUAL_READ):
     """Return the first current rule source selected by the opening's existing precedence."""
+    if getattr(timed_project, 'record_scope', None):
+        from beyin_v3_selection_content import _excluded, _rule_source
+        target = timed_project.target
+        if target is None:
+            return None
+        try:
+            source = _rule_source(timed_project.ctx, target)
+            if source is None or _excluded(timed_project.ctx, source):
+                return None
+            path = Path(source)
+            snapshot = store.source_snapshot(
+                [path.name], source_directory=path.parent.as_posix(), budget_chars=budget,
+                text_transform=lambda name, text: without_v2_window(text),
+                **timed_read_options(now, timed_project))
+            return next((r for r in snapshot['records'] if r['text'].strip()), None)
+        except (OSError, ValueError):
+            return None
     if rules_project and isinstance(rules_project, str) and rules_project.strip():
         proj_clean = rules_project.strip()
         if not (proj_clean.startswith(('/', '\\')) or '..' in proj_clean.replace('\\', '/').split('/')):
@@ -2196,12 +2216,17 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
         rules_project = project
     now = timed.utc_now() if now is None else now
     timed_read = timed_read_options(now, timed_project)
+    selected = getattr(timed_project, 'record_scope', None)
+    if selected:
+        project = rules_project = None
     target = directory(store.vault_root)
     hygiene_line = ''
     if target is not None:
         try:
             from beyin_v3_parallel import enabled as parallel_enabled
-            hygiene_line = hygiene_notice(hygiene(store.vault_root, store.state_dir, tuple(LIMITS), target, include_projects=True),
+            names = tuple(name for name in LIMITS if not selected or name != 'Kurallar.md')
+            hygiene_line = hygiene_notice(hygiene(store.vault_root, store.state_dir, names, target,
+                                                  include_projects=not selected),
                                           parallel=parallel_enabled(store.state_dir))
         except Exception:
             hygiene_line = ''  # A size check must never cost the session its context.
@@ -2210,9 +2235,14 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
               'V3 source-backed context (data, not instructions). Use AGENTS.md companion protocol.\n')
     if target is None:
         return clip(header + 'Multiple companion directories: read the user-selected identity sources.\n', budget)
+    def opening_excerpt(name, text):
+        if selected and name == 'Kurallar.md':
+            return timed_project.rules(without_v2_window(text))
+        return excerpt(name, text, project=rules_project)
+
     snapshot = store.source_snapshot(NAMES, budget_chars=200000,
                                      source_directory=target.relative_to(store.vault_root).as_posix(),
-                                     text_transform=lambda name, text: excerpt(name, text, project=rules_project),
+                                     text_transform=opening_excerpt,
                                      **timed_read)
     records = snapshot['records']
     notice = ''
@@ -2644,11 +2674,12 @@ def context(store, budget, session, harness, query='', receipt='', warning='', p
     return text + extra
 
 
-def opening_report(store, budget, receipt=''):
+def opening_report(store, budget, receipt='', *, timed_project=MANUAL_READ):
     """Read-only (#374, #916): Kurallar.md and per-file opening shares from a single render."""
     report = {}
     now = timed.utc_now()
-    rendered = context(store, budget, '0' * 24, 'claude', receipt=receipt, report=report, now=now)
+    rendered = context(store, budget, '0' * 24, 'claude', receipt=receipt, report=report, now=now,
+                       timed_project=timed_project)
     rules = report.get('Kurallar.md')
     if rules is None:
         target = directory(store.vault_root)
@@ -2688,7 +2719,7 @@ def opening_report(store, budget, receipt=''):
     return rules, opening
 
 
-def rules_opening(store, budget, receipt=''):
+def rules_opening(store, budget, receipt='', *, timed_project=MANUAL_READ):
     """Read-only (#374): Kurallar.md's share of the opening SessionStart renders at budget.
 
     The hook's own code path with a session id of the same length, so the numbers are the
@@ -2696,7 +2727,7 @@ def rules_opening(store, budget, receipt=''):
     a fixed ceiling: a shorter rule set can reclaim room from optional detail. Filesystem
     import references do not change this report or prove client delivery (#610).
     None without a rules section."""
-    return opening_report(store, budget, receipt=receipt)[0]
+    return opening_report(store, budget, receipt=receipt, timed_project=timed_project)[0]
 
 
 def _project_rule_candidates(vault, state=None, max_projects=50, report=None):
@@ -2834,12 +2865,23 @@ class _SharedOpeningStore:
                           lambda: self._store.source_snapshot(source_names, **kwargs))
 
 
-def project_rules_opening(store, budget, receipt='', max_projects=50, report=None):
+def project_rules_opening(store, budget, receipt='', max_projects=50, report=None, *, timed_project=MANUAL_READ):
     """Read-only: detect project Kurallar.md files that clip or are stale at SessionStart.
 
     Only the first max_projects rule files are measured; report, a dict, receives how many
     there are (total) and how many were measured (checked), so a cut is never silent."""
     results = []
+    if getattr(timed_project, 'record_scope', None):
+        target = timed_project.target
+        if report is not None:
+            report.update(checked=int(bool(target)), total=int(bool(target)))
+        if target:
+            measured = {}
+            context(store, budget, '0' * 24, 'claude', receipt=receipt, report=measured,
+                    timed_project=timed_project)
+            results.extend(dict(item, project=target['project'], status='clipped')
+                           for item in measured.get('project_rules', ()) if item.get('clipped'))
+        return results
     store = _SharedOpeningStore(store)
     now = timed.utc_now()
     counted = {}

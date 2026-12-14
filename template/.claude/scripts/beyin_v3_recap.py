@@ -320,6 +320,7 @@ def _collect_tasks(store, db, local_today: date, allowed) -> tuple[list[dict], l
         from beyin_v3 import RETIRED_STATUSES, _status_word, _trusted_record, effective_visibility
         from beyin_v3_hygiene import fold
         from beyin_v3_triage import _unfenced_thread_lines
+        from beyin_v3_timed import is_timed
     except Exception:
         return [], [], True
 
@@ -348,7 +349,7 @@ def _collect_tasks(store, db, local_today: date, allowed) -> tuple[list[dict], l
         if not isinstance(record, dict):
             incomplete = True
             continue
-        if record.get('id') in superseded:
+        if record.get('id') in superseded or is_timed(record):
             continue
         if not _trusted_record(record):
             continue
@@ -486,7 +487,7 @@ def _collect_unreadable_notes(sync_result: dict | None, allowed) -> list[dict]:
 
 
 def _collect_over_limit_files(vault: Path, state: Path | None, store, allowed,
-                             *, max_projects: int = 50) -> tuple[list[dict], bool]:
+                             *, max_projects: int = 50, scope=None) -> tuple[list[dict], bool]:
     """Collect over-limit companion files and clipped Kurallar.md files fail-open."""
     items = []
     seen = set()
@@ -494,11 +495,12 @@ def _collect_over_limit_files(vault: Path, state: Path | None, store, allowed,
     directory = None
     try:
         import beyin_v3_companion as companion
-        report = companion.hygiene(vault, state, include_projects=True)
+        report = companion.hygiene(vault, state, include_projects=scope is None)
         incomplete = report.get('status') == 'ambiguous_directory'
         directory = report.get('directory')
         for name, entry in (report.get('files') or {}).items():
             if (isinstance(entry, dict) and entry.get('over_limit')
+                    and (scope is None or name != 'Kurallar.md')
                     and directory and allowed((Path(directory) / name).as_posix())):
                 label = plain_text(name)
                 if label not in seen:
@@ -536,7 +538,8 @@ def _collect_over_limit_files(vault: Path, state: Path | None, store, allowed,
                 budget = companion.client_budget(
                     'claude', companion.opening_budget(state, prefs.get('context_chars', 8000))
                 )
-                rules = companion.rules_opening(store, budget)
+                scope_options = {'timed_project': scope} if scope is not None else {}
+                rules = companion.rules_opening(store, budget, **scope_options)
                 if rules and rules.get('clipped') and not rules.get('stale') and directory and allowed((Path(directory) / 'Kurallar.md').as_posix()):
                     label = plain_text(rules.get('source') or 'Kurallar.md')
                     if label not in seen:
@@ -549,7 +552,7 @@ def _collect_over_limit_files(vault: Path, state: Path | None, store, allowed,
                         })
                 opening_report = {}
                 for proj in companion.project_rules_opening(store, budget, max_projects=max_projects,
-                                                            report=opening_report) or []:
+                                                            report=opening_report, **scope_options) or []:
                     if proj.get('clipped') and not proj.get('stale') and allowed(proj.get('source') or ''):
                         label = plain_text(proj.get('source') or proj.get('project') or 'Kurallar.md')
                         if label not in seen:
@@ -588,12 +591,38 @@ def collect_daily_summary(
     local_today = today or datetime.now(timezone.utc).astimezone().date()
     now_ts = time.time() if now is None else now
 
+    from beyin_v3_timed import is_timed, utc_now
+    from beyin_v3_selection_content import automatic_scope
+    from beyin_v3_sync import parse
+    from beyin_v3_selection import _read_source
+    from beyin_v3_selection_state import Context
+    ctx = Context(vault, Path(state), utc_now) if state is not None else None
+    scope = automatic_scope(ctx) if ctx is not None else None
+
+    def permanent_ref(source):
+        try:
+            if not allowed(source, reference=True):
+                return False
+            raw = _read_source(ctx, source)
+            return raw is not None and not is_timed(parse(raw.decode('utf-8'))[0])
+        except (OSError, ValueError, TypeError):
+            return False
+
+    items = receipt_result.get('items') or []
+    if items and scope is not None:
+        # Older receipts can still refer to temporary preferences from before
+        # selective writes. Keep their counts, withholding the derived prose.
+        receipt_result = dict(receipt_result, items=[
+            dict(item, summary='', refs=[], links=[], summary_withheld=True)
+            if any(not permanent_ref(ref) for ref in item.get('refs', ())
+                   if isinstance(ref, str) and ref.casefold().endswith('.md'))
+            else item for item in items])
     sessions = _group_receipt_sessions(receipt_result)
     thread_nexts, threads_unavailable = _collect_thread_nexts(vault, state)
     open_tasks, overdue_tasks, tasks_unavailable = _collect_tasks(store, db, local_today, allowed)
     inbox = _collect_inbox(vault, state, now_ts, allowed)
     unreadable_notes = _collect_unreadable_notes(sync_result, allowed)
-    over_limit_files, limits_unavailable = _collect_over_limit_files(vault, state, store, allowed)
+    over_limit_files, limits_unavailable = _collect_over_limit_files(vault, state, store, allowed, scope=scope)
 
     return {
         'days': int(days),

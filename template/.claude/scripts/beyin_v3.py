@@ -1097,7 +1097,7 @@ def preference_scope_value(record: dict, scopes: dict | None) -> str | None:
 
 
 def override_links(candidates: list[dict], eligible: list[dict], scopes: dict | None,
-                   superseded: frozenset = frozenset()) -> dict[str, str]:
+                   superseded: frozenset = frozenset(), *, scoped=None) -> dict[str, str]:
     """Resolve explicit links from read-gated timed candidates to permanent preferences."""
     targets = {unicodedata.normalize("NFC", r[_timed.OVERRIDE_KEY]): []
                for r in candidates if isinstance(r.get(_timed.OVERRIDE_KEY), str)
@@ -1119,7 +1119,7 @@ def override_links(candidates: list[dict], eligible: list[dict], scopes: dict | 
         path = record.get(_timed.OVERRIDE_KEY)
         target = permanent.get(unicodedata.normalize("NFC", path)) if isinstance(path, str) else None
         if target is not None:
-            scope = preference_scope_value(target, scopes)
+            scope = scoped(target) if scoped else preference_scope_value(target, scopes)
             if scope is not None and scope == record.get("preference_scope"):
                 links[record["id"]] = target["id"]
     return links
@@ -1133,6 +1133,11 @@ class _TimedRead:
         self.now = _timed.utc_now() if now is None else now
         self.project = project
         self.scopes = _UNREAD_SCOPES
+        self.automatic = getattr(project, 'record_scope', None)
+
+    def overrides(self, candidates, eligible, superseded):
+        return override_links(candidates, eligible, None if self.automatic else self.project_scopes(),
+                              superseded, scoped=self.automatic)
 
     def project_scopes(self):
         if self.scopes is _UNREAD_SCOPES:
@@ -1149,6 +1154,11 @@ class _TimedRead:
         state = _timed.timed_state(record, self.now)
         if state in ("expired", "invalid"):
             return None
+        if self.automatic:
+            scope = self.automatic(record)
+            if scope is None:
+                return None
+            return dict(record, preference_scope=scope) if state == "active" else record
         if state != "active":
             return record
         try:
@@ -2501,7 +2511,7 @@ class MemoryStore:
             raise ValueError("invalid source snapshot request")
         if audience not in ("public", "internal", "private"):
             raise ValueError("invalid audience")
-        timed_read = _TimedRead(self.vault_root, now, timed_project)
+        timed_read = self._timed_read(now, timed_project)
         allowed = {"public"} if audience == "public" else {"public", "internal"} if audience == "internal" else {"public", "internal", "private"}
         # Decode only rows that can match; the full Python gates below still decide.
         # Markdown-owned records: sync writes markdown_sources(id, source) in the same
@@ -2893,6 +2903,8 @@ class MemoryStore:
         if timed_gate and not rejected_only:
             timed_read = self._timed_read(now, timed_project)
         scopes = None
+        if timed_read is not None and timed_read.automatic:
+            project = None  # A name or a request cannot grant or veto automatic scope.
         if project is not None:
             scopes = timed_read.project_scopes() if timed_read else read_project_scopes(self.vault_root)
         eligible = []
@@ -2908,6 +2920,11 @@ class MemoryStore:
                 record = timed_read.scoped_record(record)
                 if record is None:
                     continue
+                if timed_read.automatic and timed_read.project.shared_rules(record):
+                    # A partial rules document has different source offsets. Its vetted
+                    # items are delivered by the opening, never as searchable excerpts.
+                    if timed_read.project.rules(record.get("text", "")) != record.get("text", ""):
+                        continue
             if project is not None:
                 if scopes is BLOCKED_SCOPE:
                     # A broken map can grant no folder or workspace membership.
@@ -3046,7 +3063,7 @@ class MemoryStore:
         ranked_records = [record for _, record in ranked]
         overrides = {}
         if timed_gate and any(_timed.OVERRIDE_KEY in r for r in ranked_records):
-            overrides = override_links(ranked_records, eligible, timed_project.project_scopes(), superseded)
+            overrides = timed_project.overrides(ranked_records, eligible, superseded)
         if list_mode:
             scored = [dict(record, score=round(float(weight), 3)) for weight, record in ranked]
             result = pack_list_context(scored, limit=limit, budget_chars=budget_chars, stale_count=stale_count,

@@ -973,6 +973,8 @@ def context_for(store, harness, query, project=None, audience="internal", status
     config = settings(store.state_dir)
     records = store._records()
     timed_project = store._timed_read(**timed_read_options(now, timed_project))
+    if timed_project.automatic:
+        project = None
     eligible, stale_count = store._eligible(audience, project, records=records,
                                             timed_project=timed_project)
     superseded = store._superseded_ids(records)
@@ -1004,8 +1006,10 @@ def context_for(store, harness, query, project=None, audience="internal", status
             return pack_context([], limit, budget_chars, stale_count)
     from beyin_v3_evidence import reference, strict_extensions
     records, wider, evidence, extensions = [], {}, {}, {}
-    overrides = (override_links(candidates, eligible, timed_project.project_scopes(), superseded)
-                 if limit and any(OVERRIDE_KEY in r for r in candidates) else {})
+    overrides = {}
+    if limit and any(OVERRIDE_KEY in r for r in candidates):
+        overrides = (timed_project.overrides(candidates, eligible, superseded) if timed_project.automatic
+                     else override_links(candidates, eligible, timed_project.project_scopes(), superseded))
     topic, link_terms = _link_topic(query, terms)
     ranked = search(index, terms, limit, config["floor"], min_shared=min_shared, ignored=ignored,
                     rank_adjustments=adjustments, with_runner_up=True,

@@ -1,4 +1,4 @@
-"""Build and verify single-item rules without writing their Markdown."""
+"""Prepare selective rules and preferences and scope automatic readers."""
 import hashlib
 from pathlib import Path
 import re
@@ -8,10 +8,12 @@ from beyin_v3 import _untrusted, sensitive_excluded
 import beyin_v3_companion as companion
 from beyin_v3_index import dir_key, read as read_exclusions
 import beyin_v3_notes as notes
-from beyin_v3_projects import read_project_scopes
-from beyin_v3_selection_scope import _table
+from beyin_v3_projects import (PROJECT_SCOPES_FILE, _file_stamp, candidate_project_folders,
+                               canonical_directory, read_project_scopes)
+from beyin_v3_selection_scope import _BINDINGS, _table, resolve
 from beyin_v3_selection_state import _root, inspect_state
 from beyin_v3_sync import parse
+from beyin_v3_timed import OVERRIDE_KEY, UNTIL_KEY, timed_state
 
 
 _RULE_OPS = ('rule_add', 'rule_update')
@@ -21,6 +23,220 @@ _DATE = re.compile(r'(?:\*\*\d{4}-\d{2}-\d{2}[ \t]+·\*\*|\d{4}-\d{2}-\d{2}[ \t]
 _HORIZONTAL = re.compile(r'[^\S\r\n\v\f\x1c-\x1f\x85\u2028\u2029]+')
 _GLOBAL = {'global', 'genel', 'all', 'herkes'}
 _EMPTY_MARKUP = re.compile(r'(?:[-+*]|\d+[.)]|#{1,6}|(?:[ \t]*[-*_]){3,})$')
+_MANAGED_PREFERENCE = re.compile(r'tercih-[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.md')
+_SCOPE_MARKER = re.compile(r'(?i)\b(?:scope|kapsam):')
+
+
+def today_change(ctx, target, payload: dict, accepted_at) -> dict:
+    """Build the exact document from the reserved acceptance time and expiry."""
+    from beyin_v3 import preference_scope_value
+    from beyin_v3_projections import render
+    from beyin_v3_selection import _publication_target
+
+    source = _publication_target(ctx, 'preference_create', payload, target, payload)
+    metadata = {'kind': 'preference', UNTIL_KEY: payload['expires_at']}
+    if target:
+        metadata.update(project=target['project'], project_id=target['project_id'])
+        if preference_scope_value(metadata, None) is None:
+            return {'reason': 'ambiguous_scope'}
+    if OVERRIDE_KEY in payload:
+        metadata[OVERRIDE_KEY] = payload[OVERRIDE_KEY]
+    if timed_state(metadata, accepted_at) != 'active':
+        return {'reason': 'expired'}
+    if _excluded(ctx, source):
+        return {'reason': 'sensitive'}
+    raw = render(metadata, payload['text'] + '\n')
+    return {'target': source, 'previous': None, 'final': raw.encode('utf-8')}
+
+
+class AutomaticScope:
+    """One read's strictly verified target and the known project boundaries."""
+
+    def __init__(self, ctx, view, target=None):
+        self.ctx = ctx
+        self._target = None
+        self._stamps = {}
+        self.folders = {}
+        self.conventional = {'projects', 'projeler'}
+        self.complete = False
+        self.roots = []
+        self.identity = None
+        self.companion = companion.directory(ctx.vault)
+        try:
+            self.conventional.update(name.casefold() for name in candidate_project_folders(ctx.vault))
+            scopes = read_project_scopes(ctx.vault, strict=True)
+            if scopes:
+                for parts in scopes['blocked'] | scopes['missing_folders']:
+                    self.folders[parts] = None
+                for parts, (name, _) in scopes['folders'].items():
+                    names = self.folders.setdefault(parts, set())
+                    if names is not None:
+                        names.add(name)
+                    path = ctx.vault.joinpath(*parts)
+                    self.roots.append((parts, path))
+            if view['mode'] == 'on':
+                rows, _, revision = _table(ctx, view)
+                for row in rows:
+                    parts = Path(row['folder']).parts
+                    names = self.folders.setdefault(parts, set())
+                    if names is not None:
+                        names.add(row['project'])
+                    self.roots.append((parts, Path(row['root'])))
+                self.complete = True
+            if target:
+                self._stamps = {
+                    ctx.vault / PROJECT_SCOPES_FILE: scopes['revision'][:-1] if scopes else None,
+                    ctx.state / 'selective' / _BINDINGS: revision[:-1] if revision else None,
+                }
+                for path in (ctx.state / 'selective/config.json',
+                             ctx.vault / notes.LOCAL_DIRECTORY / 'selective.json'):
+                    self._stamps[path] = _file_stamp(path.lstat())
+                self.identity = _root(ctx.vault / target['folder'])
+                if inspect_state(ctx) == view:
+                    self._target = target
+        except (OSError, ValueError, TypeError, RuntimeError):
+            pass
+
+    @property
+    def target(self):
+        if self._target is None:
+            return None
+        try:
+            for path, expected in self._stamps.items():
+                try:
+                    actual = _file_stamp(path.lstat())
+                except FileNotFoundError:
+                    actual = None
+                if actual != expected:
+                    return None
+        except OSError:
+            return None
+        return self._target
+
+    def record_scope(self, record):
+        """Resolve scope by physical source first. Metadata can only narrow it."""
+        source = record.get('source')
+        if not isinstance(source, str):
+            return None
+        path = Path(source)
+        if not path.parts or path.is_absolute() or path.drive or '..' in path.parts:
+            return None
+        parts = path.parts[:-1]
+        folder = next((parts[:n] for n in range(len(parts), -1, -1)
+                       if parts[:n] in self.folders), None)
+        if folder is None:
+            if ('project_id' in record or record.get('project') or record.get('workspace_readers')
+                    or parts and parts[0].casefold() in self.conventional
+                    or path.name in _RULE_NAMES and not self.shared_rules(record)):
+                return None
+            # With a damaged map, only independently global locations are safe.
+            if not self.complete and parts:
+                common = self.companion
+                if parts[0] != 'notes' and (common is None or not (self.ctx.vault / path).is_relative_to(common)):
+                    return None
+            return 'global'
+        target = self.target
+        if (target is None or not self.folders[folder] or folder != Path(target['folder']).parts
+                or (('project_id' in record or _MANAGED_PREFERENCE.fullmatch(path.name))
+                    and record.get('project_id') != target['project_id'])):
+            return None
+        try:
+            if not self.identity or _root(self.ctx.vault.joinpath(*folder)) != self.identity:
+                return None
+            from beyin_v3_selection_scope import _no_nested_checkout
+            if not _no_nested_checkout(self.ctx.vault / path.parent, self.ctx.vault.joinpath(*folder)):
+                return None
+        except (OSError, ValueError):
+            return None
+        from beyin_v3 import preference_scope_value
+        return preference_scope_value(target, None)
+
+    def shared_rules(self, record):
+        return (self.companion is not None
+                and self.ctx.vault / record['source'] == self.companion / 'Kurallar.md')
+
+    def rules(self, text):
+        """Keep complete items only when every scope tag proves the same target."""
+        aliases = {}
+        for parts, names in self.folders.items():
+            for alias in {'/'.join(parts), *(names or ())}:
+                aliases.setdefault(companion.scope_key(alias), set()).add(parts)
+
+        target = self.target
+
+        def allowed(item):
+            tags = list(companion.SCOPE_TAG.finditer(item))
+            if (len(tags) != len(_SCOPE_MARKER.findall(item))
+                    or any(not match[1] and match.start() and item[match.start() - 1] == '['
+                           for match in tags)
+                    or any(not part.strip() for match in tags for part in (match[1] or match[2]).split(','))):
+                return False
+            names = companion.rule_scopes(item)
+            if not names:
+                return True
+            if target is None or not self.complete or any(
+                    companion.scope_key(tag) in _GLOBAL
+                    for match in tags
+                    for tag in (match[1] or match[2]).split(',')):
+                return False
+            parts = Path(target['folder']).parts
+            if any(aliases.get(name) != {parts} for name in names):
+                return False
+            return any(resolve(self.ctx, (root,), root) == target
+                       for folder, root in self.roots if folder == parts)
+
+        return companion.filter_scoped_rules(text, allow_item=allowed)
+
+
+def automatic_scope(ctx, harness=None, payload=None):
+    """Derive the automatic read scope from an original client event or no session."""
+    from beyin_v3_selection_session import (
+        _ERRORS, _IDENTITY_ENV, _event_identity, _hash, _native_roots, _record, _row, _store,
+        _verified_roots, blocked,
+    )
+
+    view = inspect_state(ctx)
+    if view['mode'] in ('legacy', 'off'):
+        return None
+    target = None
+    if view['mode'] == 'on' and isinstance(harness, str) and harness in _IDENTITY_ENV and payload:
+        try:
+            identity = _event_identity(harness, payload)
+            key = (view['vault_id'], harness, _hash(identity)) if identity else None
+
+            def original_record():
+                if key is not None:
+                    with _store(ctx, view) as db:
+                        row = _row(db, key)
+                        if row and not row['closed'] and row['config_id'] == view['config_id']:
+                            return _record(db, key, row)
+                return None
+
+            record = original_record()
+            if record and record['binding'] and not blocked(ctx, record):
+                current = _verified_roots(record['current_roots'])
+                opened = _verified_roots(record['opening_roots'])
+                actual = tuple(canonical_directory(root) for root in _native_roots(harness, payload))
+                within = all(any(root.is_relative_to(parent) for parent in current) for root in actual)
+                roots = tuple(dict.fromkeys((*current, *actual)))
+                resolved = resolve(ctx, roots, actual[0]) if within else None
+                if (resolved
+                        and resolved['project_id'] == record['project_id']
+                        and resolved['binding'] == record['binding']
+                        and (current == opened or resolve(ctx, opened, opened[0]) == resolved)
+                        and original_record() == record and inspect_state(ctx) == view):
+                    target = resolved
+        except _ERRORS:
+            pass
+    scope = AutomaticScope(ctx, view, target)
+    if target and resolve(ctx, roots, actual[0]) != target:
+        scope._target = None
+    return scope
+
+
+def visible_for_session(ctx, record: dict, session: dict) -> bool:
+    scope = automatic_scope(ctx, session.get('harness'), session)
+    return scope is None or scope.record_scope(record) is not None
 
 
 def normalize(text: str) -> str:

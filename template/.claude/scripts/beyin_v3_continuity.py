@@ -12,7 +12,7 @@ import tempfile
 import time
 import unicodedata
 
-from beyin_v3 import HARNESSES, STOPWORDS, CONTEXT_MARKER, MANUAL_READ, _tokens, override_links, pack_context
+from beyin_v3 import HARNESSES, STOPWORDS, CONTEXT_MARKER, MANUAL_READ, _tokens, pack_context
 from beyin_v3_projects import timed_read_options
 from beyin_v3_timed import OVERRIDE_KEY, is_timed
 
@@ -130,7 +130,7 @@ def _current(store, saved, timed_now=None, timed_project=MANUAL_READ):
     from beyin_v3_passage import pool, settings
     config = settings(store.state_dir)
     by_id = {r['id']: r for r in pool(store, eligible, exclude=config['exclude'], superseded=superseded)
-             if not r.get('text_truncated')}
+             if not r.get('text_truncated') and not (read.automatic and is_timed(r))}
     records = []
     for ref in saved['refs']:
         if not isinstance(ref, dict):
@@ -156,7 +156,7 @@ def _current(store, saved, timed_now=None, timed_project=MANUAL_READ):
             candidates = pool(store, eligible + extra, exclude=config['exclude'], superseded=superseded,
                               strict_keep=config.get('strict_keep', ()))
             if any(OVERRIDE_KEY in r for r in candidates):
-                links = override_links(candidates, eligible + extra, read.project_scopes(), superseded)
+                links = read.overrides(candidates, eligible + extra, superseded)
                 if ids.intersection(links.values()):
                     return []
     return records
@@ -229,7 +229,7 @@ def resolve(store, harness, session, query, local, *, budget_chars, project=None
     familiar = vocabulary | ACTIONS | DEICTIC | GENERIC
     if terms - familiar and not plain:
         return local, False
-    overrides = (override_links(selected, records, read.project_scopes())
+    overrides = (read.overrides(selected, records, frozenset())
                  if any(OVERRIDE_KEY in r for r in selected) else {})
     context = pack_context(selected, MAX_REFS, budget_chars, overrides=overrides)
     context['continuity'] = 'local_source_refs'
@@ -261,7 +261,8 @@ def _delivered_literal(query, records):
     return False
 
 
-def remember(store, harness, session, query, delivered, *, inherited=False, now=None):
+def remember(store, harness, session, query, delivered, *, inherited=False, now=None,
+             timed_project=MANUAL_READ):
     """Persist hash-bound delivered ranges, never source text or a raw prompt."""
     path = _path(store, harness, session)
     if path is None:
@@ -270,6 +271,8 @@ def remember(store, harness, session, query, delivered, *, inherited=False, now=
         return  # Do not refresh the concrete-topic TTL with an endless vague chain.
     terms = _tokens(query) - STOPWORDS
     records = delivered.get('records', [])
+    if getattr(timed_project, 'record_scope', None):
+        records = [r for r in records if not is_timed(r)]
     projects = {r.get('project') for r in records}
     if (not terms or terms & (FAREWELL | SHIFT) or not records or len(projects) != 1 or
             (next(iter(projects)) is not None and not isinstance(next(iter(projects)), str))):

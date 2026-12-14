@@ -233,7 +233,8 @@ def _read_source(ctx, source):
 
 
 def _source_policy(ctx, view, payload, target):
-    from beyin_v3 import _untrusted, effective_visibility, sensitive_excluded
+    from beyin_v3 import (MemoryStore, RETIRED_STATUSES, _rejected_inference, _status_word, _untrusted,
+                          effective_visibility, sensitive_excluded)
     from beyin_v3_companion import directory
     from beyin_v3_index import dir_key, read as read_exclusions
     from beyin_v3_source_paths import scan_skips_dir, scan_skips_file, stamped_copy
@@ -303,10 +304,23 @@ def _source_policy(ctx, view, payload, target):
         else:
             if effective_visibility(metadata) == 'private':
                 return 'sensitive'
-            if name == payload.get('preference_override') and (
-                    metadata.get('kind') != 'preference' or metadata.get('preference_until') is not None
-                    or metadata.get('project_id') != project):
-                return 'conflict'
+            if name == payload.get('preference_override'):
+                from beyin_v3_selection_content import AutomaticScope
+                from beyin_v3_timed import is_timed
+                scope = AutomaticScope(ctx, view, target).record_scope(dict(metadata, source=name))
+                wanted = 'project:' + target['project'] if target else 'global'
+                if scope != wanted:
+                    return 'ambiguous_scope'
+                if (metadata.get('kind') != 'preference' or is_timed(metadata)
+                        or _rejected_inference(metadata) or _status_word(metadata) in RETIRED_STATUSES):
+                    return 'conflict'
+                database = ctx.state / 'memory.sqlite3'
+                if database.is_file() and not database.is_symlink():
+                    store = MemoryStore(ctx.state, ctx.vault, read_only=True)
+                    records = store._records()
+                    retired = store._superseded_ids(records)
+                    if any(r.get('source') == name and r['id'] in retired for r in records):
+                        return 'conflict'
             reason = _scan(ctx, document)
         if reason:
             return reason
@@ -350,7 +364,8 @@ def _publication_target(ctx, op, payload, target, selection):
     return None
 
 
-def _prepared_permit(ctx, selection, op, payload, target, prepared, *, bind_rule_text=True):
+def _prepared_permit(ctx, selection, op, payload, target, prepared, *,
+                     bind_rule_text=True, preference_reservation=None):
     """Check the writer's final document while it owns the vault lock."""
     from beyin_v3 import _untrusted, effective_visibility, sensitive_source
     from beyin_v3_sync import parse
@@ -387,6 +402,18 @@ def _prepared_permit(ctx, selection, op, payload, target, prepared, *, bind_rule
         return None, 'conflict'
     if metadata.get('project_id') not in (None, target['project_id'] if target else None):
         return None, 'ambiguous_scope'
+    if op == 'preference_create':
+        from beyin_v3_selection_content import today_change
+        if preference_reservation is None:
+            return None, 'conflict'
+        accepted_at, expiry = preference_reservation
+        change = today_change(ctx, target, dict(payload, request_id=selection['request_id'],
+                                                expires_at=expiry), accepted_at)
+        if (target and metadata.get('project_id') != target['project_id']
+                or target is None and 'project_id' in metadata):
+            return None, 'ambiguous_scope'
+        if 'reason' in change or change['final'] != raw:
+            return None, change.get('reason', 'conflict')
     if current is not None:
         prior = parse(notes.decode_utf8(current))[0]
         visibility = ('private', 'internal', 'public')
@@ -463,19 +490,27 @@ def evaluate(context, selection: dict, operation: str, proposed_change: dict, *,
                 return result('skipped', 'ambiguous_scope')
         else:
             target = None
-        now = ctx.now()
-        if now.tzinfo is None or now.utcoffset() != timedelta(0):
-            return result('error', 'config_error')
+        try:
+            now = ctx.now()
+        except (OSError, ValueError, OverflowError, TypeError):
+            return result('skipped', 'expired') if kind == 'today' else result('error', 'config_error')
+        if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() != timedelta(0):
+            return result('skipped', 'expired') if kind == 'today' else result('error', 'config_error')
         issued = _issued_at(selection)
         if check_freshness and abs(now - issued) > timedelta(minutes=5):
             return result('skipped', 'expired')
         expires = None
         if kind == 'today' and check_freshness:
             import time
-            from beyin_v3_timed import next_local_day_start
-            if time.localtime(now.timestamp())[:3] != time.localtime(issued.timestamp())[:3]:
+            from beyin_v3_timed import next_local_day_start, parse_instant
+            try:
+                same_day = time.localtime(now.timestamp())[:3] == time.localtime(issued.timestamp())[:3]
+                expires = next_local_day_start(now) if same_day else None
+            except (OSError, ValueError, OverflowError, TypeError):
+                expires = None
+            deadline = parse_instant(expires)
+            if deadline is None or deadline <= now:
                 return result('skipped', 'expired')
-            expires = next_local_day_start(now)
         reason = _scan(ctx, proposed_change)
         if reason is None and check_source and any(
                 key in proposed_change for key in ('source', 'refs', 'preference_override')):
@@ -488,7 +523,8 @@ def evaluate(context, selection: dict, operation: str, proposed_change: dict, *,
             return result('skipped', reason)
         permit = None
         if prepared is not None:
-            permit, reason = _prepared_permit(ctx, selection, operation, proposed_change, target, prepared)
+            permit, reason = _prepared_permit(ctx, selection, operation, proposed_change, target, prepared,
+                                              preference_reservation=(now, expires) if expires else None)
             if reason:
                 return result('skipped', reason)
         if (inspect_state(ctx) != view or sessions.lookup(ctx, harness, reference) != record
@@ -542,6 +578,23 @@ def _publication_check(ctx, accepted, changes, *, remaining=None):
             len(changes) != 1 or 'rule_parent' in accepted
             and _root((ctx.vault / source).parent) != accepted['rule_parent']):
         return outcome(ctx, selection['harness'], session, 'skipped', 'conflict', kind)
+    preference_reservation = None
+    if op == 'preference_create':
+        if len(changes) != 1 or changes[0]['previous'] is not None:
+            return outcome(ctx, selection['harness'], session, 'skipped', 'conflict', kind)
+        from contextlib import closing
+        from beyin_v3_selection_store import _EPOCH, _MICROSECOND, open_store
+        with closing(open_store(ctx, readonly=True)) as db:
+            row = db.execute('SELECT accepted_at, expires_at FROM requests '
+                             'WHERE vault_id=? AND harness=? AND request_id=?',
+                             (view['vault_id'], selection['harness'], selection['request_id'])).fetchone()
+        if row is None or row['expires_at'] is None:
+            return outcome(ctx, selection['harness'], session, 'skipped', 'conflict', kind)
+        start = _EPOCH + row['accepted_at'] * _MICROSECOND
+        end = _EPOCH + row['expires_at'] * _MICROSECOND
+        if decision['accepted_at'] >= end:
+            return outcome(ctx, selection['harness'], session, 'skipped', 'expired', kind)
+        preference_reservation = start, end.isoformat(timespec='seconds').replace('+00:00', 'Z')
     compact = (ctx.vault / source).parent if kind == 'global_rule' else None
     for index in slots:
         change = changes[index]
@@ -558,7 +611,8 @@ def _publication_check(ctx, accepted, changes, *, remaining=None):
         expected = payload['expected_revision'] if op == 'task_update' else previous['digest'] if previous else None
         prepared = {'target': source, 'expected': expected, 'final': change['final']}
         _, reason = _prepared_permit(ctx, selection, op, payload, target, prepared,
-                                     bind_rule_text='rule_parent' in accepted)
+                                     bind_rule_text='rule_parent' in accepted,
+                                     preference_reservation=preference_reservation)
         if reason:
             if reason == 'invalid_request':
                 return cli_error()
@@ -703,6 +757,64 @@ def _dispatch_rule(ctx, request):
         return result('storage_error')
 
 
+def _dispatch_today(ctx, request):
+    from beyin_v3_selection_content import _excluded, today_change
+    from beyin_v3_selection_publish import _transaction, publish, reconcile_pending
+    from beyin_v3_selection_store import StoreError, reserve
+
+    op, selection, payload = request['op'], request['selection'], request['payload']
+    decision = evaluate(ctx, selection, op, payload, check_freshness=False)
+    if not decision.get('accepted'):
+        return decision
+
+    def result(status, reason):
+        return outcome(ctx, selection['harness'], decision['session'], status, reason, 'preference')
+
+    reconcile_pending(ctx)
+    try:
+        with notes.vault_locked(ctx.vault):
+            checked = evaluate(ctx, selection, op, payload, check_freshness=False)
+            if not checked.get('accepted'):
+                return checked
+            if checked['target'] != decision['target'] or checked['session'] != decision['session']:
+                return result('skipped', 'conflict')
+            target = checked['target']
+            source = _publication_target(ctx, op, payload, target, selection)
+            if _excluded(ctx, source):
+                return result('skipped', 'sensitive')
+            try:
+                with _transaction(ctx) as (db, _):
+                    reservation = reserve(db, ctx, request, 'direct', target or {}, resume=True)
+                    if reservation.get('accepted'):
+                        accepted_at, expiry = reservation['accepted_at'], reservation['expires_at']
+                        change = today_change(ctx, target, dict(payload, request_id=selection['request_id'],
+                                                                expires_at=expiry), accepted_at)
+                        reason = change.get('reason')
+                        if reason is None:
+                            _, reason = _prepared_permit(
+                                ctx, selection, op, payload, target,
+                                {'target': source, 'expected': None, 'final': change['final']},
+                                preference_reservation=(accepted_at, expiry))
+                        if reason:
+                            db.rollback()
+                            return result('skipped', reason)
+            except StoreError:
+                # The ledger owns first acceptance and computes the deadline. Distinguish
+                # an unresolvable local clock from a storage error without retrying a write.
+                checked = evaluate(ctx, selection, op, payload)
+                return checked if checked.get('reason') == 'expired' else result('error', 'storage_error')
+            if not reservation.get('accepted'):
+                return result(reservation['status'], reservation.get('reason', reservation['status']))
+            parent = (ctx.vault / source).parent
+            if target is None and _root(parent) is None:
+                parent.mkdir(mode=0o700)
+            return publish(ctx, {'route': 'direct', 'request': request}, (change,))
+    except (notes.NoteConflict, TimeoutError):
+        return result('error', 'lock_timeout')
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        return result('error', 'storage_error')
+
+
 def dispatch(ctx, request: dict, *, route='direct') -> dict:
     """Route bodyless controls and admitted selective writes."""
     try:
@@ -723,6 +835,8 @@ def dispatch(ctx, request: dict, *, route='direct') -> dict:
             return outcome(ctx, harness, None, 'skipped', 'no_save', 'none')
         if op in ('rule_add', 'rule_update'):
             return _dispatch_rule(ctx, request)
+        if op == 'preference_create':
+            return _dispatch_today(ctx, request)
         decision = evaluate(ctx, selection, op, request['payload'])
         if not decision.get('accepted'):
             return decision

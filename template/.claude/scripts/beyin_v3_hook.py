@@ -383,7 +383,7 @@ def goal_context(vault, state, harness, event, payload):
         return ''
 
 
-def receipt_context(vault, state, *, learning_review=None):
+def receipt_context(vault, state, *, learning_review=None, selection_scope=None):
     """The newest receipt by its created_at stamp (#112), read from the runtime index."""
     import sqlite3
     try:
@@ -396,7 +396,11 @@ def receipt_context(vault, state, *, learning_review=None):
     # Short read-only timeout: a busy worker must not push SessionStart past the host limit.
     db = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
     try:
-        found = current_receipt(db, vault, state)
+        if selection_scope is None:
+            found = current_receipt(db, vault, state)
+        else:
+            from beyin_v3_bridge import scoped_receipt
+            found = scoped_receipt(db, vault, state, selection_scope)
     except sqlite3.Error:
         found = None
     finally:
@@ -1638,11 +1642,19 @@ def _read_only_reply(vault, state, harness, native, payload, started):
                             busy_timeout=max(0.1, HOOK_BUDGET - 1.0 - (time.monotonic() - started)))
         project = payload.get('project')
         project = project if isinstance(project, str) and project.strip() else None
-        timed_read = {'now': datetime.now(timezone.utc), 'timed_project': trusted_project(vault, payload, harness)}
+        from beyin_v3_selection_content import automatic_scope
+        from beyin_v3_selection_state import Context
+        now = datetime.now(timezone.utc)
+        scope = automatic_scope(Context(vault, state, lambda: now), harness, payload)
+        timed_read = {'now': now, 'timed_project': scope if scope is not None
+                      else trusted_project(vault, payload, harness)}
+        if scope is not None:
+            project = None
         heading = 'V3 read-only context. Recording is unavailable for this session.\n'
         if event == 'SessionStart' or relevant(query):
             limit = client_budget(harness, opening_budget(state, settings['context_chars']))
-            rules_project = project or resolve_active_project(vault, working_directory(payload, harness))
+            rules_project = (project or resolve_active_project(vault, working_directory(payload, harness))
+                             if scope is None else None)
             session = hashlib.sha256(str(raw or 'unknown').encode()).hexdigest()[:24]
 
             def opening(budget):
@@ -1782,6 +1794,7 @@ def main(*, grant_origin=None):
             payload = json.loads((sys.stdin.read(1_000_000) if raw_stdin is None else raw_stdin).lstrip("\ufeff").strip() or "{}")
         event = payload.get("hook_event_name", args.event)
         native = (args.event or payload.get('hookEventName', event)) if args.harness == 'antigravity' else event
+        original_payload = dict(payload)
         if (not args.metadata_only and args.harness in ('claude', 'codex', 'antigravity')
                 and (native in EVENTS or native == 'PreInvocation') and payload.get('no_memory') is not True
                 and not os.environ.get('BEYIN_V3_INTERNAL') and os.environ.get('BEYIN_V3_SKIP') != '1'):
@@ -2160,9 +2173,14 @@ def main(*, grant_origin=None):
             project = payload.get('project')
             project = project if isinstance(project, str) and project.strip() else None
             from beyin_v3_projects import trusted_project
+            from beyin_v3_selection_content import automatic_scope
+            from beyin_v3_selection_state import Context
             now = time.time()
             timed_now = datetime.fromtimestamp(now, timezone.utc)
-            timed_project = trusted_project(vault, payload, args.harness)
+            scope = automatic_scope(Context(vault, state, lambda: timed_now), args.harness, original_payload)
+            timed_project = scope if scope is not None else trusted_project(vault, payload, args.harness)
+            if scope is not None:
+                project = None
             timed_read = dict(now=timed_now, timed_project=timed_project)
             session = hashlib.sha256(str(payload.get('session_id', 'unknown')).encode()).hexdigest()[:24]
             if pending:
@@ -2245,7 +2263,8 @@ def main(*, grant_origin=None):
                     and os.environ.get('BEYIN_V3_NO_RECEIPT_REMINDER') != '1'
                     and not has_opt_out(prompt_text(payload)) and not is_synthetic_prompt(payload)):
                 review = {}
-            receipt = receipt_context(vault, state, learning_review=review)
+            receipt = (receipt_context(vault, state, learning_review=review) if scope is None
+                       else receipt_context(vault, state, selection_scope=scope))
             if review and review['session'] not in (topic_session, session):
                 try:
                     from beyin_v3_dedupe import learning_delivered
@@ -2292,7 +2311,7 @@ def main(*, grant_origin=None):
                 # A project found from it selects the project rules only: as a retrieval scope it
                 # would hide every note that does not carry that project field.
                 rules_project = project
-                if rules_project is None:
+                if rules_project is None and scope is None:
                     from beyin_v3_bridge import working_directory
                     from beyin_v3_projects import resolve_active_project, resolve_project_from_query
                     try:
@@ -2370,7 +2389,8 @@ def main(*, grant_origin=None):
                     try:
                         triggered = resolve_project_from_query(vault, query, store=store, require_trigger=True,
                                                                **timed_read)
-                        if triggered and resolve_active_project(vault, working_directory(payload, args.harness)) in (None, triggered):
+                        if triggered and (scope is not None or resolve_active_project(
+                                vault, working_directory(payload, args.harness)) in (None, triggered)):
                             rule = project_rule_record(store, triggered, **timed_read)
                             if rule:
                                 from beyin_v3_timed import one_line, timed_label
@@ -2393,7 +2413,7 @@ def main(*, grant_origin=None):
                     pass  # Optional local continuity cannot break basic retrieval.
                 # A known directory change can veto a scoped continuation.
                 # It never filters an ordinary search or a shared note.
-                if inherited and project is None and context.get('records'):
+                if scope is None and inherited and project is None and context.get('records'):
                     try:
                         from beyin_v3 import read_project_scopes, record_scope
                         active = resolve_active_project(vault, working_directory(payload, args.harness))
@@ -2522,9 +2542,9 @@ def main(*, grant_origin=None):
                         anchored.evidence = dict(topic_evidence, **getattr(delivered, 'evidence', {}))
                     else:
                         anchored = delivered
-                    remember(store, args.harness, topic_session, query,
-                             anchored,
-                             inherited=inherited, now=now)
+                    scope_options = {'timed_project': scope} if scope is not None else {}
+                    remember(store, args.harness, topic_session, query, anchored,
+                             inherited=inherited, now=now, **scope_options)
                 except (ValueError, OSError):
                     pass
                 if not usage_records and not receipt_only and not abstained:

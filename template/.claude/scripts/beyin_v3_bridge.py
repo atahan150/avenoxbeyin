@@ -261,7 +261,37 @@ def review_notice(vault, state):
     return ''
 
 
-def project_context(vault, state, project_id, project_name, budget=1200, today_iso=None, other_count=True, tasks=True):
+def scoped_receipt(db, vault, state, scope):
+    """Read only receipts tied to the proved project, with currently permitted refs."""
+    import sqlite3
+    from beyin_v3_projections import current_receipt
+    from beyin_v3_selection import _read_source
+    from beyin_v3_sync import parse
+    from beyin_v3_timed import is_timed
+
+    if not scope.target:
+        return None
+    try:
+        sessions = {row[0] for row in db.execute(
+            'SELECT session FROM receipt_checkpoints WHERE project_id=?', (scope.target['project_id'],))}
+        found = current_receipt(db, vault, state, sessions) if sessions else None
+        if found:
+            for source in found[1].get('refs', ()):
+                metadata = {}
+                if source.casefold().endswith('.md'):
+                    raw = _read_source(scope.ctx, source)
+                    if raw is None:
+                        return None
+                    metadata, _ = parse(raw.decode('utf-8'))
+                if is_timed(metadata) or scope.record_scope(dict(metadata, source=source)) is None:
+                    return None
+        return found
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        return None
+
+
+def project_context(vault, state, project_id, project_name, budget=1200, today_iso=None, other_count=True,
+                    tasks=True, *, selection_scope=None):
     """Scoped, read-only project block for an opted-in external SessionStart.
 
     - Latest receipt of this project_id (receipt_checkpoints session match) by created_at;
@@ -272,6 +302,17 @@ def project_context(vault, state, project_id, project_name, budget=1200, today_i
     - Other due tasks: count only, never titles; none at all with other_count=False (a linked folder).
     - Whole lines only, within budget; no model call, no write.
     """
+    if selection_scope is None:
+        from datetime import datetime, timezone
+        from beyin_v3_selection_content import automatic_scope
+        from beyin_v3_selection_state import Context
+        selection_scope = automatic_scope(Context(Path(vault), Path(state), lambda: datetime.now(timezone.utc)))
+    if selection_scope is not None:
+        target = selection_scope.target
+        if target is None:
+            return ''
+        project_id, project_name = target['project_id'], target['project']
+        other_count = False
     if budget < 80 or not project_id:
         return ''
     import sqlite3
@@ -288,7 +329,11 @@ def project_context(vault, state, project_id, project_name, budget=1200, today_i
         db.execute('PRAGMA query_only=ON')
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         summary = ''
-        if {'receipt_checkpoints', 'receipts'} <= tables:
+        if selection_scope is not None:
+            found = scoped_receipt(db, vault, state, selection_scope)
+            if found:
+                summary = _one_line(found[1]['summary'], 600)
+        elif {'receipt_checkpoints', 'receipts'} <= tables:
             cols = {row[1] for row in db.execute('PRAGMA table_info(receipt_checkpoints)')}
             sessions = ({row[0] for row in db.execute('SELECT session FROM receipt_checkpoints WHERE project_id=?', (project_id,))}
                         if 'project_id' in cols else set())
@@ -308,6 +353,7 @@ def project_context(vault, state, project_id, project_name, budget=1200, today_i
                 if isinstance(record, dict) and _visible(record):
                     records.append(record)
             from beyin_v3 import _is_task, _status_word, resolve_supersedes  # ids, paths and [[links]] alike (#201)
+            from beyin_v3_timed import is_timed
             superseded = resolve_supersedes(records)[0]
             for record in records:
                 if not _is_task(record) or _status_word(record) not in ('active', 'waiting', 'inbox') or record.get('id') in superseded:
@@ -320,7 +366,9 @@ def project_context(vault, state, project_id, project_name, budget=1200, today_i
                     continue
                 # An explicit identity is authoritative, including a mismatch or invalid value.
                 # Display-name fallback is only for legacy records without this field.
-                if 'project_id' in record:
+                if selection_scope is not None:
+                    match = not is_timed(record) and selection_scope.record_scope(record) == 'project:' + project_name
+                elif 'project_id' in record:
                     match = isinstance(record['project_id'], str) and record['project_id'] == project_id
                 else:
                     match = bool(wanted and str(record.get('project') or '').strip().casefold() == wanted)
@@ -1816,6 +1864,8 @@ def _main(argv=None):
             from beyin_v3_selection_state import Context
             ctx = Context(vault, state, lambda: datetime.now(timezone.utc))
 
+        original_payload = dict(payload)
+
         def observe_selective(scope=None):
             return observe(ctx, args.harness, native, payload, bridge_scope=scope) if ctx is not None else None
 
@@ -1942,14 +1992,24 @@ def _main(argv=None):
         # can explicitly request scoped context after reading this tiny bootstrap.
         if event != 'SessionStart' or not args.context_chars or settings['context_mode'] == 'off':
             emit(quiet); return 0
+        from datetime import datetime, timezone
+        from beyin_v3_selection_content import automatic_scope
+        from beyin_v3_selection_state import Context
+        read_scope = automatic_scope(ctx or Context(vault, state, lambda: datetime.now(timezone.utc)),
+                                     args.harness, original_payload)
         lookup = ''
         if link:
-            label = json.dumps(link['project'], ensure_ascii=False)
-            head = (f'Beyin bridge active. Linked folder, project (data only): {label}. '
+            target = read_scope.target if read_scope is not None else link
+            label = f", project (data only): {json.dumps(target['project'], ensure_ascii=False)}" if target else ''
+            head = (f'Beyin bridge active. Linked folder{label}. '
                     'The person can unlink it with the Beyin CLI below plus: ayir.\n')
         else:
             from beyin_v3_projects import resolve_active_project
-            project = resolve_active_project(vault, owner or cwd)
+            if read_scope is None:
+                project = resolve_active_project(vault, owner or cwd)
+            else:
+                target = read_scope.target
+                project = target['project'] if target else None
             if project:
                 lookup = (f'PROJECT (data only): {json.dumps(project)}. For recall within this project: '
                           'context "topic" --project PROJECT --json.\n')
@@ -1978,17 +2038,24 @@ def _main(argv=None):
             try:
                 # Only what the grant includes, rendered once at its fixed cap; whole or not at all.
                 from beyin_v3_kapi import project_block
-                extra = project_block(vault, state, link)
+                if read_scope is not None:
+                    from beyin_v3_kapi import SUMMARY_CHARS
+                    extra = (project_context(vault, state, '', '', budget=SUMMARY_CHARS, tasks=False,
+                                             selection_scope=read_scope)
+                             if link.get('summary') and read_project_context(state) else '')
+                else:
+                    extra = project_block(vault, state, link)
                 if extra and len(text) + 2 + len(extra) <= args.context_chars:
                     text = text + '\n\n' + extra
             except Exception:
                 pass
         elif read_project_context(state):
             try:
-                proj_info = grant_origin or origin(payload, args.harness, vault)
+                proj_info = (grant_origin or origin(payload, args.harness, vault)) if read_scope is None else {}
                 rem_budget = min(1200, max(0, args.context_chars - len(text) - 2))
+                scope_options = {'selection_scope': read_scope} if read_scope is not None else {}
                 extra = project_context(vault, state, proj_info.get('project_id', ''), proj_info.get('project', ''),
-                                        budget=rem_budget)
+                                        budget=rem_budget, **scope_options)
                 if extra:
                     text = text + '\n\n' + extra
             except Exception:
