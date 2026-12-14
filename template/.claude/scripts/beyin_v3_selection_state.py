@@ -152,15 +152,24 @@ def never_configured(vault, state) -> bool:
     when neither half exists. A file at the state path cannot hold settings, and a
     missing vault cannot hold the marker: the old writer reports it without writing.
     """
+    def found(path, follow=False):
+        # Only a missing entry is absence; an access error raises and proves nothing.
+        try:
+            return os.stat(path) if follow else os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+
     try:
         vault, state = Path(vault), Path(state)
         # A state root inside the vault can never hold selective settings either.
-        if os.path.lexists(vault) and not vault.is_dir():
+        if found(vault) is not None and not stat.S_ISDIR(os.stat(vault).st_mode):
             return False
         local = vault / notes.LOCAL_DIRECTORY
-        if local.is_symlink() or os.path.lexists(local / 'selective.json'):
+        entry = found(local)
+        if entry is not None and stat.S_ISLNK(entry.st_mode) or found(local / 'selective.json') is not None:
             return False
-        return not state.is_dir() or not os.path.lexists(state / 'selective')
+        root = found(state, follow=True)
+        return root is None or not stat.S_ISDIR(root.st_mode) or found(state / 'selective') is None
     except (OSError, ValueError):
         return False
 

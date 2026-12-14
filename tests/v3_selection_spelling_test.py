@@ -88,3 +88,65 @@ class SelectionSpellingTest(SelectionCase):
                             self.env, {})
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(json.loads(result.stdout)['reason'], 'config_error')
+
+    def installed_entry(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location('installed_beyin_entry', self.vault / 'beyin.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_access_error_on_a_half_is_not_proof_of_an_unused_vault(self):
+        # An access error is not absence. With the other half lost, an unreadable half
+        # must still refuse: an aliased spelling must not reopen the old writer.
+        from unittest.mock import patch
+
+        self.enable()
+        marker_folder = self.vault / '.beyin-note-write'
+        halves = (('marker-folder', marker_folder, self.state / 'selective'),
+                  ('state', self.state, marker_folder / 'selective.json'))
+
+        def lose(path):
+            moved = self.root / ('lost-' + path.name)
+            path.rename(moved)
+            return lambda: moved.rename(path)
+
+        for label, folder, other in halves:
+            with self.subTest(simulated=label):
+                restore = lose(other)
+                real_lstat, real_stat = os.lstat, os.stat
+
+                def refused(real):
+                    def call(path, *args, **kwargs):
+                        if os.path.normpath(os.fspath(path)).startswith(os.fspath(folder) + os.sep):
+                            raise PermissionError(13, 'Permission denied', os.fspath(path))
+                        return real(path, *args, **kwargs)
+                    return call
+                try:
+                    with patch.object(os, 'lstat', refused(real_lstat)), patch.object(os, 'stat', refused(real_stat)):
+                        self.assertFalse(self.selection.never_configured(self.alias_vault, self.state))
+                finally:
+                    restore()
+        if os.name != 'posix' or os.geteuid() == 0:
+            self.skipTest('a mode-000 folder refuses access only on POSIX and only for a non-root user')
+        for label, folder, other in halves:
+            with self.subTest(mode_000=label):
+                restore = lose(other)
+                folder.chmod(0)
+                try:
+                    self.assertFalse(self.selection.never_configured(self.alias_vault, self.state))
+                    local = self.alias_vault / '.beyin-note-write'
+                    self.assertFalse(self.installed_entry()._unused_installation(
+                        self.alias_vault, self.alias_vault / '.claude/scripts', local, local / 'selective.json'))
+                    trees = snapshot(self.vault)
+                    for name, script, args, cwd in self.spellings():
+                        if not name.endswith('dotdot'):
+                            continue
+                        result = run_python(script, args, cwd, self.env, PAYLOAD)
+                        self.assertEqual(result.returncode, 1, (name, result.stderr))
+                        self.assertEqual(json.loads(result.stdout)['reason'], 'config_error', name)
+                        self.assertEqual(snapshot(self.vault), trees, name)
+                finally:
+                    folder.chmod(0o700)
+                    restore()

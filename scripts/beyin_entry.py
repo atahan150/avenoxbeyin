@@ -2208,9 +2208,18 @@ def _print_version(as_json):
 def _unused_installation(vault, directory, local, marker):
     """True only while neither selective half exists for this vault's pinned state."""
     import os
+    import stat
+
+    def found(path, follow=False):
+        # Only a missing entry is absence; an access error raises and proves nothing.
+        try:
+            return os.stat(path) if follow else os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
 
     try:
-        if local.is_symlink() or os.path.lexists(marker):
+        entry = found(local)
+        if entry is not None and stat.S_ISLNK(entry.st_mode) or found(marker) is not None:
             return False
         _guard_scripts_folder(directory)
         cli = load_cli(directory)
@@ -2222,9 +2231,10 @@ def _unused_installation(vault, directory, local, marker):
         # Same proof as beyin_v3_selection_state.never_configured, which a
         # standalone legacy runtime may not ship.
         state = Path(state)
-        if state.is_relative_to(vault) or not vault.is_dir():
+        if state.is_relative_to(vault) or not stat.S_ISDIR(os.stat(vault).st_mode):
             return False
-        return not state.is_dir() or not os.path.lexists(state / 'selective')
+        root = found(state, follow=True)
+        return root is None or not stat.S_ISDIR(root.st_mode) or found(state / 'selective') is None
     except Exception:
         return False
 
