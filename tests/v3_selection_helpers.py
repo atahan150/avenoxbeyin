@@ -88,15 +88,18 @@ def side_effects(before, after, old_rows, new_rows, copies, temps, remote_calls)
 # First-write observer. The same source runs in this process and, through a generated
 # sitecustomize, in installed child processes. It keeps channel counts, never content.
 PROBE_SOURCE = r'''
-import atexit, builtins, io, json, os, socket, sqlite3, subprocess, sys
+import atexit, builtins, http.client, io, json, os, socket, sqlite3, subprocess, sys
 from unittest import mock
 
-CHANNELS = ('file', 'path', 'sqlite', 'subprocess')
+CHANNELS = ('file', 'path', 'sqlite', 'subprocess', 'outbound')
 
 
 class Probe:
-    def __init__(self, needles):
+    def __init__(self, needles, flagged=None):
         self.needles = {name: needle.encode('utf-8') for name, needle in needles.items()}
+        # A synthetic value the local secret scanner reports as a secret, instead of a real pattern.
+        self.flagged = flagged
+        self.flagged_hits = 0
         self.hits = {name: dict.fromkeys(CHANNELS, 0) for name in needles}
         self.network = 0
         self.downloader = mock.Mock(side_effect=AssertionError('download'))
@@ -198,6 +201,30 @@ class Probe:
                 return super().communicate(input, *rest, **kwargs)
         self._patch(subprocess, 'Popen', Popen)
 
+        # Outbound input: request lines, headers and bodies, and raw socket payloads,
+        # counted before the connection is refused.
+        real_request = http.client.HTTPConnection.request
+
+        def outbound_request(connection, method, url, body=None, headers={}, **kwargs):
+            probe.see('outbound', [method, url, connection.host, *map(str, dict(headers).items())])
+            if body is not None and not hasattr(body, 'read'):
+                probe.see('outbound', body)
+            return real_request(connection, method, url, body, headers, **kwargs)
+        self._patch(http.client.HTTPConnection, 'request', outbound_request)
+        for name in ('send', 'sendall', 'sendto'):
+            real_send = getattr(socket.socket, name)
+
+            def sent(sock, data, *args, _real=real_send):
+                # A loopback reply of the local web server is not an outbound send.
+                try:
+                    local = sock.getpeername()[0] in ('127.0.0.1', '::1')
+                except (OSError, IndexError, TypeError):
+                    local = False
+                if sock.family != getattr(socket, 'AF_UNIX', None) and not local:
+                    probe.see('outbound', data)
+                return _real(sock, data, *args)
+            self._patch(socket.socket, name, sent)
+
         def refused(sock, address, *args):
             if sock.family != getattr(socket, 'AF_UNIX', None):
                 probe.network += 1
@@ -207,9 +234,19 @@ class Probe:
         self._patch(socket.socket, 'connect', refused)
         self._patch(socket.socket, 'connect_ex', lambda sock, address: refused(sock, address) or 0)
 
+        def flag(module):
+            real_redact = module.redact
+
+            def redact(text, *args, **kwargs):
+                if probe.flagged and isinstance(text, str) and probe.flagged in text:
+                    probe.flagged_hits += 1
+                    return text.replace(probe.flagged, '[REDACTED]'), 1
+                return real_redact(text, *args, **kwargs)
+            module.redact = redact
+
         class Updater:
             def find_spec(self, name, path=None, target=None):
-                if name != 'beyin_v3_update':
+                if name not in ('beyin_v3_update', 'beyin_v3_secrets'):
                     return None
                 from importlib.machinery import PathFinder
                 spec = PathFinder.find_spec(name, path)
@@ -219,7 +256,10 @@ class Probe:
 
                 def exec_module(module):
                     execute(module)
-                    module._download = probe.downloader
+                    if name == 'beyin_v3_update':
+                        module._download = probe.downloader
+                    else:
+                        flag(module)
                 spec.loader.exec_module = exec_module
                 return spec
         sys.meta_path.insert(0, Updater())
@@ -240,11 +280,13 @@ class Probe:
             download = 'not_called'
         except AssertionError:
             download = 'called'
-        return {'hits': self.hits, 'network': self.network, 'download': download}
+        return {'hits': self.hits, 'network': self.network, 'download': download,
+                'flagged': self.flagged_hits}
 
 
 def child(directory):
-    probe = Probe(json.loads(os.environ['BEYIN_V3_PROBE_NEEDLES'])).install()
+    probe = Probe(json.loads(os.environ['BEYIN_V3_PROBE_NEEDLES']),
+                  os.environ.get('BEYIN_V3_PROBE_FLAGGED')).install()
 
     def save():
         probe.uninstall()
@@ -291,30 +333,39 @@ def scan(root, needles):
     return counts
 
 
-def probe_environment(directory: Path, needles: dict, env: dict) -> dict:
-    """Environment whose Python children record first copies into directory."""
+def probe_environment(directory: Path, needles: dict, env: dict, flagged=None) -> dict:
+    """Environment whose Python children record first copies into directory.
+
+    flagged names a harmless synthetic value that the children's local secret scanner
+    then reports as a secret. No real secret pattern is used.
+    """
     directory.mkdir(parents=True, exist_ok=True)
     (directory / 'sitecustomize.py').write_text(
         PROBE_SOURCE + f'\nchild({str(directory)!r})\n', encoding='utf-8')
     existing = env.get('PYTHONPATH')
-    return {**env, 'PYTHONPATH': os.pathsep.join(filter(None, [str(directory), existing])),
-            'BEYIN_V3_PROBE_NEEDLES': json.dumps(needles)}
+    result = {**env, 'PYTHONPATH': os.pathsep.join(filter(None, [str(directory), existing])),
+              'BEYIN_V3_PROBE_NEEDLES': json.dumps(needles)}
+    if flagged:
+        result['BEYIN_V3_PROBE_FLAGGED'] = flagged
+    return result
 
 
 def probe_counts(directory: Path, needles: dict) -> dict:
     """Sum and remove the child reports. Only counts and fixed states are returned."""
-    total = {name: dict.fromkeys(('file', 'path', 'sqlite', 'subprocess'), 0) for name in needles}
-    network, download, processes = 0, 'not_called', 0
+    total = {name: dict.fromkeys(('file', 'path', 'sqlite', 'subprocess', 'outbound'), 0) for name in needles}
+    network, download, processes, flagged = 0, 'not_called', 0, 0
     for report in sorted(directory.glob('counts-*.json')):
         data = json.loads(report.read_text(encoding='utf-8'))
         report.unlink()
         processes += 1
         network += data['network']
+        flagged += data.get('flagged', 0)
         download = 'called' if data['download'] == 'called' else download
         for name, channels in data['hits'].items():
             for channel, count in channels.items():
                 total[name][channel] += count
-    return {'hits': total, 'network': network, 'download': download, 'processes': processes}
+    return {'hits': total, 'network': network, 'download': download, 'processes': processes,
+            'flagged': flagged}
 
 
 # Section 6 entries reached through the installed commands. Each gets its own marker.
@@ -322,7 +373,11 @@ _LEGACY_ENTRIES = (
     ('note_preference', ['note-create'], lambda m: {'source': 'knowledge/pref.md', 'text': m,
                                                      'metadata': {'kind': 'preference'}}),
     ('note_knowledge', ['note-create'], lambda m: {'source': 'notes/plain.md', 'text': m}),
+    ('note_edit', ['note-edit'], lambda m: {'source': 'notes/probe-human.md', 'expected_sha256': '0' * 64,
+                                            'edits': [{'old': 'Human line', 'new': m}]}),
     ('task_create', ['task-create'], lambda m: {'id': 'probe-task', 'title': m, 'result': m}),
+    ('task_update', ['task-update'], lambda m: {'id': 'probe-human-task', 'expected_revision': 1,
+                                                'changes': {'result': m}}),
     ('receipt', ['receipt', '--harness', 'claude'], lambda m: {'event_id': 'probe-receipt', 'summary': m,
                                                                   'refs': ['notes/plain.md']}),
     ('checkpoint', ['checkpoint'], lambda m: {'session_goal': m, 'card': m, 'learning': [m]}),
@@ -332,11 +387,77 @@ _LEGACY_ENTRIES = (
     ('learning', ['learn', '--stage', '{m}', '--session', 'a' * 24], None),
     ('chat_trace', ['chat-trace', '--harness', 'claude', '--session', 'b' * 24, '--text', '{m}'], None),
 )
+# Old browser writes of the local web interface, refused in selective mode.
+_WEB_ENTRIES = (
+    ('web_task', '/api/gorev', lambda m: {'baslik': m, 'sorumlu': 'ben'}),
+    ('web_status', '/api/gorev/durum', lambda m: {'id': m, 'revizyon': 1, 'durum': 'done'}),
+    ('web_compact', '/api/hafiza/sikistir', lambda m: {'not': m}),
+)
 
 
 def _marker(name):
     import secrets
     return f'Zx23{name.replace("_", "")}{secrets.token_hex(6)}'
+
+
+def _installed_web(vault, state, server_env, env, posts):
+    """Start the installed web interface, log in, send posts and stop it. Return statuses."""
+    from contextlib import closing
+    import http.client
+    import re
+    import subprocess
+    import sys
+    import time
+    from urllib.parse import urlsplit
+    from v3_package_helpers import run_python
+
+    running = state / 'web' / 'running.json'
+
+    def command(*args):
+        done = run_python(vault / 'beyin.py', [*args, '--json'], vault, env)
+        if done.returncode != 0:
+            raise AssertionError('installed web command failed: ' + args[-1])
+        return json.loads(done.stdout)
+
+    def request(address, method, path, data=None, headers=None):
+        with closing(http.client.HTTPConnection('127.0.0.1', address.port, timeout=10)) as connection:
+            sent = {'Host': address.netloc, **(headers or {})}
+            if data is not None:
+                sent['Content-Type'] = 'application/json'
+            connection.request(method, path, json.dumps(data) if data is not None else None, sent)
+            response = connection.getresponse()
+            return response, response.read()
+
+    statuses = []
+    start = [sys.executable, str(vault / 'beyin.py'), 'web', 'ac', '--no-browser']
+    with subprocess.Popen(start, cwd=vault, env=server_env, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL) as server:
+        try:
+            deadline = time.monotonic() + 20
+            while not running.exists():
+                if server.poll() is not None or time.monotonic() > deadline:
+                    raise AssertionError('installed web interface did not start')
+                time.sleep(0.05)
+            address = urlsplit(command('web', 'ac', '--no-browser')['adres'])
+            response, _ = request(address, 'GET', address.path + '?' + address.query)
+            cookie = {'Cookie': response.getheader('Set-Cookie').split(';')[0]}
+            _, page = request(address, 'GET', '/', headers=cookie)
+            csrf = re.search(rb'name="beyin-csrf" content="([^"]+)"', page).group(1).decode()
+            headers = dict(cookie, Origin='http://' + address.netloc, **{'X-Beyin-CSRF': csrf})
+            for path, body in posts:
+                response, raw = request(address, 'POST', path, body, headers)
+                statuses.append((response.status, json.loads(raw).get('reason')))
+            command('web', 'durdur')
+            server.wait(timeout=15)
+        finally:
+            if server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
+    return statuses
 
 
 def exercise_installed(vault: Path, state: Path, env: dict) -> dict:
@@ -345,6 +466,7 @@ def exercise_installed(vault: Path, state: Path, env: dict) -> dict:
     The caller has enabled the mode. Every entry gets a distinct harmless marker. Only
     counts and fixed states are returned, never paths, markers or command output.
     """
+    import tempfile
     import v3_selection_policy_test as fixtures
     from v3_package_helpers import run_python
 
@@ -353,31 +475,44 @@ def exercise_installed(vault: Path, state: Path, env: dict) -> dict:
     ctx = selection.Context(vault, state, lambda: datetime.now(timezone.utc))
     if selection.inspect_state(ctx)['mode'] != 'on':
         raise AssertionError('exercise_installed needs an enabled selective installation')
-    import tempfile
-    work = Path(tempfile.mkdtemp(prefix='probe-', dir=state.parent))
+    with tempfile.TemporaryDirectory(prefix='probe-', dir=state.parent) as work:
+        return _exercise(vault, state, env, Path(work), ctx, sessions, fixtures, run_python)
+
+
+def _exercise(vault, state, env, work, ctx, sessions, fixtures, run_python):
     probe, project = work / 'probe', work / 'outside'
     project.mkdir()
-    markers = {name: _marker(name) for name, *_ in _LEGACY_ENTRIES}
-    markers.update({name: _marker(name) for name in ('blocked_prompt', 'blocked_note', 'lesson')})
+    names = [name for name, *_ in _LEGACY_ENTRIES] + [name for name, *_ in _WEB_ENTRIES]
+    names += ['blocked_prompt', 'blocked_note', 'blocked_queue', 'flagged', 'control', 'lesson']
+    markers = {name: _marker(name) for name in names}
+    # Human sources the old edit commands would change, written before the probe starts.
+    (vault / 'notes').mkdir(exist_ok=True)
+    (vault / 'notes/probe-human.md').write_text('# Human\n\nHuman line\n', encoding='utf-8')
     # A client transcript that predates the run. It is counted, never opened.
     transcript = Path(env['HOME']) / '.claude/projects/probe/transcript.jsonl'
     transcript.parent.mkdir(parents=True, exist_ok=True)
     transcript.write_bytes(b'{"preexisting": true}\n')
     before = transcript.stat()
-    child_env = probe_environment(probe, markers, env)
-    outputs, codes = [], []
+    child_env = probe_environment(probe, markers, env, flagged=markers['flagged'])
+    outputs, exits, statuses = [], {}, {}
 
-    def run(script, args, payload=None, cwd=vault):
+    def run(name, script, args, payload=None, cwd=vault):
         done = run_python(script, args, cwd, child_env, payload)
         outputs.append(done.stdout + done.stderr)
-        codes.append(done.returncode)
+        exits[name] = done.returncode
+        try:
+            reply = json.loads(done.stdout)
+            statuses[name] = ((reply.get('status'), reply.get('reason')) if isinstance(reply, dict)
+                              else (None, None))
+        except ValueError:
+            statuses[name] = (None, None)
         return done
 
     entry = vault / 'beyin.py'
     for name, args, payload in _LEGACY_ENTRIES:
         marker = markers[name]
         args = [arg.replace('{m}', marker) for arg in args]
-        run(entry, ['--json', *args], payload(marker) if payload else None)
+        run(name, entry, ['--json', *args], payload(marker) if payload else None)
 
     def session(native):
         opened = sessions.observe(ctx, 'claude', 'SessionStart', {
@@ -397,14 +532,29 @@ def exercise_installed(vault: Path, state: Path, env: dict) -> dict:
     blocked = 'probe-blocked-conversation'
     opened = session(blocked)
     hook = vault / '.claude/scripts/beyin_v3_hook.py'
-    run(hook, ['--vault', vault, '--state', state, '--harness', 'claude'],
+    run('blocked_prompt', hook, ['--vault', vault, '--state', state, '--harness', 'claude'],
         {'hook_event_name': 'UserPromptSubmit', 'session_id': blocked, 'cwd': str(project),
          'prompt': '[kaydetme] ' + markers['blocked_prompt']}, cwd=project)
-    run(entry, ['selective-write'], envelope(blocked, 'knowledge', 'note_create', {
+    run('blocked_note', entry, ['selective-write'], envelope(blocked, 'knowledge', 'note_create', {
         'source': 'notes/blocked.md', 'text': markers['blocked_note']}, opened), cwd=project)
+    queued = envelope(blocked, 'knowledge', 'note_create', {
+        'source': 'notes/blocked-queue.md', 'text': markers['blocked_queue']}, opened)
+    # The selective queue is open, so only the session block refuses the queued write.
+    run('queue_enable', entry, ['mutation-queue', '--enable'], cwd=project)
+    run('blocked_queue', entry, ['mutation-queue', '--enqueue', '--file', '-'],
+        dict(queued, action='note_create'), cwd=project)
     allowed = 'probe-allowed-conversation'
-    run(entry, ['selective-write'], envelope(allowed, 'suggestion', 'suggest', {
-        'text': markers['lesson'], 'destination': 'knowledge'}, session(allowed)), cwd=project)
+    granted = session(allowed)
+    # Positive controls: an allowed write lands, and the synthetic scanner hit is refused.
+    run('control', entry, ['selective-write'], envelope(allowed, 'knowledge', 'note_create', {
+        'source': 'notes/probe-control.md', 'text': markers['control']}, granted), cwd=project)
+    run('flagged', entry, ['selective-write'], envelope(allowed, 'knowledge', 'note_create', {
+        'source': 'notes/probe-flagged.md', 'text': 'Synthetic value ' + markers['flagged']}, granted),
+        cwd=project)
+    run('lesson', entry, ['selective-write'], envelope(allowed, 'suggestion', 'suggest', {
+        'text': markers['lesson'], 'destination': 'knowledge'}, granted), cwd=project)
+    web = _installed_web(vault, state, child_env, env,
+                         [(path, body(markers[name])) for name, path, body in _WEB_ENTRIES])
 
     counted = probe_counts(probe, markers)
     vault_hits, state_hits = scan(vault, markers), scan(state, markers)
@@ -413,17 +563,23 @@ def exercise_installed(vault: Path, state: Path, env: dict) -> dict:
     outside_pool = state_hits['lesson'] - pool_hits
     output_hits = {name: sum(marker.encode() in out for out in outputs) for name, marker in markers.items()}
 
-    def first_copies(name):
-        return sum(counted['hits'][name].values())
+    def first_copies(name, channels=CHANNELS_ALL):
+        return sum(counted['hits'][name][channel] for channel in channels)
 
-    forbidden = [name for name in markers if name != 'lesson']
+    forbidden = [name for name in markers if name not in ('lesson', 'control')]
     after = transcript.stat()
-    result = {
+    return {
         'entries': len(markers),
-        'nonzero_exits': sum(code != 0 for code in codes),
+        'exits': exits,
+        'statuses': statuses,
+        'web': web,
         'probe_processes': counted['processes'],
+        'control_first_copies': first_copies('control', ('file', 'path')),
+        'control_files': vault_hits['control'],
+        'flagged_scanner_hits': counted['flagged'],
         'blocked_hits': sum(vault_hits[name] + state_hits[name] + output_hits[name] + first_copies(name)
                             for name in forbidden),
+        'outbound': sum(counted['hits'][name]['outbound'] for name in markers),
         'lesson_pool': pool_hits,
         'lesson_elsewhere': vault_hits['lesson'] + outside_pool + output_hits['lesson'],
         'network': counted['network'],
@@ -431,4 +587,6 @@ def exercise_installed(vault: Path, state: Path, env: dict) -> dict:
         'independent_logs': 1,
         'independent_logs_changed': int((before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)),
     }
-    return result
+
+
+CHANNELS_ALL = ('file', 'path', 'sqlite', 'subprocess', 'outbound')

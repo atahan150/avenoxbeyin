@@ -116,12 +116,12 @@ class SelectionInstalledTest(SelectionCase):
         self.assertTrue(opened and opened['can_write'])
         return self.sessions.selection_status(self.ctx, 'claude', native, self.project)
 
-    def selective(self, native, kind, op, payload):
+    def selective(self, native, kind, op, payload, env=None):
         self.native_id = native
         request = self.request(kind, op, opened=self.open_session(native))
         self.identify(request)
         request['payload'] = payload
-        done = self.entry(['selective-write'], request, cwd=self.project)
+        done = self.entry(['selective-write'], request, env=env, cwd=self.project)
         return done.returncode, json.loads(done.stdout or b'{}'), request
 
     def identify(self, request):
@@ -181,10 +181,15 @@ class SelectionInstalledTest(SelectionCase):
                 db.execute('INSERT INTO t VALUES (?)', (control,))
                 db.execute('DELETE FROM t')
             subprocess.run([sys.executable, '-c', 'pass', control], check=True, timeout=30)
+            # An outbound request is counted before the probe refuses its connection.
+            import http.client
+            with self.assertRaises(OSError):
+                http.client.HTTPConnection('192.0.2.1', 9, timeout=1).request('POST', '/', control)
         control_hits = seen['hits']
         # The deleted copies are gone from disk, yet every first copy was seen.
         self.assertEqual(seen['files'], 0)
-        for channel in ('file', 'path', 'sqlite', 'subprocess'):
+        self.assertEqual(seen['network'], 1)
+        for channel in ('file', 'path', 'sqlite', 'subprocess', 'outbound'):
             with self.subTest(channel=channel):
                 self.assertGreater(control_hits[channel], 0)
         self.assertGreater(sum(control_hits.values()), 0)
@@ -205,7 +210,31 @@ class SelectionInstalledTest(SelectionCase):
         self.assertEqual(self.entry(['update', '--package', package]).returncode, 0)
         self.enable()
         report = exercise_installed(self.vault, self.state, self.env)
-        self.assertGreater(report['probe_processes'], 0)
+        # Every installed command and the web server reported to the probe.
+        self.assertEqual(report['probe_processes'], len(report['exits']) + 1)
+        # Positive controls: the probe sees an allowed installed write, and the local
+        # secret scanner's synthetic hit refuses the request.
+        self.assertGreater(report['control_first_copies'], 0)
+        self.assertEqual(report['control_files'], 1)
+        self.assertEqual(report['statuses']['control'][0], 'written')
+        self.assertGreater(report['flagged_scanner_hits'], 0)
+        self.assertEqual(report['statuses']['flagged'], ('skipped', 'sensitive'))
+        self.assertEqual(report['statuses']['lesson'][0], 'suggested')
+        self.assertEqual(report['statuses']['blocked_note'][0], 'skipped')
+        # Old content entries and the old browser writes are refused by the selective gate,
+        # and the open selective queue skips the blocked conversation without queueing it.
+        legacy = {name: code for name, code in report['exits'].items()
+                  if name not in ('control', 'flagged', 'lesson', 'blocked_note', 'blocked_prompt',
+                                  'queue_enable', 'blocked_queue')}
+        self.assertEqual(len(legacy), 11)
+        self.assertTrue(all(code != 0 for code in legacy.values()), legacy)
+        self.assertEqual({report['statuses'][name] for name in legacy}, {('error', 'invalid_request')})
+        self.assertEqual(report['statuses']['queue_enable'][0], 'ok')
+        self.assertEqual(report['statuses']['blocked_queue'], ('skipped', 'no_save'))
+        self.assertEqual({report['exits'][name] for name in ('control', 'flagged', 'lesson', 'blocked_prompt',
+                                                              'queue_enable')}, {0})
+        self.assertEqual(report['web'], [(403, 'session_unverified')] * 3)
+        self.assertEqual(report['outbound'], 0)
         self.assertEqual(report['blocked_hits'], 0)
         self.assertEqual(report['lesson_elsewhere'], 0)
         self.assertGreater(report['lesson_pool'], 0)
@@ -216,8 +245,23 @@ class SelectionInstalledTest(SelectionCase):
         probe = self.root / 'roundtrip-probe'
         human = self.vault / 'notes/human.md'
         blocked_text = 'Zx23roundtripblocked' + os.urandom(6).hex()
-        env = probe_environment(probe, {'blocked': blocked_text}, self.env)
+        # The approved note doubles as the positive control of the installed probe.
+        approved_text = 'Synthetic approved knowledge Zx23roundtripcontrol' + os.urandom(6).hex()
+        needles = {'blocked': blocked_text, 'control': approved_text}
+        env = probe_environment(probe, needles, self.env)
         stamps = []
+        totals = {'hits': 0, 'control': 0, 'network': 0, 'download': 'not_called'}
+
+        def drain():
+            """Fold the probe reports written so far into totals; return their process count."""
+            counted = probe_counts(probe, needles)
+            totals['hits'] += sum(counted['hits']['blocked'].values())
+            totals['control'] += counted['hits']['control']['file']
+            totals['network'] += counted['network']
+            if counted['download'] == 'called':
+                totals['download'] = 'called'
+            return counted['processes']
+
         self.install_base()
         stamps.append(self.stamp())
         old = self.escapes('Synthetic history sentence')
@@ -239,11 +283,39 @@ class SelectionInstalledTest(SelectionCase):
         step(['update', '--package', package])
         # Examples from tasks 4-22 through the installed entry.
         self.enable()
+        drain()
         code, saved, request = self.selective('roundtrip-allowed', 'knowledge', 'note_create', {
-            'source': 'notes/approved.md', 'text': 'Synthetic approved knowledge'})
+            'source': 'notes/approved.md', 'text': approved_text}, env=env)
         self.assertEqual((code, saved['status']), (0, 'written'), saved)
+        self.assertEqual(drain(), 1)
+        self.assertGreater(totals['control'], 0)
         approved = self.vault / 'notes/approved.md'
         approved_bytes = approved.read_bytes()
+        # A day preference with its first deadline, and a task with its work history.
+        code, today, _ = self.selective('roundtrip-today', 'today', 'preference_create', {
+            'text': 'Synthetic local runner for today'}, env=env)
+        self.assertEqual((code, today['status']), (0, 'written'), today)
+        day_note, = self.vault.glob('notes/tercih-*.md')
+        sync_module = __import__('beyin_v3_sync')
+        first_deadline = sync_module.parse(day_note.read_text(encoding='utf-8'))[0][
+            __import__('beyin_v3_timed').UNTIL_KEY]
+        self.assertTrue(first_deadline)
+        for op, payload in (('task_create', {'id': 'roundtrip-task', 'result': 'Synthetic first result',
+                                             'next_step': 'Synthetic next step'}),
+                            ('task_update', {'id': 'roundtrip-task', 'result': 'Synthetic second result',
+                                             'next_step': 'Synthetic next step', 'expected_revision': 1})):
+            code, worked, _ = self.selective('roundtrip-work', 'work', op, payload, env=env)
+            self.assertEqual((code, worked['status']), (0, 'written'), (op, worked))
+        task = self.vault / 'tasks/roundtrip-task.md'
+
+        def work_history():
+            done = self.entry(['--json', 'history', 'roundtrip-task'], env=env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return json.loads(done.stdout)
+
+        history = work_history()
+        self.assertEqual([(row['event_type'], row['revision']) for row in history], [('ingest', 1), ('update', 2)])
+        kept = {path: path.read_bytes() for path in (day_note, task)}
         code, suggested, _ = self.selective('roundtrip-lesson', 'suggestion', 'suggest', {
             'text': 'Synthetic unapproved lesson', 'destination': 'knowledge'})
         self.assertEqual(suggested['status'], 'suggested')
@@ -254,7 +326,10 @@ class SelectionInstalledTest(SelectionCase):
                                                                      self.project))
         self.identify(blocked)
         blocked['payload'] = {'source': 'notes/blocked.md', 'text': blocked_text}
-        self.assertNotEqual(self.entry(['selective-write'], blocked, cwd=self.project).returncode, 0)
+        drain()
+        self.assertNotEqual(self.entry(['selective-write'], blocked, env=env, cwd=self.project).returncode, 0)
+        # The refused call itself ran under the first-copy probe.
+        self.assertEqual(drain(), 1)
         queue_before = sorted(path.relative_to(self.state).as_posix() for path in self.state.rglob('*')
                               if 'queue' in path.name or 'intent' in path.name)
         suggestions = __import__('beyin_v3_suggestions')
@@ -292,24 +367,32 @@ class SelectionInstalledTest(SelectionCase):
         # Reopening through the supported setting starts a new generation.
         self.enable()
         published = sorted(path.relative_to(self.vault).as_posix() for path in self.vault.rglob('*.md'))
-        replay = self.entry(['selective-write'], request, cwd=self.project)
+        drain()
+        replay = self.entry(['selective-write'], request, env=env, cwd=self.project)
+        self.assertEqual(drain(), 1)
         self.assertNotIn(json.loads(replay.stdout or b'{}').get('status'), ('written', 'succeeded'))
         code, fresh, _ = self.selective('roundtrip-allowed-again', 'knowledge', 'note_create', {
-            'source': 'notes/approved.md', 'text': 'Synthetic approved knowledge'})
+            'source': 'notes/approved.md', 'text': approved_text}, env=env)
         self.assertNotIn(fresh['status'], ('written', 'succeeded'), fresh)
         reconcile = self.entry(['--json', 'sync'], env=env)
         self.assertEqual(reconcile.returncode, 0, reconcile.stderr)
         second_publish = int(sorted(path.relative_to(self.vault).as_posix()
                                     for path in self.vault.rglob('*.md')) != published)
-        counted = probe_counts(probe, {'blocked': blocked_text})
-        blocked_hits = (sum(counted['hits']['blocked'].values()) + scan(self.vault, {'b': blocked_text})['b']
+        drain()
+        blocked_hits = (totals['hits'] + scan(self.vault, {'b': blocked_text})['b']
                         + scan(self.state, {'b': blocked_text})['b'])
         self.assertEqual((blocked_hits, second_publish), (0, 0))
         self.assertEqual(stamps, ['3.0.0', '3.0.1', '3.0.0', '3.0.1'])
-        self.assertEqual(counted['download'], 'not_called')
-        self.assertEqual(counted['network'], 0)
+        self.assertEqual(totals['download'], 'not_called')
+        self.assertEqual(totals['network'], 0)
         self.assertEqual(human.read_bytes(), human_bytes)
         self.assertEqual(approved.read_bytes(), approved_bytes)
+        # The first deadline and the work history survive rollback and the second update.
+        for path, raw in kept.items():
+            self.assertEqual(path.read_bytes(), raw, path.name)
+        self.assertEqual(sync_module.parse(day_note.read_text(encoding='utf-8'))[0][
+            __import__('beyin_v3_timed').UNTIL_KEY], first_deadline)
+        self.assertEqual(work_history(), history)
         for name, raw in ledgers.items():
             self.assertEqual((self.state / name).read_bytes(), raw, name)
 
@@ -440,4 +523,7 @@ class SelectionInstalledTest(SelectionCase):
                 source = (ROOT / 'tests' / (module + '.py')).read_text(encoding='utf-8')
                 self.assertIn(f'class {cls}(', source)
                 self.assertIn(f'def {method}(', source)
-        self.assertIsNotNone(loader)
+                # The registered identity loads as exactly that test.
+                loaded = list(loader.loadTestsFromName(test_id))
+                self.assertEqual([test.id() for test in loaded], [test_id])
+                self.assertEqual(loader.errors, [])
