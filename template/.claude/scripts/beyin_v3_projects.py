@@ -1,9 +1,11 @@
 """Folder-based project scope management (.beyin-projects.json) for explicit-project gates. No models."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import posixpath
 import re
+import stat
 import sys
 import tempfile
 import unicodedata
@@ -17,6 +19,7 @@ except ImportError:  # a 3.25.1 beyin_v3_preferences.py beside this file (interr
         return Path(path).read_bytes()
 
 PROJECT_SCOPES_FILE = ".beyin-projects.json"
+_PROJECT_JSON_LIMIT = 1024 * 1024
 
 
 def _scope_path(value):
@@ -145,7 +148,143 @@ def _classify_scope_entries(vault_root, folders, warn):
             "invalid_entries": invalid, "duplicate_folders": duplicate, "missing_folders": missing}
 
 
-def read_project_scopes(vault_root):
+def _unique_object(pairs):
+    values = {}
+    for key, value in pairs:
+        if key in values:
+            raise ValueError("duplicate JSON key")
+        values[key] = value
+    return values
+
+
+def _invalid_constant(_value):
+    raise ValueError("invalid JSON number")
+
+
+def _file_stamp(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            info.st_mode, info.st_nlink)
+
+
+def _read_strict_json(path, *, private=False):
+    """Read a bounded, single regular file and return its revision evidence."""
+    limit = _PROJECT_JSON_LIMIT
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None, None
+    if (not stat.S_ISREG(info.st_mode) or not info.st_ino or info.st_nlink != 1
+            or getattr(info, "st_reparse_tag", 0) or info.st_size > limit):
+        raise ValueError("unsafe project settings")
+    if os.name == "posix" and (
+            not info.st_mode & 0o444
+            or (private and (info.st_uid != os.geteuid() or info.st_mode & 0o077))):
+        raise ValueError("unreadable project settings")
+    flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_BINARY", 0))
+    stamp = _file_stamp(info)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        if _file_stamp(os.fstat(stream.fileno())) != stamp:
+            raise ValueError("project settings changed")
+        raw = stream.read(limit + 1)
+        if len(raw) != info.st_size or _file_stamp(path.lstat()) != stamp:
+            raise ValueError("project settings changed")
+    data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_object,
+                      parse_constant=_invalid_constant)
+    return data, (*stamp, hashlib.sha256(raw).hexdigest())
+
+
+def _real_component(parent, name):
+    """Use the directory entry's spelling after proving it is the requested object."""
+    path = parent / name
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or not info.st_ino
+            or getattr(info, "st_reparse_tag", 0)):
+        raise ValueError("unsafe project folder")
+    with os.scandir(parent) as entries:
+        names = set()
+        for entry in entries:
+            if entry.name == name:
+                break
+            names.add(entry.name)
+        else:
+            # Windows DirEntry.stat can omit device and inode. lstat on the
+            # enumerated path has the identity needed to prove case/Unicode aliases.
+            aliases = [alias for alias in names if os.path.samestat(info, (parent / alias).lstat())]
+            if len(aliases) != 1:
+                raise ValueError("ambiguous project folder")
+            path = parent / aliases[0]
+    if not os.path.samestat(info, path.lstat()):
+        raise ValueError("project folder changed")
+    return path
+
+
+def canonical_directory(path):
+    """Canonical spelling with no links or relative traversal, even in ancestors."""
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("project folder must be absolute")
+    # Windows resolves drive/volume spelling apart from individual directory entries.
+    root = Path(os.path.realpath(path.anchor, strict=True))
+    for part in path.parts[1:]:
+        root = _real_component(root, part)
+    return root
+
+
+def _strict_scope_entries(vault, folders):
+    mapped, blocked, missing, identities = {}, set(), set(), {}
+    for raw, project in folders.items():
+        # Keep the disk spelling. The loose lookup's NFC/casefold key is unsuitable here.
+        spelling = raw.replace("\\", "/").strip()
+        path = Path(posixpath.normpath(spelling))
+        try:
+            _scope_path(raw)
+            valid = "//" not in spelling
+        except ValueError:
+            valid = False
+        if path.is_absolute():
+            if path.parts[:len(vault.parts)] != vault.parts:
+                # It cannot grant a scope. An unverified absolute spelling could
+                # still name a folder in the vault on a case-insensitive volume.
+                raise ValueError("unsafe absolute project scope")
+            path = Path(*path.parts[len(vault.parts):])
+        if ".." in path.parts or path.drive:
+            raise ValueError("escaping project scope")
+
+        current = vault
+        for index, part in enumerate(path.parts):
+            try:
+                current = _real_component(current, part)
+            except FileNotFoundError:
+                missing.add(current.parts[len(vault.parts):] + path.parts[index:])
+                break
+        else:
+            key = current.parts[len(vault.parts):]
+            if not key or not valid or not isinstance(project, str) or not project.strip():
+                blocked.add(key)
+                continue
+            info = current.lstat()
+            identity = (info.st_dev, info.st_ino)
+            if identities.setdefault(identity, key) != key:
+                blocked.update((identities[identity], key))
+            if mapped.setdefault(key, (project, identity)) != (project, identity):
+                blocked.add(key)
+    return {"folders": mapped, "blocked": blocked, "missing_folders": missing}
+
+
+def _read_selective_scopes(vault):
+    vault = canonical_directory(vault)
+    data, revision = _read_strict_json(vault / PROJECT_SCOPES_FILE)
+    if revision is None:
+        return None
+    if (not isinstance(data, dict) or data.keys() - {"folders", "shared_unscoped"}
+            or not isinstance(data.get("folders", {}), dict)
+            or type(data.get("shared_unscoped", False)) is not bool):
+        raise ValueError("invalid project scopes")
+    return dict(_strict_scope_entries(vault, data.get("folders", {})), revision=revision)
+
+
+def read_project_scopes(vault_root, *, strict=False):
     """None when the vault has no scope file: every gate keeps its exact-field behavior.
 
     folders maps a vault-relative folder to a project; a record's own non-empty project
@@ -154,8 +293,11 @@ def read_project_scopes(vault_root):
     Missing folders are skipped with a warning so unrelated projects remain fully functional.
     An invalid entry is skipped with a warning (#419): the folder it may name is blocked for
     every project and shared_unscoped stays off until it is fixed. A malformed file still
-    fails closed.
+    fails closed. Strict mode is silent and returns real component keys, identities
+    and a file revision for selective recording. An unsafe read raises.
     """
+    if strict:
+        return _read_selective_scopes(vault_root)
     path = Path(vault_root) / PROJECT_SCOPES_FILE
     if path.is_symlink():
         raise ValueError("project scopes must be a regular vault-local file")
