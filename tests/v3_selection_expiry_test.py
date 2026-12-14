@@ -1,6 +1,6 @@
 """Expiry and interruption recovery for the private suggestions pool."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import timedelta
 import importlib
 import io
@@ -8,7 +8,8 @@ import json
 import os
 import sqlite3
 import sys
-from threading import Barrier
+from threading import Barrier, Event
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from v3_package_helpers import ROOT
@@ -71,6 +72,119 @@ class SelectionExpiryTest(SelectionCase):
 
     def approval(self, row):
         return (row['id'], row['revision'])
+
+    @contextmanager
+    def writer_busy(self, *, release_on_wait):
+        from beyin_v3_notes import vault_locked
+
+        ready, release, unlocked = Event(), Event(), Event()
+
+        def writer():
+            with vault_locked(self.vault):
+                ready.set()
+                if not release.wait(5):
+                    raise TimeoutError('fixture writer was not released')
+            unlocked.set()
+
+        now = 0
+
+        def monotonic():
+            nonlocal now
+            now += 0.25
+            return now
+
+        def wait(delay):
+            nonlocal now
+            if release_on_wait:
+                release.set()
+                self.assertTrue(unlocked.wait(5), 'fixture writer did not release the lock')
+            else:
+                now += 15
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            job = worker.submit(writer)
+            try:
+                self.assertTrue(ready.wait(5), 'fixture writer did not acquire the lock')
+                with patch('beyin_v3_notes.time', SimpleNamespace(monotonic=monotonic, sleep=wait)):
+                    yield unlocked
+            finally:
+                release.set()
+                job.result(timeout=5)
+
+    def test_interactive_pool_waits_for_writer(self):
+        _, row = self.add()
+        item, revision = self.approval(row)
+        for name, operation, expected in (
+                ('list', lambda: self.pool.rows(self.ctx), [row]),
+                ('detail', lambda: self.pool.detail(self.ctx, item), row),
+                ('sweep', lambda: self.pool.sweep(self.ctx), 0)):
+            with self.subTest(action=name), self.writer_busy(release_on_wait=True) as unlocked:
+                self.assertEqual(operation(), expected)
+                self.assertTrue(unlocked.is_set())
+        with self.writer_busy(release_on_wait=True) as unlocked:
+            edited = self.pool.edit(self.ctx, item, revision, 'Synthetic updated lesson')
+            self.assertEqual(edited['revision'], revision + 1)
+            self.assertTrue(unlocked.is_set())
+        with self.writer_busy(release_on_wait=True) as unlocked:
+            self.pool.reject(self.ctx, item, edited['revision'])
+            self.assertTrue(unlocked.is_set())
+        self.assertEqual(self.pool.rows(self.ctx, readonly=True), [])
+
+    def test_interactive_pool_lock_timeout(self):
+        _, row = self.add()
+        item, revision = self.approval(row)
+        for name, operation in (
+                ('list', lambda: self.pool.rows(self.ctx)),
+                ('detail', lambda: self.pool.detail(self.ctx, item)),
+                ('sweep', lambda: self.pool.sweep(self.ctx)),
+                ('edit', lambda: self.pool.edit(self.ctx, item, revision, 'Synthetic update')),
+                ('reject', lambda: self.pool.reject(self.ctx, item, revision))):
+            with self.subTest(action=name), self.writer_busy(release_on_wait=False):
+                with self.assertRaisesRegex(self.store.StoreError, '^lock_timeout$'):
+                    operation()
+        self.assertEqual(self.pool.rows(self.ctx, readonly=True), [row])
+
+    def test_busy_publication_recovery_in_writable_list(self):
+        from beyin_v3_web import Core
+
+        request, row = self.add()
+        item, revision = self.approval(row)
+        source = 'notes/oneriden-' + item + '.md'
+        self.crash(request, 'suggestion', (publication.change(source, final=publication.APPROVED),),
+                   (item, revision), 'after_replace')
+        inode = (self.vault / source).stat().st_ino
+        ref, = self.refs()
+        core = Core(self.vault, self.state)
+        with patch.object(self.policy, 'cli_context', return_value=self.ctx):
+            with patch.object(self.publish, '_locks', side_effect=TimeoutError) as locks:
+                self.assertEqual(core.suggestion_rows(readonly=True), [row])
+                locks.assert_not_called()
+                with self.assertRaisesRegex(self.store.StoreError, '^lock_timeout$'):
+                    core.suggestion_rows(readonly=False)
+            self.assertEqual(self.refs(), (ref,))
+            with self.writer_busy(release_on_wait=True) as unlocked, \
+                    patch.object(self.publish, '_replace', wraps=self.publish._replace) as written:
+                self.pool.maintain_pool(self.ctx)
+                self.assertFalse(unlocked.is_set())
+                self.assertEqual(self.refs(), (ref,))
+                self.assertEqual(core.suggestion_rows(readonly=False), [])
+                self.assertTrue(unlocked.is_set())
+                written.assert_not_called()
+        self.assertEqual(self.refs(), ())
+        self.assertEqual((self.vault / source).stat().st_ino, inode)
+        self.assert_indexed(source, publication.APPROVED)
+
+    def test_background_does_not_wait_for_interactive_lock_budget(self):
+        self.add()
+        snapshot = tree_bytes(self.state / 'selective')
+        self.now += timedelta(days=30)
+        with self.writer_busy(release_on_wait=True) as unlocked:
+            self.pool.maintain_pool(self.ctx)
+            self.assertFalse(unlocked.is_set())
+            self.assertEqual(self.pool.rows(self.ctx, readonly=True), [])
+            self.assertEqual(tree_bytes(self.state / 'selective'), snapshot)
+        self.pool.maintain_pool(self.ctx)
+        self.assertEqual(self.db_rows('SELECT * FROM suggestions'), [])
 
     def test_expiry(self):
         edit = self.require('edit')

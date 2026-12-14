@@ -1,5 +1,5 @@
 """Keep unapproved, inferred lessons in the private selection store."""
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 import json
 import os
 import secrets
@@ -136,12 +136,16 @@ def _writable(ctx):
 
 
 @contextmanager
-def _clean_pool(ctx, view, *, recover=True):
-    # Each recovery acquires its own locks in publication order, including the
-    # queue lock where required. A new marker can appear before the pool lock.
-    if recover:
-        reconcile_pending(ctx, timeout=0)
-    with notes.vault_locked(ctx.vault, timeout=0.15):
+def _clean_pool(ctx, view, *, recover=True, background=False):
+    # Recovery locks each publication in order before we start a pool transaction.
+    with ExitStack() as locks:
+        try:
+            if recover:
+                reconcile_pending(ctx, timeout=0 if background else None, raise_on_timeout=not background)
+            vault_lock = notes.vault_locked(ctx.vault, timeout=0.15) if background else notes.vault_locked(ctx.vault)
+            locks.enter_context(vault_lock)
+        except (notes.NoteConflict, TimeoutError):
+            raise StoreError('lock_timeout') from None
         if inspect_state(ctx) != view:
             raise StoreError('conflict')
         with closing(open_store(ctx)) as db:
@@ -149,23 +153,23 @@ def _clean_pool(ctx, view, *, recover=True):
                 db.execute('BEGIN IMMEDIATE')
                 now = _microseconds(ctx.now())
                 removed = purge_suggestions(db, now)
-            yield db, now, removed
+            yield db, removed
 
 
-def sweep(ctx) -> int:
+def sweep(ctx, *, background=False) -> int:
     """Reconcile and clean an existing pool without creating selective state."""
     view = inspect_state(ctx)
     if view['mode'] not in ('on', 'off') or view['store'] is None or not _writable(ctx):
         return 0
-    with _clean_pool(ctx, view) as (_, _, removed):
+    with _clean_pool(ctx, view, background=background) as (_, removed):
         return removed
 
 
 def maintain_pool(ctx):
     """Best-effort cleanup at an existing writable lifecycle entry."""
     try:
-        sweep(ctx)
-    except (notes.NoteConflict, OSError, ValueError, RuntimeError, sqlite3.Error):
+        sweep(ctx, background=True)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
         pass
 
 
@@ -180,7 +184,7 @@ def _read(ctx, readonly, item_id=None):
             db.execute('BEGIN')
             visible = _visible_rows(db, _microseconds(ctx.now()), item_id)
         return visible if inspect_state(ctx) == view else []
-    with _clean_pool(ctx, view) as (db, _, _), db:
+    with _clean_pool(ctx, view) as (db, _), db:
         db.execute('BEGIN')
         return _visible_rows(db, _microseconds(ctx.now()), item_id) if view['mode'] == 'on' else []
 
@@ -204,7 +208,7 @@ def _change(ctx, item_id, revision):
     view = inspect_state(ctx)
     if view['mode'] != 'on' or not _writable(ctx):
         raise StoreError('config_error')
-    with _clean_pool(ctx, view, recover=False) as (db, _, _), db:
+    with _clean_pool(ctx, view, recover=False) as (db, _), db:
         db.execute('BEGIN IMMEDIATE')
         now = _microseconds(ctx.now())
         row = db.execute('SELECT * FROM suggestions WHERE id=? AND expires_at>?', (item_id, now)).fetchone()

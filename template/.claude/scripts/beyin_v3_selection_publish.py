@@ -520,7 +520,7 @@ def _reconcile(ctx, ref, *, report, work_request=None, timeout=None):
         return policy.cli_error('config_error')
 
 
-def reconcile_pending(ctx, *, timeout=None) -> None:
+def reconcile_pending(ctx, *, timeout=None, raise_on_timeout=False) -> None:
     """Discover only references. Close the read transaction before requesting locks."""
     if policy._lock_owner(ctx) is not None:
         return
@@ -529,7 +529,9 @@ def reconcile_pending(ctx, *, timeout=None) -> None:
     except _ERRORS:
         return
     for ref in refs:
-        _reconcile(ctx, ref, report=False, timeout=timeout)
+        result = _reconcile(ctx, ref, report=False, timeout=timeout)
+        if raise_on_timeout and result['reason'] == 'lock_timeout':
+            raise TimeoutError('lock_timeout')
 
 
 def _manifest(ctx, key, changes, decision):
