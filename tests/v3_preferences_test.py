@@ -298,8 +298,10 @@ class PreferencesTest(unittest.TestCase):
         settings = prefs.PROFILES['economical']
         self.assertTrue(prefs.claim_check(self.state, settings, 'Stop', now=1000))
         self.assertFalse(prefs.claim_check(self.state, settings, 'Stop', now=1899))
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        from v3_selection_helpers import max_active
+        with ThreadPoolExecutor(max_workers=max_active(4)) as pool:
             claimed = list(pool.map(lambda _: prefs.claim_check(self.state, settings, 'Stop', now=1900), range(4)))
+        self.assertEqual(len(claimed), 4)
         self.assertEqual(sum(claimed), 1)
         self.assertTrue(prefs.claim_check(self.state, settings, 'SessionStart', now=1901))
         (self.state / 'hook-error.json').write_text('{}')

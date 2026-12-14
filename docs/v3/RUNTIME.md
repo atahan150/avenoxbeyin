@@ -191,6 +191,10 @@ Initialization adds the events table to existing foundation databases. Prior mut
 
 Supply a dedicated application runtime directory. Initialization sets that exact directory to account-private permissions; never pass a general home, cache, or shared parent directory. Its parent permissions are not modified.
 
+## Seçici kayıt
+
+İsteğe bağlı seçici kip açıkken ajan yazıları yalnız `selective-write` üzerinden ve oturum, yasak, kapsam ve süre denetimiyle yapılır. Eski öğrenme adayı, gözlem, sohbet kopyası ve serbest özet yazıları durur. Kanca kuyruğu yalnız zaman, olay türü, istemci ve kısa oturum özeti tutar. Ayar `config_error` ise yönetilen yazılar durur, okuma ve asıl iş sürer. Ayarsız ve `off` kurulumlar eski davranışı korur. `update`, `rollback` ve `recover` her kipte açıktır. Önceki pakete dönüşte eski motor seçici kısıtı uygulamaz ve eski kuyruk yeniden çalışabilir. Ayrıntılar: [seçici kayıt](SELECTIVE-WRITE.md).
+
 ## Managed paths and unmanaged user layer
 
 V3 writes exclusively to its explicit managed vault files:

@@ -199,8 +199,9 @@ class IngestServerTest(unittest.TestCase):
     def test_concurrent_captures_are_append_only(self):
         from concurrent.futures import ThreadPoolExecutor
         from datetime import datetime, timezone
+        from v3_selection_helpers import max_active
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=max_active(8)) as pool:
             paths = list(pool.map(lambda _: ingest_server.save_capture(self.vault, 'same', now)[0], range(12)))
         self.assertEqual(len(set(paths)), 12)
 
