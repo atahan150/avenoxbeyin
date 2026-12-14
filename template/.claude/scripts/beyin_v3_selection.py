@@ -1,0 +1,625 @@
+"""Validate managed writes before any content reaches a writer."""
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+from uuid import UUID
+
+import beyin_v3_notes as notes
+import beyin_v3_selection_session as sessions
+from beyin_v3_projects import canonical_directory, read_project_scopes
+from beyin_v3_selection_result import outcome
+from beyin_v3_selection_scope import _table as binding_table, resolve
+from beyin_v3_selection_state import Context, _hex, _root, _unique, inspect_state
+
+
+MAX_REQUEST_BYTES = 1024 * 1024
+COMMAND = 'selective-write'
+_CONTROLS = {'selection_status': None, 'block_session': 'deny_session', 'deny_content': 'deny_content'}
+_CLASSES = {
+    'today': ('explicit_day', ('preference_create',)),
+    'project_decision': ('explicit_project', ('rule_add', 'rule_update')),
+    'global_rule': ('explicit_cross_session', ('rule_add', 'rule_update')),
+    'knowledge': ('explicit_save', ('note_create', 'note_update')),
+    'work': ('work_result', ('task_create', 'task_update', 'receipt')),
+    'suggestion': ('inferred_lesson', ('suggest',)),
+}
+_PAYLOAD_FIELDS = {
+    'preference_create': ('text', 'preference_override'),
+    'rule_add': ('text', ''),
+    'rule_update': ('current_item new_item expected_source_digest', ''),
+    'note_create': ('source text', ''),
+    'note_update': ('source expected_source_digest old new', ''),
+    'task_create': ('id result', 'next_step refs'),
+    'task_update': ('id result expected_revision', 'next_step refs'),
+    'receipt': ('event_id result refs', 'next_step'),
+    'suggest': ('text destination', ''),
+}
+_KINDS = {
+    'today': 'preference', 'project_decision': 'project_rule', 'global_rule': 'global_rule',
+    'knowledge': 'note', 'work': 'task', 'suggestion': 'suggestion',
+}
+_DESTINATIONS = {'global': ('global_rule', 'knowledge'), 'project': ('project_decision', 'knowledge')}
+_SESSION_FIELDS = {'v', 'harness', 'session'}
+_WRITE_FIELDS = _SESSION_FIELDS | {'request_id', 'issued_at', 'generation', 'save', 'class', 'basis', 'scope'}
+_TIMESTAMP = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z')
+_UUID_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_ITEM_START = re.compile(r'(?:[-+*]\s|[0-9]+[.)]\s|#{1,6}\s|>|\x60{3}|~{3}|---+$)')
+_WORK_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}')
+_READ_COMMANDS = frozenset({
+    'doctor', 'parts', 'context', 'note-read', 'recap', 'journey', 'history', 'triage',
+    'session-writes', 'observation', 'learn',
+})
+
+
+class _Invalid(ValueError):
+    pass
+
+
+def cli_error(reason='invalid_request'):
+    return {'status': 'error', 'reason': reason, 'notify': False, 'target_kind': 'none'}
+
+
+def _expect(condition):
+    if not condition:
+        raise _Invalid
+
+
+def _text(value, *, line=False):
+    _expect(isinstance(value, str) and bool(value.strip()))
+    _expect(not any(ord(c) < 32 and c not in '\r\n\t' or 127 <= ord(c) <= 159 for c in value))
+    _expect(len(value.encode('utf-8')) <= MAX_REQUEST_BYTES)
+    if line:
+        _expect(not any(c in value for c in '\r\n\u2028\u2029')
+                and not _ITEM_START.match(value.strip()))
+
+
+def _version(value, key):
+    _expect(isinstance(value, dict) and value.keys() == {key, 'generation'}
+            and _hex(value[key], 32) and type(value['generation']) is int and value['generation'] > 0)
+
+
+def _issued_at(selection):
+    raw, stamp = selection['request_id'], selection['issued_at']
+    _expect(isinstance(raw, str) and len(raw) == 36 and isinstance(stamp, str) and _TIMESTAMP.fullmatch(stamp))
+    identifier = UUID(raw)
+    instant = datetime.fromisoformat(stamp)
+    _expect(str(identifier) == raw and identifier.version == 7
+            and identifier.int >> 80 == (instant - _UUID_EPOCH) // timedelta(milliseconds=1))
+    return instant
+
+
+def _session_schema(selection, *, full=False):
+    _expect(isinstance(selection, dict) and _SESSION_FIELDS <= selection.keys()
+            and type(selection['v']) is int and selection['v'] == 1
+            and isinstance(selection['harness'], str) and selection['harness'] in sessions._IDENTITY_ENV)
+    session = selection['session']
+    _expect(sessions._native_id(session) or isinstance(session, str) and sessions._REFERENCE.fullmatch(session))
+    if not full:
+        _expect(not sessions._SHORT.fullmatch(session))
+
+
+def _source(value):
+    _text(value, line=True)
+    notes.validate_source_name(value)
+    _expect(Path(value).suffix.casefold() == '.md')
+
+
+def _payload_schema(op, payload, scope):
+    required, optional = (set(fields.split()) for fields in _PAYLOAD_FIELDS[op])
+    _expect(isinstance(payload, dict) and required <= payload.keys() <= required | optional)
+    for name, value in payload.items():
+        if name == 'expected_revision':
+            _expect(type(value) is int and value > 0)
+        elif name == 'expected_source_digest':
+            _expect(_hex(value, 64))
+        elif name in ('id', 'event_id'):
+            _expect(isinstance(value, str) and _WORK_ID.fullmatch(value))
+        elif name in ('source', 'preference_override'):
+            _source(value)
+        elif name == 'refs':
+            _expect(isinstance(value, list) and 0 < len(value) <= 20)
+            for reference in value:
+                _source(reference)
+        elif name == 'destination':
+            _expect(value in _DESTINATIONS[scope])
+        else:
+            _text(value, line=op in ('preference_create', 'rule_add', 'rule_update', 'suggest'))
+    if op == 'suggest':
+        _expect(len(payload['text']) <= 500)
+    if op == 'note_create':
+        _expect(payload['text'].lstrip().splitlines()[0].strip() != '---')
+
+
+def _write_schema(selection, op, payload):
+    _session_schema(selection, full=True)
+    _expect(_WRITE_FIELDS <= selection.keys())
+    kind, scope = selection['class'], selection['scope']
+    _expect(isinstance(kind, str) and kind in _CLASSES and scope in ('global', 'project'))
+    basis, operations = _CLASSES[kind]
+    _expect(op in operations and selection['basis'] == basis and selection['save'] == 'allow')
+    _expect(kind != 'project_decision' or scope == 'project')
+    _expect(kind != 'global_rule' or scope == 'global')
+    fields = _WRITE_FIELDS
+    if scope == 'project':
+        fields = fields | {'binding'}
+    if kind == 'today':
+        fields = fields | {'until'}
+    _expect(selection.keys() == fields)
+    if scope == 'project':
+        _version(selection['binding'], 'id')
+    if kind == 'today':
+        _expect(selection['until'] == 'local_day_end')
+    _version(selection['generation'], 'config_id')
+    _issued_at(selection)
+    _payload_schema(op, payload, scope)
+
+
+def _validate(request):
+    _expect(isinstance(request, dict) and {'op', 'selection'} <= request.keys()
+            and isinstance(request['op'], str))
+    op, selection = request['op'], request['selection']
+    if op not in _CONTROLS:
+        _expect(request.keys() == {'op', 'selection', 'payload'})
+        _write_schema(selection, op, request['payload'])
+        return
+    _session_schema(selection)
+    save = _CONTROLS[op]
+    _expect(request.keys() == {'op', 'selection'})
+    _expect(selection.keys() == _SESSION_FIELDS | ({'save'} if save else set()))
+    _expect(selection.get('save') == save)
+
+
+def decode(raw: bytes) -> dict:
+    """Decode exactly one bounded UTF-8 envelope. Invalid input has a fixed result."""
+    try:
+        _expect(isinstance(raw, bytes) and len(raw) <= MAX_REQUEST_BYTES)
+        request = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique)
+        _validate(request)
+    except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        return cli_error()
+    return request
+
+
+def _scope(ctx, record, cwd):
+    roots = sessions._verified_roots(record['current_roots'])
+    if not any(cwd.is_relative_to(root) for root in roots):
+        return None, None
+    return roots, resolve(ctx, roots, cwd)
+
+
+def _scan(ctx, data):
+    from beyin_v3_hook import has_opt_out
+    from beyin_v3_secrets import secret_field
+
+    def marked(value):
+        if isinstance(value, str):
+            return has_opt_out(value)
+        if isinstance(value, dict):
+            return any(marked(key) or marked(item) for key, item in value.items())
+        if isinstance(value, (tuple, list)):
+            return any(map(marked, value))
+        return False
+
+    if marked(data):
+        return 'no_save'
+    if secret_field(data, ctx.state, ''):
+        return 'sensitive'
+    return None
+
+
+def _read_source(ctx, source):
+    path = ctx.vault / source
+    _root(path.parent)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    _expect(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and not getattr(info, 'st_reparse_tag', 0) and info.st_size <= MAX_REQUEST_BYTES)
+    flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+             | getattr(os, 'O_BINARY', 0))
+    with os.fdopen(os.open(path, flags), 'rb') as handle:
+        opened = os.fstat(handle.fileno())
+        _expect(os.path.samestat(info, opened) and opened.st_nlink == 1)
+        raw = handle.read(MAX_REQUEST_BYTES + 1)
+    _expect(len(raw) <= MAX_REQUEST_BYTES)
+    return raw
+
+
+def _source_policy(ctx, view, payload, target):
+    from beyin_v3 import _untrusted, effective_visibility, sensitive_excluded
+    from beyin_v3_companion import directory
+    from beyin_v3_index import dir_key, read as read_exclusions
+    from beyin_v3_source_paths import scan_skips_dir, scan_skips_file, stamped_copy
+    from beyin_v3_sync import NOTE_CREATE_RESERVED_ROOTS, parse
+
+    source = payload.get('source')
+    if source:
+        parts = Path(source).parts
+        companion = directory(ctx.vault, strict=True)
+        if (scan_skips_file(parts[-1]) or stamped_copy(parts[-1])
+                or any(scan_skips_dir(part, sensitive_excluded) for part in parts[:-1])
+                or parts[-1].casefold() in ('kurallar.md', 'rules.md')
+                or parts[0].casefold() in NOTE_CREATE_RESERVED_ROOTS
+                or tuple(part.casefold() for part in parts[:2]) == ('knowledge', 'v3')
+                or companion is not None and (ctx.vault / source).is_relative_to(companion)):
+            return 'sensitive'
+        if target and not Path(source).parent.is_relative_to(Path(target['folder'])):
+            return 'ambiguous_scope'
+
+    scopes = read_project_scopes(ctx.vault, strict=True)
+    blocked = (scopes['blocked'] | scopes['missing_folders']) if scopes else set()
+    rows, _, _ = binding_table(ctx, view)
+    folders = {Path(row['folder']).parts for row in rows} | blocked
+    if scopes:
+        folders.update(scopes['folders'])
+    excluded, error, _ = read_exclusions(ctx.state, ctx.vault)
+    if error:
+        raise ValueError
+    excluded = {dir_key(name) for name in excluded}
+    references = list(payload.get('refs', ()))
+    if 'preference_override' in payload:
+        references.append(payload['preference_override'])
+    for name in dict.fromkeys([*references, *([source] if source else [])]):
+        parts = Path(name).parts
+        if (scan_skips_file(parts[-1]) or stamped_copy(parts[-1])
+                or any(dir_key(part) in excluded or scan_skips_dir(part, sensitive_excluded)
+                       for part in parts[:-1])):
+            return 'sensitive'
+        matched = max((folder for folder in folders if parts[:len(folder)] == folder),
+                      key=len, default=None)
+        if matched is not None and (target is None or matched != Path(target['folder']).parts
+                                    or matched in blocked):
+            return 'ambiguous_scope'
+        try:
+            raw = _read_source(ctx, name)
+        except _Invalid:
+            return 'sensitive'
+        if raw is None:
+            if name in references or 'expected_source_digest' in payload:
+                return 'conflict'
+            continue
+        document = notes.decode_utf8(raw)
+        metadata, body = parse(document)
+        if _untrusted(metadata):
+            return 'sensitive'
+        project = target['project_id'] if target else None
+        if metadata.get('project_id') not in (None, project):
+            return 'ambiguous_scope'
+        if name == source:
+            if 'expected_source_digest' not in payload or hashlib.sha256(raw).hexdigest() != payload['expected_source_digest']:
+                return 'conflict'
+            if metadata.get('kind', 'note') != 'note' or metadata.get('generated'):
+                return 'conflict'
+            if body.count(payload['old']) != 1:
+                return 'conflict'
+            reason = _scan(ctx, {'metadata': metadata, 'body': body.replace(payload['old'], payload['new'], 1)})
+        else:
+            if effective_visibility(metadata) == 'private':
+                return 'sensitive'
+            if name == payload.get('preference_override') and (
+                    metadata.get('kind') != 'preference' or metadata.get('preference_until') is not None
+                    or metadata.get('project_id') != project):
+                return 'conflict'
+            reason = _scan(ctx, document)
+        if reason:
+            return reason
+    return None
+
+
+def _lock_owner(ctx):
+    held = getattr(notes._HELD_LOCKS, 'held', {})
+    return held.get((os.getpid(), os.path.normcase(str(ctx.vault))))
+
+
+@dataclass(frozen=True)
+class _Permit:
+    context: Context
+    owner: Path
+    operation: str
+    target: str
+    final_digest: str
+    expected: str | int | None
+
+    def allows(self, ctx, operation, target, final, expected):
+        return (ctx is self.context and _lock_owner(ctx) is self.owner and operation == self.operation
+                and target == self.target and type(expected) is type(self.expected)
+                and expected == self.expected and isinstance(final, bytes)
+                and hashlib.sha256(final).hexdigest() == self.final_digest)
+
+
+def _publication_target(ctx, op, payload, target, selection):
+    if op in ('note_create', 'note_update'):
+        return payload['source']
+    if op in ('task_create', 'task_update'):
+        return f"tasks/{payload['id']}.md"
+    if op == 'receipt':
+        return 'receipts/' + hashlib.sha256(payload['event_id'].encode()).hexdigest() + '.md'
+    if op == 'preference_create':
+        folder = target['folder'] if target else 'notes'
+        return f"{folder}/tercih-{selection['request_id']}.md"
+    if op in ('rule_add', 'rule_update'):
+        if target is None:
+            from beyin_v3_companion import directory
+            folder = directory(ctx.vault, strict=True)
+            return (folder / 'Kurallar.md').relative_to(ctx.vault).as_posix() if folder else None
+        folder = ctx.vault / target['folder']
+        _root(folder)
+        candidates = []
+        for name in ('Kurallar.md', '.rules.md', 'rules.md'):
+            try:
+                (folder / name).lstat()
+            except FileNotFoundError:
+                continue
+            candidates.append(name)
+        if len(candidates) > 1:
+            return None
+        return (folder / (candidates[0] if candidates else 'Kurallar.md')).relative_to(ctx.vault).as_posix()
+    return None
+
+
+def _prepared_permit(ctx, selection, op, payload, target, prepared):
+    """Check the writer's final document while it owns the vault lock."""
+    from beyin_v3 import _untrusted, effective_visibility, sensitive_source
+    from beyin_v3_sync import parse
+
+    owner = _lock_owner(ctx)
+    _expect(owner is not None and isinstance(prepared, dict)
+            and prepared.keys() == {'target', 'final', 'expected'})
+    source, raw, expected = prepared['target'], prepared['final'], prepared['expected']
+    allowed_target = _publication_target(ctx, op, payload, target, selection)
+    if allowed_target is None or source != allowed_target:
+        return None, 'ambiguous_scope'
+    _expect(isinstance(raw, bytes) and 0 < len(raw) <= MAX_REQUEST_BYTES)
+    current = _read_source(ctx, source)
+    if op == 'task_update':
+        version = payload['expected_revision']
+        prior = parse(notes.decode_utf8(current))[0] if current is not None else {}
+        if type(expected) is not int or expected != version or prior.get('revision') != version:
+            return None, 'conflict'
+    else:
+        before = hashlib.sha256(current).hexdigest() if current is not None else None
+        version = payload.get('expected_source_digest', before if op == 'rule_add' else None)
+        if expected != version or expected != before:
+            return None, 'conflict'
+    document = notes.decode_utf8(raw)
+    metadata, _ = parse(document)
+    reason = _scan(ctx, {'target': source, 'document': document})
+    if reason:
+        return None, reason
+    if sensitive_source(source) or _untrusted(metadata):
+        return None, 'sensitive'
+    kind = _KINDS[selection['class']]
+    required_kind = {'note': 'note', 'preference': 'preference', 'task': 'task'}
+    if op != 'receipt' and kind in required_kind and metadata.get('kind') != required_kind[kind]:
+        return None, 'conflict'
+    if metadata.get('project_id') not in (None, target['project_id'] if target else None):
+        return None, 'ambiguous_scope'
+    if current is not None:
+        prior = parse(notes.decode_utf8(current))[0]
+        visibility = ('private', 'internal', 'public')
+        if (visibility.index(effective_visibility(metadata)) > visibility.index(effective_visibility(prior))
+                or prior.get('remote_allowed') is False and metadata.get('remote_allowed') is not False):
+            return None, 'conflict'
+    return _Permit(ctx, owner, op, source, hashlib.sha256(raw).hexdigest(), expected), None
+
+
+def evaluate(context, selection: dict, operation: str, proposed_change: dict) -> dict:
+    """Preflight payload or a writer's payload plus prepared document, entirely in memory."""
+    ctx = context
+    prepared = None
+    if isinstance(proposed_change, dict) and proposed_change.keys() == {'payload', 'prepared'}:
+        proposed_change, prepared = proposed_change['payload'], proposed_change['prepared']
+    try:
+        _write_schema(selection, operation, proposed_change)
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return cli_error()
+
+    kind, harness, reference = selection['class'], selection['harness'], selection['session']
+    target_kind = 'receipt' if operation == 'receipt' else _KINDS[kind]
+    view = inspect_state(ctx)
+    record = None
+
+    def result(status, reason):
+        return outcome(ctx, harness, record['raw_digest'] if record else None, status, reason, target_kind)
+
+    if view['mode'] == 'config_error':
+        return result('error', 'config_error')
+    if view['mode'] != 'on':
+        return result('skipped', 'no_save')
+    record = sessions.lookup(ctx, harness, reference)
+    if record is None:
+        return result('error', 'session_unverified')
+    if sessions.blocked(ctx, record):
+        # The public boolean also closes on uncertainty. Only a proved block is a policy skip.
+        try:
+            key = (record['vault_id'], harness, record['raw_digest'])
+            denied = sessions._blocked(ctx, view, key, missing=None)
+        except sessions._ERRORS:
+            denied = None
+        return result('skipped', 'no_save') if denied else result('error', 'session_unverified')
+    if selection['generation'] != {key: view[key] for key in ('config_id', 'generation')}:
+        return result('skipped', 'conflict')
+    try:
+        cwd = canonical_directory(Path.cwd())
+        roots, target = _scope(ctx, record, cwd)
+        if roots is None:
+            return result('skipped', 'ambiguous_scope')
+        if selection['scope'] == 'project':
+            opening_roots = sessions._verified_roots(record['opening_roots'])
+            original = resolve(ctx, opening_roots, opening_roots[0]) if opening_roots != roots else target
+            if not all(proof and proof['project_id'] == record['project_id']
+                       and proof['binding'] == record['binding'] == selection['binding']
+                       for proof in (target, original)):
+                return result('skipped', 'ambiguous_scope')
+        else:
+            target = None
+        now = ctx.now()
+        if now.tzinfo is None or now.utcoffset() != timedelta(0):
+            return result('error', 'config_error')
+        issued = _issued_at(selection)
+        if abs(now - issued) > timedelta(minutes=5):
+            return result('skipped', 'expired')
+        expires = None
+        if kind == 'today':
+            import time
+            from beyin_v3_timed import next_local_day_start
+            if time.localtime(now.timestamp())[:3] != time.localtime(issued.timestamp())[:3]:
+                return result('skipped', 'expired')
+            expires = next_local_day_start(now)
+        reason = _scan(ctx, proposed_change)
+        if reason is None and any(key in proposed_change for key in ('source', 'refs', 'preference_override')):
+            reason = _source_policy(ctx, view, proposed_change, target)
+        if reason:
+            return result('skipped', reason)
+        permit = None
+        if prepared is not None:
+            permit, reason = _prepared_permit(ctx, selection, operation, proposed_change, target, prepared)
+            if reason:
+                return result('skipped', reason)
+        if (inspect_state(ctx) != view or sessions.lookup(ctx, harness, reference) != record
+                or prepared is not None and sessions.blocked(ctx, record)):
+            return result('skipped', 'conflict')
+    except _Invalid:
+        return cli_error()
+    except (OSError, ValueError, TypeError, RuntimeError, OverflowError, sqlite3.Error):
+        return result('error', 'config_error')
+    decision = {'accepted': True, 'target': target, 'target_kind': target_kind,
+                'session': record['raw_digest'], 'accepted_at': now, 'expires_at': expires}
+    if permit is not None:
+        decision['permit'] = permit
+    return decision
+
+
+def dispatch(ctx, request: dict, *, route='direct') -> dict:
+    """Route bodyless controls and preflight content. No content writer is bound here yet."""
+    try:
+        _validate(request)
+        if route != 'direct':
+            return cli_error()
+        op, selection = request['op'], request['selection']
+        harness, session = selection['harness'], selection['session']
+        if op == 'selection_status':
+            try:
+                cwd = Path.cwd()
+            except OSError:
+                cwd = None
+            return sessions.selection_status(ctx, harness, session, cwd)
+        if op == 'block_session':
+            return sessions.block_session(ctx, harness, session)
+        if op == 'deny_content':
+            return outcome(ctx, harness, None, 'skipped', 'no_save', 'none')
+        decision = evaluate(ctx, selection, op, request['payload'])
+        return cli_error() if decision.get('accepted') else decision
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return cli_error()
+    except Exception:
+        return cli_error('internal_error')
+
+
+def cli_context(vault, state):
+    return Context(vault, state, lambda: datetime.now(timezone.utc))
+
+
+def source_roots(argv):
+    """Collect only the leading root options. Never parse or open command inputs here."""
+    roots, index, json_count, invalid = {}, 0, 0, False
+    while index < len(argv):
+        name, sep, value = argv[index].partition('=')
+        root_flag = next((flag for flag in ('--vault', '--state')
+                          if name.startswith('--') and len(name) > 2 and flag.startswith(name)), None)
+        if root_flag:
+            invalid |= name != root_flag
+            if not sep:
+                index += 1
+                if index == len(argv) or argv[index].startswith('-'):
+                    return roots, argv[index:], json_count, True
+                value = argv[index]
+            if root_flag in roots:
+                invalid = True
+            roots[root_flag] = value
+        elif name == '--json' and not sep:
+            json_count += 1
+        elif not name.startswith('-'):
+            break
+        else:
+            invalid = True
+        index += 1
+    return roots, argv[index:], json_count, invalid
+
+
+def safe_root(raw):
+    if not isinstance(raw, str) or not raw.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        raise ValueError
+    raw.encode('utf-8')
+    supplied = Path(raw).expanduser()
+    if '..' in supplied.parts:
+        raise ValueError
+    path = supplied.absolute()
+    _root(path)
+    return path
+
+
+def runtime_pin(path, info, maximum):
+    flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+             | getattr(os, 'O_BINARY', 0))
+    with os.fdopen(os.open(path, flags), 'rb') as handle:
+        opened = os.fstat(handle.fileno())
+        if not os.path.samestat(info, opened) or opened.st_nlink != 1:
+            raise ValueError
+        raw = handle.read(maximum + 1)
+    if len(raw) > maximum:
+        raise ValueError
+    return json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique)
+
+
+def cli_gate(mode, command_args, *, invalid=False):
+    """Return a fixed rejection or admit a known read path to the full parser."""
+    if invalid or not command_args:
+        return cli_error()
+    command, *flags = command_args
+    if command == COMMAND:
+        return cli_error() if flags else None
+    if command not in _READ_COMMANDS:
+        return cli_error('config_error' if mode == 'config_error' and command in _KNOWN_WRITES
+                         else 'invalid_request')
+    if (command == 'context' and any(flag.partition('=')[0] in ('--file', '--jev') for flag in flags)
+            or command == 'journey' and '--write' in flags
+            or command == 'observation' and flags not in (['list'], ['list', '--all'])
+            or command == 'learn' and flags != ['--list']):
+        return cli_error()
+    return None
+
+
+_KNOWN_WRITES = frozenset({
+    'note-create', 'note-edit', 'task-create', 'task-update', 'homepage-create', 'receipt',
+    'ingest', 'ingest-server', 'checkpoint', 'mutation-queue', 'recover-views', 'sync', 'moc',
+    'chat-trace', 'goal', 'workspace', 'session-undo', 'receipt-forget', 'yakala',
+})
+
+
+def cli_stdin(ctx, stream):
+    try:
+        if stream.isatty():
+            return cli_error()
+        buffer = stream.buffer
+        request = decode(buffer.read(MAX_REQUEST_BYTES + 1))
+        return request if 'op' not in request else dispatch(ctx, request)
+    except (AttributeError, OSError, ValueError):
+        return cli_error()
+    except Exception:
+        return cli_error('internal_error')
+
+
+def cli_response(result, *, embedded=False):
+    code = 2 if result.get('reason') == 'invalid_request' else int(result.get('status') == 'error')
+    if embedded:
+        return result, code
+    print(json.dumps(result, ensure_ascii=True))
+    return code

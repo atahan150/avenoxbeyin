@@ -1965,9 +1965,14 @@ OBSERVATION_USAGE = ("observation usage: add --type tendency|reaction|correction
                      "[--session SESSION] [--harness HARNESS] | list [--all] | approve ID --confirm CODE | reject ID --reason TEXT")
 
 
-def parser(note_namespace=None, is_json=False, embedded=True):
+def parser(note_namespace=None, is_json=False, embedded=True, *, restricted=False):
     class ResultParser(argparse.ArgumentParser):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, allow_abbrev=not restricted, **kwargs)
+
         def error(self, message):
+            if restricted:
+                raise ArgumentParsingError("invalid_request")
             # argparse assigns the root command before parsing the subparser.
             # The shared namespace also covers unknown options reported by root.
             if (self.prog.endswith((" receipt-forget-preview", " receipt-forget")) or
@@ -2005,6 +2010,7 @@ def parser(note_namespace=None, is_json=False, embedded=True):
     root.add_argument("--state", type=Path, help="Local state directory outside the vault")
     root.add_argument("--json", action="store_true", help="Format output as JSON")
     sub = root.add_subparsers(dest="command", required=True)
+    sub.add_parser("selective-write", help="Read a selective recording request from UTF-8 stdin")
     sub.add_parser("init", help="Initialize local state; installs no hooks or services")
     sync_parser = sub.add_parser("sync", help="Reconcile Markdown sources into local state")
     sync_parser.add_argument("--full", action="store_true",
@@ -2416,14 +2422,75 @@ def print_error(error, stream, embedded=False):
         print(json.dumps(error, ensure_ascii=True), file=stream)
 
 
-def main(argv=None, return_result=False, outside_check=True):
+def main(argv=None, return_result=False, outside_check=True, *, force_read_only=False):
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    restricted = False
+    if args_list not in (["-h"], ["--help"]):
+        sys.dont_write_bytecode = True
+        selection = None
+        try:
+            _ensure_scripts_path()
+            import beyin_v3_selection as selection
+        except Exception as exc:
+            # A deliberately standalone legacy CLI has no runtime to import. Preserve its
+            # existing diagnostics only if both explicit roots prove it never used selection.
+            clean_legacy = False
+            if (isinstance(exc, ModuleNotFoundError) and exc.name == 'beyin_v3_selection'
+                    and len(args_list) >= 5 and args_list[0] == '--vault' and args_list[2] == '--state'
+                    and not args_list[4].startswith('-')
+                    and 'selective-write' not in args_list and not force_read_only):
+                try:
+                    vault, state = map(Path, args_list[1:4:2])
+                    if (vault.is_absolute() and state.is_absolute() and vault.is_dir()
+                            and vault == vault.resolve() and state == state.resolve()
+                            and not state_inside_vault(state, vault)):
+                        for path in (vault / '.beyin-note-write', state / 'selective'):
+                            try:
+                                path.lstat()
+                            except FileNotFoundError:
+                                continue
+                            break
+                        else:
+                            clean_legacy = True
+                except (OSError, ValueError, RuntimeError):
+                    pass
+            if not clean_legacy:
+                result = {'status': 'error', 'reason': 'config_error', 'notify': False, 'target_kind': 'none'}
+                if return_result:
+                    return result, 1
+                print(json.dumps(result))
+                return 1
+        if selection is not None:
+            roots, command_args, json_count, invalid = selection.source_roots(args_list)
+            try:
+                vault = selection.safe_root(roots.get('--vault'))
+                raw_state = roots.get('--state')
+                state = selection.safe_root(raw_state if raw_state is not None else str(default_state(vault)))
+                if not vault.is_dir() or state_inside_vault(state, vault):
+                    raise ValueError
+                ctx = selection.cli_context(vault, state)
+                mode = selection.inspect_state(ctx)['mode']
+            except (OSError, ValueError, RuntimeError):
+                return selection.cli_response(selection.cli_error('config_error'), embedded=return_result)
+            restricted = force_read_only or mode not in ('legacy', 'off')
+            selected = command_args[:1] == [selection.COMMAND]
+            if restricted or selected:
+                refused = selection.cli_gate(mode, command_args, invalid=invalid or json_count > 1)
+                if refused is not None:
+                    return selection.cli_response(refused, embedded=return_result)
+                if selected:
+                    if set(roots) != {'--vault', '--state'} or json_count != 1:
+                        return selection.cli_response(selection.cli_error(), embedded=return_result)
+                    return selection.cli_response(selection.cli_stdin(ctx, sys.stdin), embedded=return_result)
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8-sig")
-    args_list = list(sys.argv[1:] if argv is None else argv)
     args = argparse.Namespace()
-    argument_parser = parser(note_namespace=args, is_json="--json" in args_list, embedded=return_result)
+    argument_parser = parser(note_namespace=args, is_json="--json" in args_list,
+                             embedded=return_result, restricted=restricted)
     try:
         args = argument_parser.parse_args(args_list, namespace=args)
+        if restricted and args.command == "context":
+            args.no_sync = True
         receipt_flags = args.command == "receipt" and any(
             getattr(args, name) is not None for name in ("event_id", "summary", "summary_file", "ref", "link", "session", "evidence", "reason"))
         if receipt_flags:
@@ -2464,6 +2531,8 @@ def main(argv=None, return_result=False, outside_check=True):
             if args.since is not None and args.until is not None and recap_bounds_inverted(args.since, args.until):
                 args.usage_error("argument --since: must not be after --until")
     except ArgumentParsingError as exc:
+        if restricted:
+            return selection.cli_response(selection.cli_error(), embedded=return_result)
         error = {"error": "SystemExit", "message": str(exc)}
         if return_result:
             return error, 2
@@ -2477,12 +2546,15 @@ def main(argv=None, return_result=False, outside_check=True):
         return 64
     state = sync = doctor_index_damage = None
     try:
-        vault = args.vault.expanduser().resolve()
-        if not vault.is_dir():
-            raise ValueError("--vault must be an existing directory")
-        state = (args.state.expanduser() if args.state else default_state(vault)).resolve()
-        if state_inside_vault(state, vault):
-            raise ValueError("--state must be outside the vault")
+        if restricted:
+            vault, state = ctx.vault, ctx.state
+        else:
+            vault = args.vault.expanduser().resolve()
+            if not vault.is_dir():
+                raise ValueError("--vault must be an existing directory")
+            state = (args.state.expanduser() if args.state else default_state(vault)).resolve()
+            if state_inside_vault(state, vault):
+                raise ValueError("--state must be outside the vault")
         read_only_context = args.command == "context" and args.no_sync
         context_selftest = args.command == "selftest" and args.mode == "context"
         if args.command == "selftest" and args.budget is not None and (not context_selftest or args.budget < 0):
@@ -2500,7 +2572,7 @@ def main(argv=None, return_result=False, outside_check=True):
         # Before any index, engine or queue is opened; after the bytecode switch, since the check
         # imports runtime modules (a dry-run checkpoint must not leave a cache behind).
         # The local web page is the owner's own door, like Yakala: it passes outside_check=False.
-        inputs, policy = refuse_outside_secret(args, receipt_flags, vault, state) if outside_check else ({}, None)
+        inputs, policy = refuse_outside_secret(args, receipt_flags, vault, state) if outside_check and not restricted else ({}, None)
 
         def request_json(filename):
             return inputs.pop("--file") if "--file" in inputs else read_json(filename)
@@ -2524,7 +2596,11 @@ def main(argv=None, return_result=False, outside_check=True):
                 raise ValueError("--also requires local context with a positional query")
             if len(args.also) != 1 or not args.also[0].strip():
                 raise ValueError("--also accepts one nonempty alternate query")
-        sync = load_sync()(vault, state) if args.command in ("sync", "recover-views", "recap", "journey", "receipt", "task-update", "note-create", "note-read", "note-edit", "homepage-create", "task-create", "context", "jev-review", "jev-answer", "jev-memory", "history") and not read_only_context or (args.command == "observation" and args.action in ("approve", "reject")) else None
+        selected_reader = restricted and args.command in ("note-read", "recap", "journey", "history")
+        if selected_reader:
+            sync = load_sync().reader(load_engine().MemoryStore(state, vault, read_only=True))
+        elif args.command in ("sync", "recover-views", "recap", "journey", "receipt", "task-update", "note-create", "note-read", "note-edit", "homepage-create", "task-create", "context", "jev-review", "jev-answer", "jev-memory", "history") and not read_only_context or (args.command == "observation" and args.action in ("approve", "reject")):
+            sync = load_sync()(vault, state)
         if sync is not None and policy:
             sync.secret_policy = policy
         if writes_source(args) and write_log_client() is not None:
@@ -2542,7 +2618,7 @@ def main(argv=None, return_result=False, outside_check=True):
             doctor_without_index = read_only_doctor and not (database.exists() or database.is_symlink())
             if engine and not doctor_without_index:
                 try:
-                    store = engine.MemoryStore(state, vault, read_only=read_only_context or read_only_doctor or read_only_review)
+                    store = engine.MemoryStore(state, vault, read_only=restricted or read_only_context or read_only_doctor or read_only_review)
                 except ValueError as exc:
                     # A database file that exists but was never initialized is reported like a
                     # missing index; doctor must not create the schema to answer.
@@ -3487,7 +3563,7 @@ def main(argv=None, return_result=False, outside_check=True):
             days = (1 if is_daily_human else 7) if args.days is None else args.days
             if not 1 <= days <= 366 or not 1 <= args.limit <= 100:
                 raise ValueError('recap days must be 1..366 and limit must be 1..100')
-            refreshed = sync.sync(index_only=human)
+            refreshed = {} if restricted else sync.sync(index_only=human)
             from beyin_v3_projections import is_receipt_view_conflict
             source_conflicts = [c for c in refreshed.get('conflicts', []) if not is_receipt_view_conflict(c)]
             if source_conflicts:
@@ -3597,7 +3673,7 @@ def main(argv=None, return_result=False, outside_check=True):
         elif args.command == "journey":
             if args.months is not None and not 1 <= args.months <= 120:
                 raise ValueError('journey months must be 1..120')
-            refreshed = sync.sync(index_only=True)
+            refreshed = {} if restricted else sync.sync(index_only=True)
             from beyin_v3_projections import is_receipt_view_conflict
             source_conflicts = [c for c in refreshed.get('conflicts', []) if not is_receipt_view_conflict(c)]
             if source_conflicts:
@@ -4039,7 +4115,7 @@ def main(argv=None, return_result=False, outside_check=True):
         elif args.command == "history":
             # History is source-verified, so refresh first like context: an edit
             # made just before this command must not hide the audit trail.
-            refreshed = sync.sync()
+            refreshed = {} if restricted else sync.sync()
             if refreshed.get('status') == 'conflict':
                 raise RuntimeError('History blocked: source sync conflict. Run sync with the same vault/state to inspect and reconcile source issues, then retry history.')
             result = sync.store.history(args.record_id)
@@ -4167,6 +4243,9 @@ def main(argv=None, return_result=False, outside_check=True):
             print(json.dumps(result, ensure_ascii=True, indent=2))
         return exit_code
     except Exception as exc:
+        if restricted:
+            reason = 'invalid_request' if isinstance(exc, (ValueError, ArgumentParsingError)) else 'internal_error'
+            return selection.cli_response(selection.cli_error(reason), embedded=return_result)
         # No traceback or raw input dump: callers retain their local source files.
         error = {"error": type(exc).__name__, "message": str(exc)}
         if args.command in ("receipt-forget", "receipt-forget-preview"):

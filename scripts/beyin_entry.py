@@ -2130,7 +2130,7 @@ def load_cli(directory):
 
 _GLOBAL_VALUE_FLAGS = frozenset(('--vault', '--state'))
 _ALWAYS_JSON_COMMANDS = frozenset(('note-read', 'note-edit', 'homepage-create', 'session-writes', 'session-undo', 'receipt-forget-preview',
-                                   'receipt-forget', 'observation'))  # observation: the id, reading, quote and code stay together
+                                   'receipt-forget', 'observation', 'selective-write'))
 
 
 def _scan_leading_argv(argv):
@@ -2193,8 +2193,71 @@ def _print_version(as_json):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    vault = Path(__file__).resolve().parent
+    directory = vault / '.claude/scripts'
+    config_path = vault / '.beyin-runtime.json'
+    local = vault / '.beyin-note-write'
+    marker = local / 'selective.json'
+    cli = config = None
+    selected_argv = [arg for arg in argv if arg not in ('--human', '--json')]
+    if selected_argv == ['--version']:
+        return _print_version('--json' in argv)
+    found, can_default = _scan_leading_argv(selected_argv)
+    selected = found == 'selective-write'
+    try:
+        probe_runtime = (selected or config_path.exists() or config_path.is_symlink()
+                         or marker.exists() or marker.is_symlink() or local.is_symlink())
+    except OSError:
+        probe_runtime = True
+    if probe_runtime:
+        try:
+            import stat
+            info = config_path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or getattr(info, 'st_reparse_tag', 0)
+                    or directory.resolve() != directory or vault != Path(__file__).absolute().parent):
+                raise ValueError
+            _guard_scripts_folder(directory)
+            import beyin_v3_selection as selection
+            if Path(selection.__file__).parent != directory:
+                raise ValueError
+            cli = load_cli(directory)
+            config = selection.runtime_pin(config_path, info, RUNTIME_PIN_BYTES)
+            raw_state = config.get('state') if isinstance(config, dict) else None
+            if not isinstance(raw_state, str) or not raw_state.strip():
+                raise ValueError
+            if Path(raw_state).expanduser().is_absolute():
+                pinned = selection.safe_root(raw_state)
+                state = cli.resolve_state(vault, pinned)
+            else:
+                pinned = None
+                state = selection.safe_root(str(cli.default_state(vault)))
+            if cli.state_inside_vault(state, vault):
+                raise ValueError
+            ctx = selection.cli_context(vault, state)
+            mode = selection.inspect_state(ctx)['mode']
+            restricted = mode not in ('legacy', 'off')
+            if (restricted or selected) and (pinned is None or pinned != state
+                    or config.keys() != {'state', 'schema'}
+                    or type(config['schema']) is not int or config['schema'] != 1):
+                raise ValueError
+            if selected:
+                if argv != ['selective-write']:
+                    return selection.cli_response(selection.cli_error())
+                return selection.cli_response(selection.cli_stdin(ctx, sys.stdin))
+            if restricted:
+                leading = selected_argv if selected_argv or not can_default else ['doctor']
+                refused = selection.cli_gate(mode, leading)
+                if refused is not None:
+                    return selection.cli_response(refused)
+                # The bound CLI checks again before parsing, and handles read errors in JSON.
+                return cli.main(['--vault', str(vault), '--state', str(state), '--json', *leading],
+                                force_read_only=True)
+        except Exception:
+            result = {'status': 'error', 'reason': 'config_error', 'notify': False, 'target_kind': 'none'}
+            print(json.dumps(result))
+            return 1
     if argv[:1] in (['launcher'], ['user-launch']):
-        vault = Path(__file__).resolve().parent
         module_path = vault / '.claude/scripts/beyin_v3_user_launcher.py'
         spec = importlib.util.spec_from_file_location('beyin_user_launcher', module_path)
         module = importlib.util.module_from_spec(spec)
@@ -2203,8 +2266,6 @@ def main(argv=None):
     force_json = '--json' in argv or '--print-config' in argv
     human = ('--human' in argv or sys.stdout.isatty()) and not force_json
     argv = [arg for arg in argv if arg not in ('--human', '--json')]
-    if argv == ['--version']:
-        return _print_version(force_json)
     found_command, default_doctor = _scan_leading_argv(argv)
     command = found_command if found_command is not None else 'doctor'
     if command in _ALWAYS_JSON_COMMANDS:
@@ -2222,7 +2283,6 @@ def main(argv=None):
                         stream.reconfigure(encoding='utf-8', errors='replace')
                 except (OSError, ValueError):
                     pass
-    vault = Path(__file__).resolve().parent
     stamp = vault / '.beyin-version'
     installed_version = None
     try:
@@ -2230,19 +2290,17 @@ def main(argv=None):
             installed_version = stamp.read_text(encoding='utf-8').strip() if stamp.is_file() else None
         except (OSError, UnicodeError):
             installed_version = None
-        config_path = vault / '.beyin-runtime.json'
         if not config_path.is_file():
             raise ValueError('Kurulum ayari eksik; resmi V3 installer ile bu vault kurulumunu tamamlayin.')
         try:
-            config = read_runtime_pin(vault)
+            if config is None:
+                config = read_runtime_pin(vault)
         except ValueError as exc:  # JSONDecodeError, UnicodeDecodeError or too large: name the file (#587)
             raise ValueError('Kurulum ayari okunamadi: .beyin-runtime.json gecerli JSON degil (' + str(exc) + ').') from None
-        directory = vault / '.claude/scripts'
         _guard_scripts_folder(directory)
-        cli = None
         raw_state = config.get('state') if isinstance(config, dict) else None
         if isinstance(raw_state, str) and raw_state and Path(raw_state).expanduser().is_absolute():
-            cli = load_cli(directory)
+            cli = cli or load_cli(directory)
             state = cli.resolve_state(vault, Path(raw_state))
             try:
                 pinned_state = Path(raw_state).expanduser().resolve()
@@ -2260,7 +2318,7 @@ def main(argv=None):
             # would put the state under the working directory, so this machine's default
             # state is used instead; doctor reports the pin it could not use, and every command says
             # so on stderr (#205): stdout stays the command's own result, JSON included.
-            cli = load_cli(directory)
+            cli = cli or load_cli(directory)
             state = cli.default_state(vault)
             if command in ('receipt-forget-preview', 'receipt-forget'):
                 print("Receipt preview uses this machine's default state directory.", file=sys.stderr)
