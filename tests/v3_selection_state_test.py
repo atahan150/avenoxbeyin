@@ -337,6 +337,53 @@ class SelectionStateTest(SelectionCase):
         finally:
             self.config.write_bytes(saved_config)
 
+    def test_installed_human_reads_while_selective(self):
+        """The installed entry keeps --human output for permitted reads in on and config_error."""
+        result = install(self.vault, self.state, self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.env['BEYIN_UPDATES_OFF'] = '1'
+        (self.vault / 'notes').mkdir()
+        (self.vault / 'notes/sample.md').write_text('# Synthetic sample\n', encoding='utf-8')
+        synced = run_python(self.vault / 'beyin.py', ['sync'], self.vault, self.env)
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+        self.enable()
+
+        def run(*args):
+            return run_python(self.vault / 'beyin.py', list(args), self.vault, self.env)
+
+        def is_json(raw):
+            try:
+                json.loads(raw)
+            except ValueError:
+                return False
+            return True
+
+        commands = (('recap', '--human'), ('journey', '--human'), ('parts', '--human'),
+                    ('preferences', '--human'))
+        saved_config = self.config.read_bytes()
+        for mode in ('on', 'config_error'):
+            if mode == 'config_error':
+                self.config.unlink()
+            for args in commands:
+                if mode == 'config_error' and args[0] == 'preferences':
+                    continue  # refused in config_error, see test_owner_preferences_stay_independent_while_on
+                with self.subTest(mode, command=args):
+                    before = tree_bytes(self.vault), tree_bytes(self.state)
+                    shown = run(*args)
+                    self.assertEqual(shown.returncode, 0, shown.stdout + shown.stderr)
+                    self.assertTrue(shown.stdout.strip())
+                    self.assertFalse(is_json(shown.stdout), shown.stdout[:200])
+                    self.assertEqual((tree_bytes(self.vault), tree_bytes(self.state)), before)
+            with self.subTest(mode, command='--json wins'):
+                forced = run('recap', '--human', '--json')
+                self.assertEqual(forced.returncode, 0, forced.stderr)
+                self.assertTrue(is_json(forced.stdout))
+            with self.subTest(mode, command='refusal stays JSON'):
+                denied = run_python(self.vault / 'beyin.py', ['moc', '--human'], self.vault, self.env, {})
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertIn(json.loads(denied.stdout)['reason'], ('invalid_request', 'config_error'))
+        self.config.write_bytes(saved_config)
+
     def test_installed_copy_reads_pair(self):
         result = install(self.vault, self.state, self.env)
         self.assertEqual(result.returncode, 0)

@@ -2239,6 +2239,31 @@ def _unused_installation(vault, directory, local, marker):
         return False
 
 
+def _human_streams():
+    # A piped or redirected Windows console uses a legacy code page (cp1252 has no s-cedilla);
+    # write redirected human output as UTF-8 so stored text and paths survive intact.
+    # Keep the interactive terminal's encoding and replacement behavior.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            try:
+                if stream.isatty():
+                    stream.reconfigure(errors='replace')
+                else:
+                    stream.reconfigure(encoding='utf-8', errors='replace')
+            except (OSError, ValueError):
+                pass
+
+
+def _human_message(result, code, command, installed_version=None):
+    try:
+        return human_result(result, command, installed_version)
+    except (ValueError, TypeError, AttributeError):
+        # A result human_result cannot shape (history returns a list) prints as the JSON
+        # the captured path below shows, not as a failed command.
+        return ('Islem tamamlanamadi; ayrinti icin ayni komutu --json ile calistir.' if code
+                else json.dumps(result, ensure_ascii=True, indent=2))
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     vault = Path(__file__).resolve().parent
@@ -2333,6 +2358,17 @@ def main(argv=None):
                                             return_result=True, force_read_only=True)
                     print_human(human_result(result, 'doctor'))
                     return code
+                # Other permitted reads keep the legacy terminal output: recap and journey shape
+                # their own --human text, the rest goes through human_result.
+                if (queue_human and '--print-config' not in argv and leading
+                        and leading[0] not in _ALWAYS_JSON_COMMANDS):
+                    _human_streams()
+                    human_args = ['--vault', str(vault), '--state', str(state), *leading]
+                    if leading[0] in ('recap', 'journey'):
+                        human_args.append('--human')
+                    result, code = cli.main(human_args, return_result=True, force_read_only=True)
+                    print_human(_human_message(result, code, leading[0]), sys.stderr if code else sys.stdout)
+                    return code
                 return cli.main(['--vault', str(vault), '--state', str(state), '--json', *leading],
                                 force_read_only=True)
         except Exception:
@@ -2356,18 +2392,7 @@ def main(argv=None):
     if command in _ALWAYS_JSON_COMMANDS:
         human = False  # These commands have a JSON contract, including on a terminal.
     if human:
-        # A piped or redirected Windows console uses a legacy code page (cp1252 has no s-cedilla);
-        # write redirected human output as UTF-8 so stored text and paths survive intact.
-        # Keep the interactive terminal's encoding and replacement behavior.
-        for stream in (sys.stdout, sys.stderr):
-            if hasattr(stream, 'reconfigure'):
-                try:
-                    if stream.isatty():
-                        stream.reconfigure(errors='replace')
-                    else:
-                        stream.reconfigure(encoding='utf-8', errors='replace')
-                except (OSError, ValueError):
-                    pass
+        _human_streams()
     stamp = vault / '.beyin-version'
     installed_version = None
     try:
@@ -2471,13 +2496,7 @@ def main(argv=None):
             return cli.main(cli_args)
         if hasattr(cli, 'main') and 'return_result' in getattr(getattr(cli, 'main'), '__code__', {}).co_varnames:
             result, code = cli.main(cli_args, return_result=True)
-            try:
-                message = human_result(result, command, installed_version)
-            except (ValueError, TypeError, AttributeError):
-                # A result human_result cannot shape (history returns a list) prints as the JSON
-                # the captured path below shows, not as a failed command.
-                message = ('Islem tamamlanamadi; ayrinti icin ayni komutu --json ile calistir.' if code
-                           else json.dumps(result, ensure_ascii=True, indent=2))
+            message = _human_message(result, code, command, installed_version)
         else:
             from contextlib import redirect_stdout, redirect_stderr
             import io
