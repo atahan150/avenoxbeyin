@@ -2323,7 +2323,8 @@ def main(argv=None):
             if cli.state_inside_vault(state, vault):
                 raise ValueError
             ctx = selection.cli_context(vault, state)
-            mode = selection.inspect_state(ctx)['mode']
+            selection_view = selection.inspect_state(ctx)
+            mode = selection_view['mode']
             restricted = mode not in ('legacy', 'off')
             if (restricted or selected) and (pinned is None or pinned != state
                     or config.keys() != {'state', 'schema'}
@@ -2349,7 +2350,7 @@ def main(argv=None):
                 if managed:
                     return selection.cli_response(selection.managed_cli_stdin(
                         ctx, managed, sys.stdin, dry_run='--dry-run' in leading[1:]))
-                refused = selection.cli_gate(mode, leading)
+                refused = selection.cli_gate(mode, leading, view=selection_view)
                 if refused is not None:
                     return selection.cli_response(refused)
                 # Use the same safe doctor result when the user requests terminal output.

@@ -1407,7 +1407,7 @@ def _independent_preferences(flags):
     return True
 
 
-def cli_gate(mode, command_args, *, invalid=False):
+def cli_gate(mode, command_args, *, invalid=False, view=None):
     """Return a fixed rejection or admit a known read or source-indexing path."""
     if invalid or not command_args:
         return cli_error()
@@ -1421,8 +1421,12 @@ def cli_gate(mode, command_args, *, invalid=False):
         return None
     if command == 'sync' and flags in ([], ['--full']):
         return None
-    if command == 'preferences' and mode == 'on' and _independent_preferences(flags):
-        return None
+    if command == 'preferences':
+        if mode == 'on' and _independent_preferences(flags):
+            return None
+        # Even a damaged pair can prove the original vault and state roots.
+        if mode == 'config_error' and not flags and view and view['vault_id']:
+            return None
     if command not in _READ_COMMANDS:
         return cli_error('config_error' if mode == 'config_error' and command in _KNOWN_WRITES
                          else 'invalid_request')

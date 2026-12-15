@@ -2511,12 +2511,13 @@ def main(argv=None, return_result=False, outside_check=True, *, force_read_only=
                 if not vault.is_dir() or state_inside_vault(state, vault):
                     raise ValueError
                 ctx = selection.cli_context(vault, state)
-                mode = selection.inspect_state(ctx)['mode']
+                selection_view = selection.inspect_state(ctx)
+                mode = selection_view['mode']
             except (OSError, ValueError, RuntimeError):
                 if not _unused_spelling(selection, roots, command_args, force_read_only):
                     return selection.cli_response(selection.cli_error('config_error'), embedded=return_result)
                 # A path spelling without selective identity keeps the old diagnostics.
-                ctx, mode = None, 'legacy'
+                ctx, mode, selection_view = None, 'legacy', None
             restricted = force_read_only or mode not in ('legacy', 'off')
             selected = command_args[:1] == [selection.COMMAND]
             if restricted and command_args[:1] == ['mutation-queue']:
@@ -2539,7 +2540,8 @@ def main(argv=None, return_result=False, outside_check=True, *, force_read_only=
                     result = selection.managed_cli_stdin(ctx, managed, sys.stdin,
                                                          dry_run='--dry-run' in command_args[1:])
                     return selection.cli_response(result, embedded=return_result)
-                refused = selection.cli_gate(mode, command_args, invalid=invalid or json_count > 1)
+                refused = selection.cli_gate(mode, command_args, view=selection_view,
+                                             invalid=invalid or json_count > 1)
                 if refused is not None:
                     return selection.cli_response(refused, embedded=return_result)
                 if selected:

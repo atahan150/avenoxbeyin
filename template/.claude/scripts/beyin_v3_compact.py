@@ -1240,12 +1240,16 @@ def _compact_lock(target, timeout=10.0, step=0.1):
 
 
 def _write_refusal(vault, state, selective_plan=False):
-    from beyin_v3_selection import cli_error, legacy_write_reason
+    from beyin_v3_selection import cli_context, cli_error, inspect_state, legacy_write_reason
     reason = legacy_write_reason(vault, state)
-    # invalid_request means a verified `on` mode. Only the local web memory view's read-only
-    # plan passes there; every other caller, the dry run included, keeps the refusal, and
-    # config_error refuses even that plan.
-    if reason and not (selective_plan and reason == 'invalid_request'):
+    if selective_plan and reason == 'invalid_request':  # verified on
+        return None
+    if selective_plan and reason == 'config_error' and state is not None:
+        # Recheck the original root pair at both dry-run gates before reading any files.
+        view = inspect_state(cli_context(Path(vault), Path(state)))
+        if view['mode'] == 'config_error' and view['vault_id']:
+            return None
+    if reason:
         return cli_error(reason)
     return None
 

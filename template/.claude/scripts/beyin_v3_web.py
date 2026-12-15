@@ -508,9 +508,8 @@ class Core:
     def memory(self):
         from beyin_v3_selection import cli_context, inspect_state
 
-        if inspect_state(cli_context(self.vault, self.state))['mode'] == 'on':
-            # Selective recording refuses the compaction command itself, the dry run included.
-            # This view only reads the plan; config_error keeps the command's refusal below.
+        if inspect_state(cli_context(self.vault, self.state))['mode'] in ('on', 'config_error'):
+            # Only the web plan can read without admitting the compaction command.
             import beyin_v3_compact
             result = beyin_v3_compact.web_plan(self.vault, self.state)
             if result.get('status') == 'error':

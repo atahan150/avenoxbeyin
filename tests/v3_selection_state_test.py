@@ -322,18 +322,32 @@ class SelectionStateTest(SelectionCase):
                     self.assertEqual(json.loads(denied.stdout)['reason'], 'invalid_request')
                     self.assertEqual(changed(before), [])
         self.assertEqual(self.inspect(self.ctx)['mode'], 'on')
-        # config_error stays closed: the same commands keep their earlier refusal.
+        baseline = {}
+        for entry in entries:
+            read = run(entry)
+            self.assertEqual(read.returncode, 0)
+            baseline[entry[0]] = json.loads(read.stdout)
+            self.assertEqual(baseline[entry[0]]['status'], 'current')
         saved_config = self.config.read_bytes()
         self.config.unlink()
         try:
             for entry in entries:
-                for args in ((), ('--context-chars', '5000')):
+                with self.subTest(entry[0], case='config_error read'):
+                    before = tree_bytes(self.vault), tree_bytes(self.state)
+                    read = run(entry)
+                    self.assertEqual(read.returncode, 0)
+                    self.assertEqual(json.loads(read.stdout), baseline[entry[0]])
+                    self.assertEqual(changed(before), [])
+                for args in (('--context-chars', '5000'), ('--auto-sync=off')):
                     with self.subTest(entry[0], case=('config_error', *args)):
                         before = tree_bytes(self.vault), tree_bytes(self.state)
                         denied = run(entry, *args)
                         self.assertEqual(denied.returncode, 2, denied.stdout + denied.stderr)
                         self.assertEqual(json.loads(denied.stdout)['reason'], 'invalid_request')
                         self.assertEqual(changed(before), [])
+            self.config.write_text(json.dumps({'vault_id': '0' * 64}), encoding='utf-8')
+            for entry in entries:
+                self.assertEqual(run(entry).returncode, 2)
         finally:
             self.config.write_bytes(saved_config)
 
@@ -365,8 +379,6 @@ class SelectionStateTest(SelectionCase):
             if mode == 'config_error':
                 self.config.unlink()
             for args in commands:
-                if mode == 'config_error' and args[0] == 'preferences':
-                    continue  # refused in config_error, see test_owner_preferences_stay_independent_while_on
                 with self.subTest(mode, command=args):
                     before = tree_bytes(self.vault), tree_bytes(self.state)
                     shown = run(*args)
