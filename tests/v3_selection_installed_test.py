@@ -3,6 +3,7 @@
 The old package is the plan's fixed synthetic base (BASE_ZIP). 3.0.0 and 3.0.1 are
 synthetic package stamps, not client, model or release versions.
 """
+from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -176,7 +177,7 @@ class SelectionInstalledTest(SelectionCase):
             os.replace(work / 'staged', work / control)
             os.unlink(work / control)
             os.unlink(temporary)
-            with sqlite3.connect(work / 'control.sqlite3') as db:
+            with closing(sqlite3.connect(work / 'control.sqlite3')) as db, db:
                 db.execute('CREATE TABLE t(x)')
                 db.execute('INSERT INTO t VALUES (?)', (control,))
                 db.execute('DELETE FROM t')

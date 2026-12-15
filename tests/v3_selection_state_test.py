@@ -338,7 +338,7 @@ class SelectionStateTest(SelectionCase):
                     self.assertEqual(read.returncode, 0)
                     self.assertEqual(json.loads(read.stdout), baseline[entry[0]])
                     self.assertEqual(changed(before), [])
-                for args in (('--context-chars', '5000'), ('--auto-sync=off')):
+                for args in (('--context-chars', '5000'), ('--auto-sync=off',)):
                     with self.subTest(entry[0], case=('config_error', *args)):
                         before = tree_bytes(self.vault), tree_bytes(self.state)
                         denied = run(entry, *args)

@@ -286,7 +286,7 @@ def probe(action, runtime, vault, state, ready=None):
     if action == 'fault':
         if ready is not None:
             Path(ready).touch()
-        sys.stdin.readline()
+            sys.stdin.readline()
         print(json.dumps(outcome(ctx, 'claude', SESSION, 'error', 'storage_error', 'note')))
         return
     try:
