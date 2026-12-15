@@ -67,6 +67,20 @@ def cli_error(reason='invalid_request'):
     return {'status': 'error', 'reason': reason, 'notify': False, 'target_kind': 'none'}
 
 
+_ERROR_REASONS = frozenset({'config_error', 'session_unverified', 'invalid_request', 'storage_error',
+                            'lock_timeout', 'internal_error'})
+
+
+def _denied(reason):
+    """§10: a refused batch keeps errors as errors; a policy reason is a plain skip.
+
+    A skip never notifies and leaves the active fault marker alone.
+    """
+    if reason in _ERROR_REASONS:
+        return cli_error(reason)
+    return {'status': 'skipped', 'reason': reason, 'notify': False, 'target_kind': 'none'}
+
+
 def _expect(condition):
     if not condition:
         raise _Invalid
@@ -1196,10 +1210,10 @@ def run_selected_checkpoint(ctx, value, *, dry_run=False):
             return cli_error()
         fields = ('harness', 'session', 'generation', 'scope', 'binding')
         if any(any(item.get(key) != selections[0].get(key) for key in fields) for item in selections):
-            return cli_error('conflict')
+            return _denied('conflict')
         return _dispatch_checked_batch(ctx, requests, dry_run=dry_run)
     except LegacyWriteDenied as exc:
-        return cli_error(str(exc))
+        return _denied(str(exc))
     except (_Invalid, TypeError, KeyError):
         return cli_error()
     except (notes.NoteConflict, TimeoutError):
@@ -1234,7 +1248,7 @@ def managed_cli_stdin(ctx, op, stream, *, dry_run=False):
             return managed_import(ctx, value)
         return managed_ingress(ctx, op, value)
     except LegacyWriteDenied as exc:
-        return cli_error(str(exc))
+        return _denied(str(exc))
     except (AttributeError, ValueError, TypeError, RecursionError):
         return cli_error()
     except (OSError, sqlite3.Error):
@@ -1251,7 +1265,7 @@ def managed_import(ctx, value):
             requests = [_adapt_request(item['op'], item) for item in items]
             return _dispatch_checked_batch(ctx, requests)
         except LegacyWriteDenied as exc:
-            return cli_error(str(exc))
+            return _denied(str(exc))
         except (ValueError, TypeError, KeyError, RecursionError):
             return cli_error()
         except (notes.NoteConflict, TimeoutError):

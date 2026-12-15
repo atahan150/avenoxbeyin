@@ -161,6 +161,50 @@ class SelectionPathsTest(SelectionCase):
             self.cli_refused(('ingest',), [first, second])
         self.assert_no_effects(denied)
 
+    def test_batch_policy_rejections_are_skipped(self):
+        """§10: a batch preflight refused for a policy reason is skipped (exit 0), not an error."""
+        first = self.envelope('task_create', self.task())
+        second = self.envelope('task_create', dict(self.task(), id='sample-second', result='Second sample.'))
+        duplicate = dict(deepcopy(second), selection=first['selection'])
+        source = self.file('notes/sample.md', '# Sample\n\nIndexed sample.\n')
+        self.engine.index_existing()
+        record, = (row for _, payload in content_rows(self.store)[0]
+                   if (row := json.loads(payload))['source'] == 'notes/sample.md')
+
+        def expect(command, payload, reason):
+            for route in ('source', 'installed'):
+                with self.subTest(route=route, command=command, reason=reason):
+                    done = self.entry(route, command, payload=payload)
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    self.assertEqual(self.cli_result(done), {'status': 'skipped', 'reason': reason,
+                                                             'notify': False, 'target_kind': 'none'})
+
+        receipt = self.envelope('receipt', {'event_id': 'sample-event', 'result': 'Sample result.',
+                                            'refs': ['notes/sample.md']})
+        receipt['selection']['session'] = 'another-sample-session'
+
+        def conflicts():
+            expect(('checkpoint',), {'task': first, 'receipt': receipt}, 'conflict')
+            expect(('ingest',), [first, duplicate], 'conflict')
+            expect(('ingest',), [dict(record, source_sha256='0' * 64)], 'conflict')
+
+        def banned():
+            expect(('checkpoint',), {'task': first}, 'no_save')
+            expect(('checkpoint', '--dry-run'), {'task': first}, 'no_save')
+            expect(('ingest',), [first, second], 'no_save')
+
+        self.assert_no_effects(conflicts)
+        self.sessions.block_session(self.ctx, 'claude', self.native_id)
+        self.assert_no_effects(banned)
+        self.assertTrue(source.is_file())
+        # Lock waits keep their own error, not invalid_request.
+        notes = importlib.import_module('beyin_v3_notes')
+        for exc in (notes.NoteConflict('writer busy'), TimeoutError()):
+            with self.subTest(lock=type(exc).__name__), patch.object(notes, 'vault_locked', side_effect=exc):
+                with self.assertRaises(self.policy.LegacyWriteDenied) as raised:
+                    self.policy.managed_import(self.ctx, [record])
+                self.assertEqual(str(raised.exception), 'lock_timeout')
+
     def test_import_source(self):
         source = self.file('notes/sample.md', '# Sample\n\n' + self.marker + '\n')
         self.engine.index_existing()

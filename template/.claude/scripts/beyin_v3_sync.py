@@ -1600,7 +1600,10 @@ class SyncEngine:
             return records if isinstance(value, list) else records[0]
         except LegacyWriteDenied:
             raise
-        except (OSError, ValueError, TypeError, RecursionError, NoteConflict):
+        except (TimeoutError, NoteConflict):
+            # A busy vault lock (TimeoutError is an OSError) is a wait, not a bad request.
+            raise LegacyWriteDenied('lock_timeout') from None
+        except (OSError, ValueError, TypeError, RecursionError):
             raise LegacyWriteDenied('invalid_request') from None
 
     def index_existing(self, *, full=False) -> dict:
