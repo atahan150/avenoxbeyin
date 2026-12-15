@@ -506,7 +506,18 @@ class Core:
         return {'taranan': result['scanned_files_count'], 'kirik': result['broken_links_count']}
 
     def memory(self):
-        result = self.run('companion-compact', '--dry-run')
+        from beyin_v3_selection import cli_context, inspect_state
+
+        if inspect_state(cli_context(self.vault, self.state))['mode'] == 'on':
+            # Selective recording refuses the compaction command itself, the dry run included.
+            # This view only reads the plan; config_error keeps the command's refusal below.
+            import beyin_v3_compact
+            result = beyin_v3_compact.web_plan(self.vault, self.state)
+            if result.get('status') == 'error':
+                reason = result.get('reason') if result.get('reason') in HTTP_REASONS else 'internal_error'
+                raise WebError(HTTP_REASONS[reason], reason, reason=reason)
+        else:
+            result = self.run('companion-compact', '--dry-run')
         files = []
         for name, entry in sorted((result.get('files') or {}).items()):
             if isinstance(entry, dict):

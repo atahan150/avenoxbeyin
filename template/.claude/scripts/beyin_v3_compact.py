@@ -1239,18 +1239,27 @@ def _compact_lock(target, timeout=10.0, step=0.1):
             pass
 
 
-def _write_refusal(vault, state, dry_run):
+def _write_refusal(vault, state, selective_plan=False):
     from beyin_v3_selection import cli_error, legacy_write_reason
     reason = legacy_write_reason(vault, state)
-    # invalid_request means a verified `on` mode: a dry run there only reads the plan.
-    # config_error keeps refusing even the dry run.
-    if reason and not (dry_run and reason == 'invalid_request'):
+    # invalid_request means a verified `on` mode. Only the local web memory view's read-only
+    # plan passes there; every other caller, the dry run included, keeps the refusal, and
+    # config_error refuses even that plan.
+    if reason and not (selective_plan and reason == 'invalid_request'):
         return cli_error(reason)
     return None
 
 
-def compact(vault, state, dry_run=False, now=None, protected_owners=None, overrides=None):
-    if refusal := _write_refusal(vault, state, dry_run):
+def web_plan(vault, state):
+    """Read-only compaction plan for the local web memory view; never moves or writes text."""
+    return compact(vault, state, dry_run=True, selective_plan=True)
+
+
+def compact(vault, state, dry_run=False, now=None, protected_owners=None, overrides=None, *,
+            selective_plan=False):
+    if selective_plan and not dry_run:
+        raise ValueError('selective_plan only reads a dry run')
+    if refusal := _write_refusal(vault, state, selective_plan):
         return refusal
     if overrides is not None and not dry_run:
         raise ValueError('overrides are only supported in dry_run mode')
@@ -1266,7 +1275,8 @@ def compact(vault, state, dry_run=False, now=None, protected_owners=None, overri
                 'reason': 'companion-limits.json in the runtime state is invalid; nothing moved. Fix or remove it first.'}
     if dry_run:
         return _compact_files(vault, target, configured, dry_run=True, now=now, state=state,
-                              protected_owners=protected_owners, overrides=overrides)
+                              protected_owners=protected_owners, overrides=overrides,
+                              selective_plan=selective_plan)
     # An uninitialized vault has nothing to compact and should not gain a companion
     # directory merely because the lock lives beside the files it protects.
     if not target.is_dir():
@@ -1293,8 +1303,8 @@ def compact(vault, state, dry_run=False, now=None, protected_owners=None, overri
 
 
 def _compact_files(vault, target, configured, dry_run=False, now=None, state=None,
-                   protected_owners=None, overrides=None):
-    if refusal := _write_refusal(vault, state, dry_run):
+                   protected_owners=None, overrides=None, selective_plan=False):
+    if refusal := _write_refusal(vault, state, dry_run and selective_plan):
         return refusal
     now = now or datetime.now(timezone.utc)
     month = now.strftime('%Y-%m')
