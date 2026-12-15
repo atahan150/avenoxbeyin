@@ -58,6 +58,30 @@ class SelectionHTTPTest(WebFixture):
                 self.assertEqual(pending.read_text(encoding='utf-8'), '{"sentetik":true}')
                 self.assertIn(f'Sentetik {mode}', json.dumps(self.core.search(f'Sentetik {mode}')))
 
+    def test_memory_view_reads_while_on(self):
+        """GET /api/hafiza is a read-only plan: it works while on; config_error keeps its refusal."""
+        cookie, _ = self.login()
+        companion = self.vault / 'Companion'
+        companion.mkdir(exist_ok=True)
+        (companion / 'Last-Session.md').write_text('# Last Session\n\n' + '- Sentetik satir.\n' * 900,
+                                                  encoding='utf-8')
+        status, baseline = self.reply('GET', '/api/hafiza', {'Cookie': cookie})
+        self.assertEqual(status, 200)
+        self.assertTrue(baseline['dosyalar'])
+        ctx = cli_context(self.vault, self.state)
+        self.assertEqual(set_mode(ctx, inspect_state(ctx), mode='on')['mode'], 'on')
+        before = tree_bytes(self.vault), tree_bytes(self.state)
+        with (patch('beyin_v3_sync.SyncEngine._recover') as recover,
+              patch('beyin_v3_selection_publish.reconcile_pending') as reconcile):
+            status, data = self.reply('GET', '/api/hafiza', {'Cookie': cookie})
+        recover.assert_not_called()
+        reconcile.assert_not_called()
+        self.assertEqual((status, data), (200, baseline))
+        self.assertEqual((tree_bytes(self.vault), tree_bytes(self.state)), before)
+        (self.state / 'selective/config.json').write_text('{}', encoding='utf-8')
+        status, data = self.reply('GET', '/api/hafiza', {'Cookie': cookie})
+        self.assertEqual((status, data['reason']), (400, 'invalid_request'))
+
     def test_mode_changes_before_legacy_write_lock(self):
         ctx = cli_context(self.vault, self.state)
         headers = self.write_headers(*self.login())

@@ -1239,10 +1239,19 @@ def _compact_lock(target, timeout=10.0, step=0.1):
             pass
 
 
-def compact(vault, state, dry_run=False, now=None, protected_owners=None, overrides=None):
+def _write_refusal(vault, state, dry_run):
     from beyin_v3_selection import cli_error, legacy_write_reason
-    if reason := legacy_write_reason(vault, state):
+    reason = legacy_write_reason(vault, state)
+    # invalid_request means a verified `on` mode: a dry run there only reads the plan.
+    # config_error keeps refusing even the dry run.
+    if reason and not (dry_run and reason == 'invalid_request'):
         return cli_error(reason)
+    return None
+
+
+def compact(vault, state, dry_run=False, now=None, protected_owners=None, overrides=None):
+    if refusal := _write_refusal(vault, state, dry_run):
+        return refusal
     if overrides is not None and not dry_run:
         raise ValueError('overrides are only supported in dry_run mode')
     vault = Path(vault).resolve()
@@ -1285,9 +1294,8 @@ def compact(vault, state, dry_run=False, now=None, protected_owners=None, overri
 
 def _compact_files(vault, target, configured, dry_run=False, now=None, state=None,
                    protected_owners=None, overrides=None):
-    from beyin_v3_selection import cli_error, legacy_write_reason
-    if reason := legacy_write_reason(vault, state):
-        return cli_error(reason)
+    if refusal := _write_refusal(vault, state, dry_run):
+        return refusal
     now = now or datetime.now(timezone.utc)
     month = now.strftime('%Y-%m')
     relative = target.relative_to(vault).as_posix()

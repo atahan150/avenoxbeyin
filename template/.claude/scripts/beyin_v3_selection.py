@@ -1409,6 +1409,8 @@ def cli_gate(mode, command_args, *, invalid=False):
         return None
     if command == 'preferences' and mode == 'on' and _independent_preferences(flags):
         return None
+    if command == 'companion-compact' and mode == 'on' and flags == ['--dry-run']:
+        return None  # the web memory view reads the plan; nothing moves
     if command not in _READ_COMMANDS:
         return cli_error('config_error' if mode == 'config_error' and command in _KNOWN_WRITES
                          else 'invalid_request')
