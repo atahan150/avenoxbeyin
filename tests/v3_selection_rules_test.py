@@ -1,6 +1,7 @@
 """Single-item selective rules in disposable vaults."""
 from contextlib import closing
 from datetime import timedelta
+import errno
 import hashlib
 import importlib
 import json
@@ -101,6 +102,36 @@ print(json.dumps(dispatch(ctx, json.load(sys.stdin))))
                     process.wait()
         self.assertEqual(process.returncode, 0, error)
         return json.loads(out)
+
+    def test_published_replay_while_index_stays_broken(self):
+        """§9-10: a published rule replays as partial, without a second write, until the index heals."""
+        sync = importlib.import_module('beyin_v3_sync')
+        rules = self.vault / self.companion.DEFAULT_DIRECTORY / 'Kurallar.md'
+        self.assertEqual(self.add('Keep the base rule.')['status'], 'written')
+        broken = (sync.SyncEngine, 'index_existing')
+        added = self.envelope({'text': 'Inspect the replay sample.'})
+        updated = lambda: self.envelope({  # noqa: E731 - digest of the file as each case finds it
+            'current_item': 'Keep the base rule.', 'new_item': 'Keep the revised base rule.',
+            'expected_source_digest': hashlib.sha256(rules.read_bytes()).hexdigest()}, op='rule_update')
+        for label, make in (('rule_update', updated), ('rule_add', lambda: added)):
+            with self.subTest(label):
+                request = make()
+                with patch.object(*broken, side_effect=OSError(errno.ENOSPC, '')):
+                    first = self.dispatch(request)
+                    data, identity = rules.read_bytes(), rules.stat().st_ino
+                    second = self.dispatch(request)
+                self.assertEqual((first['status'], first['reason'], first['notify']),
+                                 ('partial', 'source_written_pending_index', True))
+                self.assertEqual((second['status'], second['reason'], second['notify']),
+                                 ('partial', 'source_written_pending_index', False))
+                self.assertEqual((rules.read_bytes(), rules.stat().st_ino), (data, identity))
+                # The next access settles the healed marker first (reconcile_pending), as for other sources.
+                self.assertEqual(self.dispatch(request)['status'], 'unchanged')
+                self.assertEqual(list(importlib.import_module('beyin_v3_selection_store').pending_refs(self.ctx)), [])
+                self.assertEqual(self.dispatch(request)['status'], 'unchanged')
+                self.assertEqual((rules.read_bytes(), rules.stat().st_ino), (data, identity))
+        self.assertEqual(rules.read_text(encoding='utf-8').count('Inspect the replay sample.'), 1)
+        self.assertIn('Keep the revised base rule.', rules.read_text(encoding='utf-8'))
 
     def test_rule_targets(self):
         fallback = self.vault / self.companion.DEFAULT_DIRECTORY

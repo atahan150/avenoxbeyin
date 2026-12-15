@@ -2,6 +2,7 @@
 from contextlib import closing, contextmanager, redirect_stdout
 from datetime import datetime, timezone
 import importlib
+import errno
 import io
 from itertools import chain, repeat
 import json
@@ -134,6 +135,27 @@ class SelectionTodayTest(SelectionCase):
                 instant('2026-03-28T18:00:00'))), instant('2026-03-28T22:00:00'))
             self.assertEqual(self.timed.parse_instant(self.timed.next_local_day_start(
                 instant('2026-10-24T18:00:00'))), instant('2026-10-24T22:00:00'))
+
+    def test_published_replay_while_index_stays_broken(self):
+        """§9-10: a published preference replays as partial, without a second write, until the index heals."""
+        _, _, opened = self.open_workspace('replay')
+        request = self.envelope(opened)
+        with patch.object(self.sync.SyncEngine, 'index_existing', side_effect=OSError(errno.ENOSPC, '')):
+            first = self.dispatch(request)
+            source, = self.vault.glob('notes/tercih-*.md')
+            data, identity = source.read_bytes(), source.stat().st_ino
+            second = self.dispatch(request)
+        self.assertEqual((first['status'], first['reason'], first['notify']),
+                         ('partial', 'source_written_pending_index', True))
+        self.assertEqual((second['status'], second['reason'], second['notify']),
+                         ('partial', 'source_written_pending_index', False))
+        self.assertEqual((source.read_bytes(), source.stat().st_ino), (data, identity))
+        # The next access settles the healed marker first (reconcile_pending), as for other sources.
+        self.assertEqual(self.dispatch(request)['status'], 'unchanged')
+        self.assertEqual(list(importlib.import_module('beyin_v3_selection_store').pending_refs(self.ctx)), [])
+        self.assertEqual(self.dispatch(request)['status'], 'unchanged')
+        self.assertEqual((source.read_bytes(), source.stat().st_ino), (data, identity))
+        self.assertEqual(len(list(self.vault.rglob('tercih-*.md'))), 1)
 
     def test_queue_keeps_first_deadline(self):
         from beyin_v3_selection_publish import _transaction, publish

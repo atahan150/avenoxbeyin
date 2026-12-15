@@ -740,6 +740,29 @@ def _approval_check(ctx, accepted, changes, slots, view):
             'binding': [authority['generation'], authority['binding'], list(sources), item, revision]}
 
 
+def _replay_status(reason):
+    return ('unchanged' if reason == 'unchanged' else 'error' if reason in (
+        'config_error', 'invalid_request', 'storage_error', 'lock_timeout', 'session_unverified') else 'skipped')
+
+
+def _published_replay(ctx, request, accepted, target, result):
+    """A replay whose source is already published only settles its marker, like _dispatch_source.
+
+    Returns None when nothing was published for this request. The caller holds the vault lock.
+    """
+    from beyin_v3_selection_publish import _admission, _reconcile, _transaction
+    from beyin_v3_selection_store import reserve
+
+    _, ref, marker, _ = _admission(ctx, accepted)
+    if marker is None or not any(item['published'] for item in marker['targets']):
+        return None
+    with _transaction(ctx) as (db, _):
+        reserved = reserve(db, ctx, request, 'direct', target or {}, resume=True)
+    if not reserved.get('accepted'):
+        return result(reserved.get('reason', reserved.get('status', 'conflict')))
+    return _reconcile(ctx, ref, report=True)
+
+
 def _dispatch_rule(ctx, request):
     from contextlib import nullcontext
     from beyin_v3_compact import _compact_lock, _LockError
@@ -775,6 +798,9 @@ def _dispatch_rule(ctx, request):
             if _excluded(ctx, source):
                 return result('sensitive')
             directory = (ctx.vault / source).parent
+            settled = _published_replay(ctx, request, accepted, target, result)
+            if settled is not None:
+                return settled
             _, _, marker, state = _admission(ctx, accepted)
             if state is None and abs(ctx.now() - _issued_at(selection)) > timedelta(minutes=5):
                 return result('expired')
@@ -834,6 +860,10 @@ def _dispatch_today(ctx, request):
             source = _publication_target(ctx, op, payload, target, selection)
             if _excluded(ctx, source):
                 return result('skipped', 'sensitive')
+            settled = _published_replay(ctx, request, {'route': 'direct', 'request': request}, target,
+                                        lambda reason: result(_replay_status(reason), reason))
+            if settled is not None:
+                return settled
             with _transaction(ctx) as (db, _):
                 reservation = reserve(db, ctx, request, 'direct', target or {}, resume=True)
                 if reservation.get('accepted'):
