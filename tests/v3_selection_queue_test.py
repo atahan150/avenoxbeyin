@@ -36,6 +36,17 @@ class SelectionQueueTest(SelectionCase):
         self.open_session()
         self.enterContext(fixtures.working_directory(self.project))
 
+    def test_direct_switch_refuses_config_error(self):
+        """The Python switch refuses config_error like the CLI; the settings file stays as it was."""
+        settings = self.state / self.mutation.SETTINGS_FILE
+        before = settings.read_bytes()
+        (self.state / 'selective/config.json').write_text('{}', encoding='utf-8')
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                result = self.mutation.set_enabled(self.state, enabled, vault=self.vault)
+                self.assertEqual(settings.read_bytes(), before)
+                self.assertEqual((result['status'], result['reason']), ('error', 'config_error'))
+
     def entry(self, route, args, *, payload=None):
         if route == 'source':
             return run_python(ROOT / 'scripts/beyin_v3.py',

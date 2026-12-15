@@ -81,6 +81,10 @@ def set_enabled(state, enabled, *, vault=None):
     from beyin_v3_sync import atomic
     Path(state).mkdir(parents=True, exist_ok=True)
     _, mode = _queue_context(state, vault)
+    if vault is not None and mode == 'config_error':
+        # The CLI refuses here too. A state-only call cannot tell a broken pair from a state
+        # without an index binding and keeps its earlier behavior.
+        return _queue_refusal(mode)
     with _queue_lock(state) if mode not in ('legacy', 'off') else nullcontext():
         atomic(Path(state) / SETTINGS_FILE, json.dumps({"schema": 1, "enabled": bool(enabled)}) + "\n")
     return status(state, vault=vault)
