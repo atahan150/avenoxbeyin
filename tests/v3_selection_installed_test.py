@@ -316,9 +316,12 @@ class SelectionInstalledTest(SelectionCase):
         history = work_history()
         self.assertEqual([(row['event_type'], row['revision']) for row in history], [('ingest', 1), ('update', 2)])
         kept = {path: path.read_bytes() for path in (day_note, task)}
+        drain()
         code, suggested, _ = self.selective('roundtrip-lesson', 'suggestion', 'suggest', {
-            'text': 'Synthetic unapproved lesson', 'destination': 'knowledge'})
+            'text': 'Synthetic unapproved lesson', 'destination': 'knowledge'}, env=env)
         self.assertEqual(suggested['status'], 'suggested')
+        # The lesson call also runs under the first-copy probe.
+        self.assertEqual(drain(), 1)
         self.sessions.block_session(self.ctx, 'claude', 'roundtrip-blocked')
         self.native_id = 'roundtrip-blocked'
         blocked = self.request('knowledge', 'note_create',
