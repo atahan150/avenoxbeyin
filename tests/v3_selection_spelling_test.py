@@ -150,3 +150,67 @@ class SelectionSpellingTest(SelectionCase):
                 finally:
                     folder.chmod(0o700)
                     restore()
+
+    def legacy_views(self):
+        """Old writers' own mode checks and the queue API through every unused-root spelling."""
+        import importlib
+
+        mutation = importlib.import_module('beyin_v3_mutation')
+        dotdot_state = self.state.parent / '..' / self.state.parent.name / self.state.name
+        rows = [('vault-dotdot', self.alias_vault, self.state), ('state-dotdot', self.vault, dotdot_state),
+                ('state-only-dotdot', None, dotdot_state)]
+        if self.alias_state:
+            rows += [('state-link', self.vault, self.alias_state), ('state-only-link', None, self.alias_state)]
+        for label, vault, state in rows:
+            listed = mutation.status(state, vault=vault)
+            yield (label, self.selection.legacy_allowed(vault, state), mutation._queue_context(state, vault)[1],
+                   listed.get('reason') if isinstance(listed, dict) else None)
+
+    def test_unused_aliased_roots_keep_old_writers_and_queue(self):
+        # First without an index (a state-only writer has no bound vault), then with one.
+        for indexed in (False, True):
+            if indexed:
+                synced = run_python(self.vault / 'beyin.py', ['sync'], self.vault, self.env)
+                self.assertEqual(synced.returncode, 0, synced.stderr)
+            self.assertEqual((self.state / 'memory.sqlite3').is_file(), indexed)
+            trees = snapshot(self.vault), snapshot(self.state)
+            for label, allowed, queue_mode, refusal in self.legacy_views():
+                with self.subTest(label, indexed=indexed):
+                    self.assertTrue(allowed)
+                    self.assertEqual(queue_mode, 'legacy')
+                    self.assertIsNone(refusal)
+            self.assertEqual((snapshot(self.vault), snapshot(self.state)), trees)
+
+    def test_used_aliased_roots_still_refuse_old_writers_and_queue(self):
+        self.enable()
+        marker = self.vault / '.beyin-note-write/selective.json'
+        config = self.state / 'selective/config.json'
+        saved = {path: path.read_bytes() for path in (marker, config)}
+        for lost in (None, marker, config):
+            with self.subTest(lost=lost and lost.name):
+                if lost:
+                    os.unlink(lost)
+                try:
+                    for label, allowed, queue_mode, refusal in self.legacy_views():
+                        self.assertFalse(allowed, label)
+                        self.assertEqual(queue_mode, 'config_error', label)
+                        self.assertEqual(refusal, 'config_error', label)
+                finally:
+                    if lost:
+                        lost.write_bytes(saved[lost])
+
+    def test_unreadable_half_with_aliased_roots_still_refuses_old_writers(self):
+        if os.name != 'posix' or os.geteuid() == 0:
+            self.skipTest('a mode-000 folder refuses access only on POSIX and only for a non-root user')
+        self.enable()
+        marker_folder = self.vault / '.beyin-note-write'
+        (self.state / 'selective/config.json').unlink()
+        marker_folder.chmod(0)
+        try:
+            for label, allowed, queue_mode, refusal in self.legacy_views():
+                with self.subTest(label):
+                    self.assertFalse(allowed)
+                    self.assertEqual(queue_mode, 'config_error')
+                    self.assertEqual(refusal, 'config_error')
+        finally:
+            marker_folder.chmod(0o700)

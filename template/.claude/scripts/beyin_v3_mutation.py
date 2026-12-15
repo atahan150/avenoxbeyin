@@ -1033,6 +1033,16 @@ def _legacy_doctor(state: str | Path) -> dict:
 
 
 def _queue_context(state, vault=None):
+    from beyin_v3_selection_state import unused_spelling
+
+    ctx, mode = _bound_queue_context(state, vault)
+    if mode == 'config_error' and unused_spelling(vault, state)[0]:
+        # An aliased spelling of an unused installation keeps the old queue.
+        return None, 'legacy'
+    return ctx, mode
+
+
+def _bound_queue_context(state, vault=None):
     from beyin_v3_selection import cli_context, safe_root
     from beyin_v3_selection_state import inspect_state
     from beyin_v3_notes import _unlinked

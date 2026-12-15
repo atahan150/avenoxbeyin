@@ -168,10 +168,50 @@ def never_configured(vault, state) -> bool:
         entry = found(local)
         if entry is not None and stat.S_ISLNK(entry.st_mode) or found(local / 'selective.json') is not None:
             return False
-        root = found(state, follow=True)
-        return root is None or not stat.S_ISDIR(root.st_mode) or found(state / 'selective') is None
+        return _unused_state(state)
     except (OSError, ValueError):
         return False
+
+
+def _unused_state(state):
+    """The state half of never_configured. An access error raises and proves nothing."""
+    def found(path, follow=False):
+        try:
+            return os.stat(path) if follow else os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+
+    root = found(state, follow=True)
+    return root is None or not stat.S_ISDIR(root.st_mode) or found(Path(state) / 'selective') is None
+
+
+def unused_spelling(vault, state):
+    """Prove an unused installation for an old writer whose root spelling failed the identity check.
+
+    Return (True, vault) with the vault to lock (None for a state-only writer without an
+    index), or (False, None). A state-only writer finds its vault through the existing
+    index binding; both halves must then be absent, exactly as in never_configured.
+    """
+    from beyin_v3_receipt_preview import _database_signature
+
+    try:
+        state = Path(os.path.abspath(state))
+        if vault is not None:
+            vault = Path(os.path.abspath(vault))
+            return (True, vault) if never_configured(vault, state) else (False, None)
+        index = state / 'memory.sqlite3'
+        signature = _database_signature(index)
+        if signature is None:
+            return (True, None) if _unused_state(state) else (False, None)
+        with closing(sqlite3.Connection(index.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+            db.execute('PRAGMA trusted_schema=OFF')
+            row = db.execute("SELECT value FROM metadata WHERE key='vault_root'").fetchone()
+        if not row or not isinstance(row[0], str) or _database_signature(index) != signature:
+            return False, None
+        vault = Path(row[0])
+        return (True, vault) if vault.is_absolute() and never_configured(vault, state) else (False, None)
+    except Exception:
+        return False, None
 
 
 def inspect_state(ctx: Context, *, verify_store=False) -> dict:
@@ -230,6 +270,16 @@ def inspect_state(ctx: Context, *, verify_store=False) -> dict:
 
 def _legacy_mode(vault, state):
     """Resolve a state-only writer through its existing, read-only index binding."""
+    root, mode = _bound_legacy_mode(vault, state)
+    if mode == 'config_error':
+        # A linked root prefix or `..` spelling of an unused installation keeps the old writer.
+        unused, unused_root = unused_spelling(vault, state)
+        if unused:
+            return unused_root, 'legacy'
+    return root, mode
+
+
+def _bound_legacy_mode(vault, state):
     try:
         state = Path(os.path.abspath(state))
         if vault is None:
