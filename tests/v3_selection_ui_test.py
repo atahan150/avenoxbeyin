@@ -33,3 +33,6 @@ class SelectionUITest(SelectionCase):
 
     def test_ui_transport(self):
         self.run_browser_case('transport')
+
+    def test_ui_settings_focus_after_conflict(self):
+        self.run_browser_case('settingsFocus')

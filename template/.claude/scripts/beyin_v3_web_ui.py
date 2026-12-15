@@ -777,7 +777,7 @@ APP_JS = r"""
     }
   }
 
-  async function showSettings(mesaj = '') {
+  async function showSettings(mesaj = '', basligaOdaklan = false) {
     if (oturumBitti || seciciGorunum !== 'secici-ayarlar') { return; }
     seciciTemizle();
     const surum = seciciSurum;
@@ -788,6 +788,7 @@ APP_JS = r"""
       if (surum !== seciciSurum) { return; }
       ayarlariCiz(veri);
       durum.textContent = mesaj || (SALT_OKUNUR ? 'Salt okunur oturum.' : '');
+      if (basligaOdaklan) { $('secici-baslik').focus(); }
     } catch (error) {
       if (surum === seciciSurum) { durum.textContent = seciciHata(error); }
     }
@@ -863,7 +864,7 @@ APP_JS = r"""
       durum.textContent = 'Ayar güncellendi.';
       $('secici-baslik').focus();
     } catch (error) {
-      if (surum === seciciSurum) { await showSettings(seciciHata(error)); }
+      if (surum === seciciSurum) { await showSettings(seciciHata(error), true); }
     } finally {
       if (surum === seciciSurum) { ayarIslemde = false; }
     }

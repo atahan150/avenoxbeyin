@@ -47,7 +47,7 @@ class Element {
     return action({ currentTarget: this, preventDefault() {} });
   }
   click() { if (!this.disabled) { return this.dispatch('click'); } }
-  focus() { this.focused = true; }
+  focus() { this.ownerDocument.activeElement = this; }
   get innerHTML() { throw new Error('Markup reads are forbidden'); }
   set innerHTML(_) { throw new Error('Markup writes are forbidden'); }
   all(tag) { return [...(this.tag === tag ? [this] : []), ...this.children.flatMap(child => child.all(tag))]; }
@@ -60,7 +60,7 @@ function tab(readOnly = false) {
   const timers = new Map();
   const nodes = new Map();
   const get = id => {
-    if (!nodes.has(id)) { nodes.set(id, new Element('static', id)); }
+    if (!nodes.has(id)) { nodes.set(id, Object.assign(new Element('static', id), { ownerDocument: document })); }
     return nodes.get(id);
   };
   const requests = [];
@@ -75,7 +75,7 @@ function tab(readOnly = false) {
     querySelectorAll: selector => selector === '.gorunum'
       ? ['arama', 'oneriler', 'secici-ayarlar'].map(name => get('gorunum-' + name)) : [],
     getElementById: get,
-    createElement: tag => new Element(tag),
+    createElement: tag => Object.assign(new Element(tag), { ownerDocument: document }),
     createTextNode: text => Object.assign(new Element('#text'), { textContent: text }),
     addEventListener(name, handler) { this[name] = handler; },
   };
@@ -98,7 +98,7 @@ function tab(readOnly = false) {
   vm.runInNewContext(source, context);
   document.DOMContentLoaded();
   return {
-    get, requests, window,
+    get, requests, window, document,
     navigate(hash) { window.location.hash = '#' + hash; window.hashchange(); },
     next(path) {
       const request = pending.shift();
@@ -351,5 +351,55 @@ async function transport() {
   assert.ok(b.requests.every(request => request.options.method === 'GET'));
 }
 
-const cases = { actions, timeout, transport };
+async function settingsFocus() {
+  const binding = { root: '/sample', folder: 'Yeni bağ', id: 'binding', generation: 3 };
+  const current = snapshot('on', { view: 'new', bindings_generation: 3, bindings: [binding] });
+  for (const interruption of ['navigate', 'logout', null]) {
+    const a = tab();
+    a.navigate('secici-ayarlar');
+    await respond(a.next(settings + 'durum'), snapshot('on'));
+    const form = a.get('secici-icerik');
+    const preview = a.get('secici-onizleme');
+    button(form, 'Kapatmayı önizle').click();
+    await respond(sent(a, settings + 'mod', { view: 'view-on', mode: 'off' }),
+      { view: snapshot('on'), result: { mode: 'off' }, token: 'disable' });
+    const confirm = button(preview, 'Değişikliği onayla');
+    confirm.focus();
+    confirm.click();
+    assert.ok(!preview.contains(confirm));
+    await respond(sent(a, settings + 'mod', { token: 'disable' }), { reason: 'conflict' }, 409);
+    const refresh = a.next(settings + 'durum');
+    assert.equal(a.requests.at(-1).options.method, 'GET');
+
+    if (interruption) {
+      if (interruption === 'navigate') {
+        a.navigate('oneriler');
+        await respond(a.next(suggestions), { suggestions: [] });
+      } else {
+        a.window.keydown();
+        await respond(a.next('/api/etkinlik'), {}, 401);
+        assert.equal(a.window.location.redirect, '/');
+        a.get('kapat').focus();
+      }
+      const before = a.document.activeElement;
+      await respond(refresh, current);
+      assert.equal(a.document.activeElement, before, 'Late refresh stole focus after ' + interruption);
+      assert.equal(form.children.length, 0);
+      continue;
+    }
+
+    await respond(refresh, current);
+    assert.equal(a.requests.length, 4, 'Rejected confirmation must not be retried');
+    assert.match(a.get('secici-durum').text(), /Görünüm değişti/);
+    assert.equal(form.hidden, false);
+    assert.match(form.text(), /Yeni bağ/);
+    button(form, 'Kapatmayı önizle');
+    const active = a.document.activeElement;
+    assert.ok(active === a.get('secici-baslik'), 'Rejected confirmation must refocus the settings heading');
+    assert.ok([a.get('secici-baslik'), a.get('secici-durum'), form].some(root => root.contains(active)),
+      'Focus must be in the current settings view after a rejected confirmation');
+  }
+}
+
+const cases = { actions, timeout, transport, settingsFocus };
 cases[process.argv[2]]().catch(error => { console.error(error); process.exitCode = 1; });
