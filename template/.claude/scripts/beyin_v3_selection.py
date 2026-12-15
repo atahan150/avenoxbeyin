@@ -1373,6 +1373,26 @@ def _learning_history(flags):
     return True
 
 
+# §1/§12: the owner's reading frequency, context budget, check interval and automatic sync
+# stay independent of selection. Other preference options keep their selective refusal.
+_INDEPENDENT_PREFERENCES = frozenset({
+    '--context-mode', '--context-chars', '--companion-context-chars', '--interval-minutes', '--auto-sync',
+})
+
+
+def _independent_preferences(flags):
+    seen = set()
+    options = iter(flags)
+    for option in options:
+        name, separator, _ = option.partition('=')
+        if name not in _INDEPENDENT_PREFERENCES or name in seen:
+            return False
+        seen.add(name)
+        if not separator and next(options, '-').startswith('-'):
+            return False
+    return True
+
+
 def cli_gate(mode, command_args, *, invalid=False):
     """Return a fixed rejection or admit a known read or source-indexing path."""
     if invalid or not command_args:
@@ -1386,6 +1406,8 @@ def cli_gate(mode, command_args, *, invalid=False):
             and all(not value.startswith('-') for value in flags[1::2])):
         return None
     if command == 'sync' and flags in ([], ['--full']):
+        return None
+    if command == 'preferences' and mode == 'on' and _independent_preferences(flags):
         return None
     if command not in _READ_COMMANDS:
         return cli_error('config_error' if mode == 'config_error' and command in _KNOWN_WRITES

@@ -2680,7 +2680,8 @@ def main(argv=None, return_result=False, outside_check=True, *, force_read_only=
             engine = load_engine() if not context_selftest and not skill_plan and args.command not in ("parts", "jev", "project-scope", "ingest-server", "bridge", "chat-trace", "mutation-queue", "devices", "workspace", "lint", "moc", "triage", "feedback", "checkpoint", "session-writes", "session-undo", "receipt-forget-preview", "receipt-forget") else None
             database = state / "memory.sqlite3"
             doctor_without_index = read_only_doctor and not (database.exists() or database.is_symlink())
-            ledger_reader = restricted and (args.command == 'observation'
+            # Owner preferences never read the index; a selective run must not require one.
+            ledger_reader = restricted and (args.command in ('observation', 'preferences')
                                              or args.command == 'learn' and not read_only_review)
             if engine and not doctor_without_index and not ledger_reader:
                 try:

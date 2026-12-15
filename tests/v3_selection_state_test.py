@@ -9,8 +9,8 @@ import shutil
 import unittest
 from unittest.mock import patch
 
-from v3_package_helpers import install, run_python
-from v3_selection_helpers import SelectionCase
+from v3_package_helpers import ROOT, install, run_python
+from v3_selection_helpers import SelectionCase, tree_bytes
 
 
 class SelectionStateTest(SelectionCase):
@@ -264,6 +264,78 @@ class SelectionStateTest(SelectionCase):
         self.assertEqual(restarted['generation'], 1)
         self.assertEqual(restarted['vault_id'], original['vault_id'])
         self.assertNotEqual(restarted['config_id'], restored['config_id'])
+
+    def test_owner_preferences_stay_independent_while_on(self):
+        """§1/§12: reading, budget, interval and auto-sync stay the owner's while selection is on."""
+        result = install(self.vault, self.state, self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.env['BEYIN_UPDATES_OFF'] = '1'
+        self.enable()
+        entries = (('installed', self.vault / 'beyin.py', []),
+                   ('source', ROOT / 'scripts/beyin_v3.py', ['--vault', self.vault, '--state', self.state]))
+
+        def run(entry, *args):
+            _, script, roots = entry
+            return run_python(script, [*roots, '--json', 'preferences', *args], self.vault, self.env)
+
+        def changed(before):
+            after = tree_bytes(self.vault), tree_bytes(self.state)
+            return sorted({name for tree, old in zip(after, before) for name in tree.keys() | old.keys()
+                           if tree.get(name, b'') != old.get(name, b'')})
+
+        def allowed(source):
+            # Each entry sets values of its own, so every change is visible in the trees.
+            return ((('--context-chars', '7000' if source else '6000'), 'context_chars', 7000 if source else 6000,
+                     '.beyin-preferences.json'),
+                    (('--context-mode=' + ('off' if source else 'session'),), 'context_mode',
+                     'off' if source else 'session', '.beyin-preferences.json'),
+                    (('--interval-minutes', '45' if source else '30'), 'interval_minutes', 45 if source else 30,
+                     '.beyin-preferences.json'),
+                    (('--auto-sync', 'on' if source else 'off'), 'auto_sync', source, '.beyin-preferences.json'),
+                    (('--companion-context-chars', '5000' if source else '4000'), None, None,
+                     'companion-context.json'))
+        refused = (('--profile', 'manual'), ('--secret-filter', 'off'), ('--note-language', 'en'),
+                   ('--exclude-component', 'skills/beyin'), ('--context-fill', 'on'),
+                   ('--context-chars', '6000', '--context-chars', '7000'), ('--context-chars',), ('--unknown',))
+        for entry in entries:
+            with self.subTest(entry[0], case='read'):
+                before = tree_bytes(self.vault), tree_bytes(self.state)
+                read = run(entry)
+                self.assertEqual(read.returncode, 0, read.stdout + read.stderr)
+                self.assertEqual(json.loads(read.stdout)['status'], 'current')
+                self.assertEqual(changed(before), [])
+            for args, key, value, name in allowed(entry[0] == 'source'):
+                with self.subTest(entry[0], case=args):
+                    before = tree_bytes(self.vault), tree_bytes(self.state)
+                    saved = run(entry, *args)
+                    self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+                    output = json.loads(saved.stdout)
+                    self.assertEqual(output['status'], 'saved')
+                    if key:
+                        self.assertEqual(output['preferences'][key], value)
+                    self.assertEqual([path.rpartition('/')[2] for path in changed(before)], [name])
+            for args in refused:
+                with self.subTest(entry[0], case=args):
+                    before = tree_bytes(self.vault), tree_bytes(self.state)
+                    denied = run(entry, *args)
+                    self.assertEqual(denied.returncode, 2, denied.stdout + denied.stderr)
+                    self.assertEqual(json.loads(denied.stdout)['reason'], 'invalid_request')
+                    self.assertEqual(changed(before), [])
+        self.assertEqual(self.inspect(self.ctx)['mode'], 'on')
+        # config_error stays closed: the same commands keep their earlier refusal.
+        saved_config = self.config.read_bytes()
+        self.config.unlink()
+        try:
+            for entry in entries:
+                for args in ((), ('--context-chars', '5000')):
+                    with self.subTest(entry[0], case=('config_error', *args)):
+                        before = tree_bytes(self.vault), tree_bytes(self.state)
+                        denied = run(entry, *args)
+                        self.assertEqual(denied.returncode, 2, denied.stdout + denied.stderr)
+                        self.assertEqual(json.loads(denied.stdout)['reason'], 'invalid_request')
+                        self.assertEqual(changed(before), [])
+        finally:
+            self.config.write_bytes(saved_config)
 
     def test_installed_copy_reads_pair(self):
         result = install(self.vault, self.state, self.env)
