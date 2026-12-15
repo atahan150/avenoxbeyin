@@ -1585,17 +1585,26 @@ class SyncEngine:
                 if reader.store is not None:
                     with reader.store._connect() as db:
                         verify(db, valid)
-                engine = cls(ctx.vault, ctx.state)
-                with engine.store._connect() as db:
-                    db.execute('BEGIN IMMEDIATE')
-                    prepared = verify(db, valid)
-                    for record, new in prepared:
-                        ident, payload = record['id'], _json(record)
-                        if new:
-                            db.execute('INSERT INTO records VALUES (?,?)', (ident, payload))
-                            db.execute("INSERT INTO events(event_type,record_id,revision,record) VALUES ('ingest',?,?,?)",
-                                       (ident, record['revision'], payload))
-                        db.execute('INSERT OR IGNORE INTO markdown_sources VALUES (?,?)', (ident, record['source']))
+                try:
+                    engine = cls(ctx.vault, ctx.state)
+                    with engine.store._connect() as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        prepared = verify(db, valid)
+                        for record, new in prepared:
+                            ident, payload = record['id'], _json(record)
+                            if new:
+                                db.execute('INSERT INTO records VALUES (?,?)', (ident, payload))
+                                db.execute("INSERT INTO events(event_type,record_id,revision,record) "
+                                           "VALUES ('ingest',?,?,?)", (ident, record['revision'], payload))
+                            db.execute('INSERT OR IGNORE INTO markdown_sources VALUES (?,?)',
+                                       (ident, record['source']))
+                except LegacyWriteDenied:
+                    raise
+                except TimeoutError:
+                    raise LegacyWriteDenied('lock_timeout') from None
+                except OSError:
+                    # Validation passed; only the index write failed (a full disk, a lost state).
+                    raise LegacyWriteDenied('storage_error') from None
             records = [record for record, _ in prepared]
             return records if isinstance(value, list) else records[0]
         except LegacyWriteDenied:

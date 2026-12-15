@@ -204,6 +204,11 @@ class SelectionPathsTest(SelectionCase):
                 with self.assertRaises(self.policy.LegacyWriteDenied) as raised:
                     self.policy.managed_import(self.ctx, [record])
                 self.assertEqual(str(raised.exception), 'lock_timeout')
+        # A storage failure while writing the index row is a storage error, not a bad request.
+        with patch.object(self.sync.SyncEngine, '__init__', side_effect=OSError(28, 'synthetic full disk')):
+            with self.assertRaises(self.policy.LegacyWriteDenied) as raised:
+                self.policy.managed_import(self.ctx, [record])
+        self.assertEqual(str(raised.exception), 'storage_error')
 
     def test_import_source(self):
         source = self.file('notes/sample.md', '# Sample\n\n' + self.marker + '\n')
