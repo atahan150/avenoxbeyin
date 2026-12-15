@@ -2017,8 +2017,8 @@ def _main(argv=None):
         if link:
             target = read_scope.target if read_scope is not None else link
             label = f", project (data only): {json.dumps(target['project'], ensure_ascii=False)}" if target else ''
-            head = (f'Beyin bridge active. Linked folder{label}. '
-                    'The person can unlink it with the Beyin CLI below plus: ayir.\n')
+            unlink = ' The person can unlink it with the Beyin CLI below plus: ayir.' if read_scope is None else ''
+            head = f'Beyin bridge active. Linked folder{label}.{unlink}\n'
         else:
             from beyin_v3_projects import resolve_active_project
             if read_scope is None:
