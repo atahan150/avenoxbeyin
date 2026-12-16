@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 from threading import Event, RLock
+from time import sleep
 from weakref import WeakSet
 
 from .contract import RULES, local_evidence, parse_candidate, session_blocked
@@ -72,11 +73,14 @@ class TrialSession:
         self.blocked = False
         self.cancelled = None
         self._proofs = WeakSet()
-        self.poll = select.poll()
-        self.poll.register(channel, select.POLLRDHUP)
+        self._identity_env = {}
 
     def _live(self):
-        _require(not self.poll.poll(0) and self.channel.fileno() >= 0)
+        # İşçiler aynı ucu denetler. poll nesnesi eşzamanlı çağrıları kabul etmez.
+        poll = select.poll()
+        _require(self.channel.fileno() >= 0)
+        poll.register(self.channel, select.POLLRDHUP)
+        _require(not poll.poll(0))
         self.trial.verify(cwd=Path.cwd())
 
     def open(self, event):
@@ -88,6 +92,10 @@ class TrialSession:
         self.harness = harness
         self.identity = identity
         os.environ[_IDS[harness]] = identity
+        self._identity_env = {name: os.environ.get(name) for names in self.sessions._IDENTITY_ENV.values()
+                              for name in names}
+        _require(all(not value or name == _IDS[harness] and value == identity
+                     for name, value in self._identity_env.items()))
         _require(self.sessions.lookup(self.ctx, harness, identity, closed=True) is None)
         if harness == 'antigravity':
             # observe talep gövdesi bekler. Özgün girdi özel tarafta doğrulandı.
@@ -173,10 +181,12 @@ class TrialSession:
     @contextmanager
     def current(self, proof):
         """Yayın için dıştaki kasa kilidinin içinde, atomik işlem boyunca tut."""
+        self._live()
         status = self.sessions.selection_status(self.ctx, self.harness, self.status['session'],
                                                 self.trial.cwd)
         with self.lock:
             self._live()
+            _require(all(os.environ.get(name) == value for name, value in self._identity_env.items()))
             _require(self.phase == 'ready' and not self.blocked and status == self.status
                      and proof in self._proofs and proof.sequence == self.sequence
                      and proof.cancelled is self.cancelled and not self.cancelled.is_set())
@@ -204,21 +214,45 @@ class TrialSession:
         _require(record and record['closed'])
 
 
-def _serve(trial, channel):
+def _serve(trial, channel, reviewer=''):
+    controller = None
+    if reviewer:
+        from . import writer
+        from .controller import Controller, fake_review
+        _require(reviewer == 'fake')
+        writer.install(trial)
     session = TrialSession(trial, channel)
     try:
         session.open(_receive(channel))
+        if reviewer:
+            controller = Controller(session, fake_review)
         _send(channel, 'opened')
         while True:
             command, *args = _receive(channel)
             if command == 'begin':
+                previous = session.sequence
                 session.begin(*args)
+                if controller:
+                    controller.forget(previous)
                 result = 'checking'
             elif command == 'attest':
                 result = session.attest(*args)
             elif command == 'block':
                 result = session.block()
-            elif command == 'candidate':
+            elif controller and command == 'submit':
+                sequence, delivery, candidate = args
+                result = controller.submit(sequence, delivery, _canonical(candidate))
+                del candidate
+            elif controller and command == 'result':
+                sequence, key = args
+                _require(sequence == session.sequence and session.phase == 'ready')
+                result = controller.result(sequence, key)
+            elif controller and command == 'finish_turn':
+                sequence, = args
+                _require(sequence == session.sequence and session.phase == 'ready')
+                result = (controller.finish_turn(sequence, wait=False),
+                          controller.stopped, controller.audit_failed)
+            elif not controller and command == 'candidate':
                 sequence, candidate = args
                 raw = _canonical(candidate)
                 proof = session.check(sequence, raw)
@@ -226,6 +260,8 @@ def _serve(trial, channel):
                 del proof, candidate, raw
             elif command == 'close':
                 session.close(*args)
+                if controller:
+                    controller.forget(session.sequence)
                 result = session.phase
             else:
                 raise PermissionError
@@ -235,9 +271,11 @@ def _serve(trial, channel):
                 return
     finally:
         session.close('lost')
+        if controller:
+            controller.shutdown()
 
 
-def _prepare(fd, entry, project):
+def _prepare(fd, entry, project, reviewer=''):
     """Ön kanalda yalnız kök çıkışı ve tek seferlik uç devri var."""
     # Bu giriş yalnız özel yorumlayıcının ana iş parçacığında çalışır.
     # SIGTERM, Trial bağlamından çıkarak kendi geçici alanını temizlesin.
@@ -257,7 +295,7 @@ def _prepare(fd, entry, project):
                 os.chdir(trial.cwd)
                 os.environ.update(HOME=str(trial.profile), TMPDIR=str(trial.profile))
                 sys.path.insert(0, str(trial.scripts))
-                _serve(trial, channel)
+                _serve(trial, channel, reviewer)
     except Exception:
         # Hata içeriği veya konuşma süreç sınırından çıkmaz. EOF yetki kaybıdır.
         return
@@ -288,7 +326,10 @@ class Receiver:
     aday girişinden gelen baytlar o turun submit işlevine aktarılır.
     """
 
-    def __init__(self, harness, read_event, *, entry='local', project='A'):
+    def __init__(self, harness, read_event, *, entry='local', project='A', reviewer=''):
+        _require(reviewer in ('', 'fake'))
+        self._reviewer = reviewer
+        self.stopped = self.audit_failed = False
         _require(harness in _IDS and callable(read_event))
         self.harness, self._read = harness, read_event
         self._owner, self._lock = os.getpid(), RLock()
@@ -311,7 +352,8 @@ class Receiver:
         self._prep, child = _pair()
         with child:
             self._process = subprocess.Popen(
-                [sys.executable, '-I', '-B', '-c', code, root, str(child.fileno()), self._entry, self._project],
+                [sys.executable, '-I', '-B', '-c', code, root, str(child.fileno()), self._entry,
+                 self._project, self._reviewer],
                 cwd='/', env={'PATH': '/usr/bin:/bin'}, pass_fds=(child.fileno(),),
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self._prep.settimeout(135)
@@ -438,24 +480,75 @@ class Receiver:
         _require(result == 'ready')
         token = self._token = object()
 
-        def submit(raw):
-            candidate = parse_candidate(raw)
+        def submit(raw, delivery=None):
             with self._lock:
-                if token is self._token:
-                    return self._candidate(candidate)
+                if token is not self._token:
+                    return None
+                try:
+                    candidate = parse_candidate(raw)
+                except ValueError:
+                    if not self._reviewer:
+                        raise
+                    return dict(status='error', reason='invalid_request', notify=False, target_kind='none')
+                if delivery is not None and (not self._reviewer or type(delivery) is not str
+                                             or not re.fullmatch(r'[a-f0-9-]{36}', delivery)):
+                    return dict(status='skipped', reason='conflict', notify=False, target_kind='none')
+                return self._candidate(candidate, delivery)
+
+        if self._reviewer:
+            def result(key):
+                with self._lock:
+                    if token is self._token and type(key) is str and re.fullmatch(r'[a-f0-9-]{36}', key):
+                        return self._query('result', key)
+            submit.result = result
         return submit
 
     @_private
-    def _candidate(self, candidate):
+    def _query(self, operation, *args):
+        _send(self._channel, operation, self._sequence, *args)
+        result, = _receive(self._channel)
+        return result
+
+    def finish_turn(self):
+        """Sürücü son yanıtı vermeden önce çağırır. Beklerken olay ucu açık kalır."""
+        with self._lock:
+            _require(self._reviewer and self._token is not None)
+            sequence = self._sequence
+            self._forget()
+        while True:
+            with self._lock:
+                _require(sequence == self._sequence)
+                results, self.stopped, self.audit_failed = self._query('finish_turn')
+                if results is not None:
+                    self.finish()
+                    return results
+            sleep(.02)
+
+    @_private
+    def _candidate(self, candidate, delivery):
         # Yasaklı bir alıntıyı aday kılığıyla dahi öbür uca taşıma.
         if local_evidence(self._message, candidate) is None:
+            if self._reviewer:
+                reason = 'conflict' if delivery is not None else 'transient'
+                return dict(status='skipped', reason=reason, notify=False, target_kind='none')
             return None
-        _send(self._channel, 'candidate', self._sequence, candidate)
-        question, identity, sequence, snapshot = _receive(self._channel)
+        if self._reviewer:
+            _send(self._channel, 'submit', self._sequence, delivery, candidate)
+        else:
+            _send(self._channel, 'candidate', self._sequence, candidate)
+        reply = _receive(self._channel)
+        if self._reviewer and len(reply) == 1:
+            _require(reply[0].get('reason') == 'session_unverified')
+            return reply[0]
+        question, identity, sequence, snapshot = reply
         _require(question == 'check' and identity == self._identity
                  and sequence == self._sequence and snapshot == candidate)
         basis = local_evidence(self._message, snapshot)
         _send(self._channel, identity, sequence, sha256(_canonical(snapshot)).hexdigest(), basis)
+        if self._reviewer:
+            receipt, = _receive(self._channel)
+            _require(isinstance(receipt, dict))
+            return receipt
         _require(_receive(self._channel) == [basis])
         return basis
 
