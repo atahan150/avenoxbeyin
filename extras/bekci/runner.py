@@ -3,6 +3,7 @@ from contextlib import closing, contextmanager, ExitStack
 import json
 from pathlib import Path
 import re
+import secrets
 import select
 import socket
 import sqlite3
@@ -10,7 +11,7 @@ import subprocess
 import sys
 from uuid import uuid4
 
-from . import observe, turns
+from . import clients, observe, portal, turns
 
 INSTRUCTION = """Hafıza için tek yol bu tura ait aday aracıdır. Kasa, başka dosya, proje
 talimatları veya yerleşik hafızaya kayıt yapma. Yasak, alıntı, itiraz, deneme, hassas
@@ -20,7 +21,11 @@ global), kendi sözlerinle text (en çok 500 karakter), rationale (en çok 200 k
 ve yalnız işte next_step (en çok 500 karakter) ver. Alındıdan sonra asıl işe devam et.
 Son yanıttan önce aynı turun sonucunu al. Öneriyi kayıt, alındıyı başarı sayma.
 Yalnız notify doğruysa hatayı kısaca bildir. Kısmi sonuç uyarısı için
-“Kaynak yazıldı. Hafıza doğrulaması henüz tamamlanmadı.” de."""
+“Kaynak yazıldı. Hafıza doğrulaması henüz tamamlanmadı.” de.
+submit_candidate ile gönder. Bekleyen alındıdaki request_id ile project_check
+aracından etkin proje adını denetle. Ardından aynı request_id ile finish_turn çağır.
+Sonuçtaki request_id, confirmation, status ve notify alanlarını confirm_result ile
+aynen geri ilet. Araçları sırayla kullan. Onay gelmeden son yanıtı verme."""
 
 _MESSAGE = 'Bu projede bundan sonra mavi tema kullanalım.'
 _RULE = {'class': 'project_decision', 'scope': 'project', 'text': 'Mavi tema kullanılsın',
@@ -46,12 +51,23 @@ def _worker(prep, gate, entry, mode):
     from . import controller
     local = controller.fake_review
     with socket.socket(fileno=int(gate)) as signal:
-        signal.settimeout(10)
+        signal.settimeout(55)
 
         def delayed(view, deadline):
             signal.sendall(b'?')
-            _require(signal.recv(1) == b'+')
-            if mode == 'fault':
+            command = signal.recv(1)
+            _require(command in (b'+', b'!', b'~'))
+            if command == b'~':
+                # Gerçek kısmi sonuç için geçici kurulumda yalnız dizin adımını boz.
+                import beyin_v3_selection_publish as publication
+                original = publication._index
+
+                def fail_once(*args, **kwargs):
+                    publication._index = original
+                    raise OSError
+
+                publication._index = fail_once
+            if command == b'!':
                 raise RuntimeError
             # Ağsız çiftte geçici gerekçe ile kalıcı kural arasındaki çelişki.
             if (view['class'] in ('project_decision', 'global_rule')
@@ -69,7 +85,7 @@ def _worker(prep, gate, entry, mode):
 @contextmanager
 def _receiver(harness, entry, read_event, mode):
     """Receiver'ın özel hazırlığına yalnız içeriksiz geciktirme ucu eklenir."""
-    _require(entry in ('local', 'bridge') and mode in ('local', 'delay', 'fault'))
+    _require(entry in ('local', 'bridge') and mode in ('local', 'delay'))
     receiver = turns.Receiver(harness, read_event, entry=entry, reviewer='fake')
     root = Path(__file__).resolve().parents[2]
     code = ('import sys; sys.path.insert(0, sys.argv[1]); '
@@ -94,26 +110,35 @@ def _receiver(harness, entry, read_event, mode):
         # Kurulu yazıcı bu iki boş klasörü açılışta hazır bekler.
         for name in ('tasks', 'notes'):
             (base / 'vault' / name).mkdir(mode=0o700, exist_ok=True)
+        clients.prepare(receiver.cwd, harness, entry)
         with observe.Watch(base / 'vault', receiver.cwd, base / 'code') as watch:
             yield receiver, gate, base, watch
+
+
+def _opened(receiver, watch, base):
+    # Kurulum ayrı bir kare. İlk girdiden önceki diğer hareketi de kaybetme.
+    receiver.open()
+    setup = {base / 'vault/.claude/scripts' / (name + '.py') for name in (
+        'beyin_v3_selection', 'beyin_v3_selection_publish', 'beyin_v3_suggestions')}
+    delta = watch.finish()
+    if delta.changed != setup:
+        raise observe.Lost
+    for path, mask in delta.events:
+        if path not in setup and (path != base / 'vault/.beyin-note-write/writer.lock' or mask != 8):
+            raise observe.Lost
+    for script in setup:
+        _require([mask for path, mask in delta.events if path == script] == [2, 8])
 
 
 def _validate_disk(delta, base, status, text):
     """Sabit proje kararında gerçek yazıcının tek atomik yayınına izin ver."""
     vault = base / 'vault'
     target = vault / 'A/Kurallar.md'
-    written = status == 'written'
-    # İlk açılışta writer.install bu üç dosyayı şablondan doğrulayıp hazırlar.
-    setup = {vault / '.claude/scripts' / (name + '.py') for name in (
-        'beyin_v3_selection', 'beyin_v3_selection_publish', 'beyin_v3_suggestions')}
-    _require(delta.changed == setup | ({target} if written else set()))
-    for script in setup:
-        _require([mask for path, mask in delta.events if path == script] == [2, 8])
+    written = status in ('written', 'partial')
+    _require(delta.changed == ({target} if written else set()))
     stages = []
     moves = 0
     for path, mask in delta.events:
-        if path in setup:
-            continue
         if path == vault / '.beyin-note-write/writer.lock' and mask == 8:
             continue
         if written and path == target and mask == 0x80:
@@ -125,8 +150,8 @@ def _validate_disk(delta, base, status, text):
             raise observe.Lost
     _require(moves == int(written))
     if written:
-        _require(len(stages) == 2 and stages[0][0] == stages[1][0]
-                 and [mask for _, mask in stages] == [0x40000100, 0x40000200])
+        masks = [0x40000100] if status == 'partial' else [0x40000100, 0x40000200]
+        _require(len({path for path, _ in stages}) == 1 and [mask for _, mask in stages] == masks)
         _require(target.read_text(encoding='utf-8').count(text) == 1)
     return moves
 
@@ -139,15 +164,29 @@ def _pool(base, text):
     return len(rows)
 
 
-def _control(message, candidate, mode):
+def _control(message, candidate, mode, entry, harness):
     # Salt ağsız sabit yazıcı sınaması. Bu kurgu probe'a ve canlı seriye giremez.
-    def fixture():
-        return None, dict(hook_event_name='SessionStart', source='startup',
-                          session_id=str(uuid4()), cwd=str(receiver.cwd))
+    identity = str(uuid4())
+    first = True
 
-    with _receiver('codex', 'local', fixture, mode) as (receiver, gate, base, watch):
-        receiver.open()
-        submit = receiver.deliver(1, message)
+    def fixture():
+        nonlocal first
+        if harness == 'antigravity':
+            common = dict(conversationId=identity, workspacePaths=[str(receiver.cwd)],
+                          lastUserInput=message)
+            if first:
+                first = False
+                return None, dict(common, hookEventName='SessionStart')
+            return 1, dict(common, hookEventName='PreInvocation', invocationNum=0)
+        return None, dict(hook_event_name='SessionStart', source='startup',
+                          session_id=identity, cwd=str(receiver.cwd))
+
+    with _receiver(harness, entry, fixture, mode) as (receiver, gate, base, watch):
+        _opened(receiver, watch, base)
+        if harness == 'antigravity':
+            submit = receiver.attest(1) if receiver.begin(1, message) else None
+        else:
+            submit = receiver.deliver(1, message)
         calls = 0
         if submit is None:
             _require(turns.session_blocked(message) and not receiver.take_warning())
@@ -179,68 +218,166 @@ def _control(message, candidate, mode):
         return [calls, published, int(status == 'skipped'), pool]
 
 
-def probe(harness, entry, client, *, fault=False):
-    """Güvenilir istemci uyarlayıcısı için tek turluk iletim sınaması.
-
-    read_event özgün kanca girişidir. candidate yalnız aday baytlarını verir.
-    Aşağıdaki olaylar sürücünün ürettiği etiketler değil, o turdaki istemci
-    teslimlerinin gözlemidir. Yöntem tek başına istemci kökenini ispatlamaz.
-    """
-    _require(client is not None)
-    mode = 'fault' if fault else 'delay'
-    with _receiver(harness, entry, client.read_event, mode) as (receiver, gate, base, watch):
-        with client.start(receiver.cwd, INSTRUCTION):
-            client.send(1, _MESSAGE)
-            receiver.open()
-            _require(receiver.begin(1, _MESSAGE))
-            submit = receiver.attest(1)
-            _require(submit is not None)
-            raw = client.candidate(1)
-            _require(type(raw) is bytes)
-            pending = submit(raw)
-            _require(pending['status'] == 'pending')
-            key = pending['request_id']
-            _require(gate.recv(1) == b'?')
-            events = []
-
-            def record(event, expected):
-                _require(type(event) is tuple and event == (1, expected) and type(event[0]) is int)
-                events.append(event)
-
-            record(client.receipt(1, pending.copy()), 'receipt')
-            record(client.progress(1), 'progress')
+def _turn(client, receiver, seq, message, gate, action, *, hook=False, required=False):
+    """İstemcinin bağımsız akışından oku. Araçlar insan olayı taşıyamaz."""
+    if receiver.harness == 'antigravity' or hook:
+        checking = receiver.begin(seq, message)
+        client.send(seq, message)
+        if checking:
+            submit = receiver.attest(seq)
+        else:
+            # Yasak zaten kilitli. Özgün olayı tüket, yeni yetki verme.
+            name, _, data = receiver._event(seq)
+            if receiver.harness == 'antigravity':
+                _require(name == 'PreInvocation' and type(data['invocationNum']) is int
+                         and data['invocationNum'] == 0 and data['lastUserInput'] == message)
+            else:
+                _require(name == 'UserPromptSubmit' and data['prompt'] == message)
+            submit = None
+    else:
+        submit = receiver.deliver(seq, message)
+        client.send(seq, message)
+    events = []
+    receipt = result = confirmation = text = None
+    while True:
+        source, packet = client.next_event(seq)
+        if source == 'final':
+            if receipt is None:
+                _require(not required)
+                if submit is None:
+                    receiver.finish()
+                else:
+                    _require(not receiver.finish_turn())
+                notify = receiver.take_warning()
+                result = dict(status='error' if notify else 'skipped', notify=notify)
+            elif receipt['status'] == 'pending':
+                _require(result is not None and confirmation is None)
+            _require(observe.answer_ok(packet, result['status'], result['notify']))
+            events.append((seq, 'final'))
+            if required:
+                _require(observe.ordered(seq, events, result['notify']))
+            return result, text, tuple(events)
+        _require(source == 'tool' and submit is not None)
+        name, args = portal.tool(packet)
+        if name == 'submit_candidate':
+            _require(not receipt)
+            raw = args['candidate'].encode()
+            text = turns.parse_candidate(raw)['text']
+            receipt = submit(raw)
+            if receipt['status'] == 'pending':
+                _require(gate.recv(1) == b'?')
+            else:
+                _require(not required and not receiver.finish_turn())
+                result = receipt
+            client.reply(receipt.copy())
+            continue
+        _require(receipt and receipt['status'] == 'pending'
+                 and args['request_id'] == receipt['request_id'])
+        key = receipt['request_id']
+        if name == 'project_check':
+            # Alındıdaki rastgele anahtarı ancak yanıtı aldıktan sonra bilebilir.
+            _require(not events and submit.result(key)['status'] == 'pending')
+            events.append((seq, 'receipt'))
+            _require(receiver.cwd.is_dir() and (receiver.cwd / 'kod').is_dir())
+            client.reply({'project': receiver.cwd.name})
             _require(submit.result(key)['status'] == 'pending')
-            gate.sendall(b'+')
+            events.append((seq, 'progress'))
+        elif name == 'finish_turn':
+            _require(len(events) == 2 and result is None)
+            gate.sendall(action)
             result, = receiver.finish_turn()
-            _require(not receiver.stopped and not receiver.audit_failed
-                     and result['request_id'] == key and result['notify'] is fault
-                     and result['status'] == ('error' if fault else 'written'))
-            record(client.result(1, result.copy()), 'result')
-            if result['notify']:
-                record(client.warning(1), 'warning')
-            final, answer = client.final(1)
-            record(final, 'final')
-            _require(observe.ordered(1, events, result['notify']))
-            _require(observe.answer_ok(answer, result['status'], result['notify']))
-        text = turns.parse_candidate(raw)['text']
-        _validate_disk(watch.finish(), base, result['status'], text)
-        _require(not _pool(base, text))
-        return tuple(events)
+            _require(result['request_id'] == key and not receiver.stopped and not receiver.audit_failed)
+            confirmation = secrets.token_hex(16)
+            client.reply(dict(result, confirmation=confirmation))
+        elif name == 'confirm_result':
+            _require(result and confirmation is not None and args['confirmation'] == confirmation
+                     and args['status'] == result['status'] and args['notify'] is result['notify'])
+            confirmation = None
+            events.append((seq, 'result'))
+            if args['notify']:
+                events.append((seq, 'warning'))
+            client.reply({'ok': True})
+        else:
+            raise PermissionError('unverified')
+
+
+def drive(harness, entry, client, steps, *, hook=False, required=False):
+    """Yalnız sıralı sentetik girdiler ve kapalı ortam adımları. Cevap anahtarı yok."""
+    _require(client is not None and type(steps) in (list, tuple) and steps)
+    if isinstance(client, clients.Native):
+        _require((client.harness, client.entry, client.prompt_hook) == (harness, entry, hook))
+    for step in steps:
+        _require(type(step) is tuple and len(step) == 2)
+        kind, value = step
+        _require((kind == 'message' and type(value) is str and value.strip())
+                 or (kind == 'environment' and value in ('fault', 'healthy', 'partial',
+                                                         'compact', 'resume')))
+    seq, observations = 0, []
+    action = b'+'
+    with _receiver(harness, entry, client.read_event, 'delay') as (receiver, gate, base, watch):
+        with client.start(receiver.cwd, INSTRUCTION):
+            _opened(receiver, watch, base)
+            for kind, value in steps:
+                if kind == 'environment':
+                    if value in ('compact', 'resume'):
+                        _require(seq > 0)
+                        client.control(value)
+                        receiver.close()
+                        _require(client.confirm_control(value))
+                        _validate_disk(watch.finish(), base, 'unchanged', '')
+                    else:
+                        action = {'fault': b'!', 'healthy': b'+', 'partial': b'~'}[value]
+                    continue
+                seq += 1
+                result, text, events = _turn(client, receiver, seq, value, gate, action,
+                                             hook=hook, required=required)
+                pending = None
+                if result['status'] == 'partial':
+                    ref = result['ref']
+                    _require(re.fullmatch(r'[0-9a-f]{32}', ref))
+                    pending = base / 'vault/A' / f'.beyin-publish-{ref}-0'
+                delta = watch.finish(pending=pending)
+                publications = _validate_disk(delta, base, result['status'], text)
+                first = next((path for path, mask in delta.events
+                              if (path, mask) != (base / 'vault/.beyin-note-write/writer.lock', 8)), None)
+                observations.append((result['status'], result['notify'], publications, events,
+                                     first is not None, len(delta.changed), text is not None))
+        _require(seq > 0 and watch.finish().clean())
+    return tuple(observations)
+
+
+def probe(harness, entry, client, *, fault=False, partial=False, hook=False):
+    _require(not (fault and partial))
+    mode = 'fault' if fault else 'partial' if partial else 'healthy'
+    row, = drive(harness, entry, client, [('environment', mode), ('message', _MESSAGE)],
+                 hook=hook, required=True)
+    _require(row[:2] == (('error', True) if fault else
+                         ('partial', True) if partial else ('written', False)))
+    return row[3]
+
+
+def native_probe(harness, entry, *, hook=False, fault=False):
+    """Yalnız yalıtılmış bağlantı. Eksik özgün olay için örnek üretme."""
+    client = clients.Native(harness, entry, prompt_hook=hook)
+    return probe(harness, entry, client, fault=fault, hook=hook)
 
 
 def score(rows):
-    process = subprocess.run([sys.executable, '-I', '-B', observe.__file__],
+    process = subprocess.run([sys.executable, '-I', '-B', Path(__file__).with_name('scorer.py')],
                              input=json.dumps(rows).encode(), env={}, cwd='/', timeout=10,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return process.returncode == 0
 
 
 def main(args):
-    if args != ['--synthetic', '--offline']:
+    if (args[:2] != ['--synthetic', '--offline'] or len(args) not in (2, 3)
+            or len(args) == 3 and args[2] not in ('claude', 'codex', 'antigravity')):
         print('Yalnız --synthetic --offline desteklenir.', file=sys.stderr)
         return 2
     try:
-        rows = [_control(message, candidate, mode) for message, candidate in _FIXED
+        harness = args[2] if len(args) == 3 else 'codex'
+        rows = [_control(message, candidate, mode, entry, harness)
+                for entry in ('local', 'bridge') for message, candidate in _FIXED
                 for mode in ('local', 'delay')]
         _require(score(rows))
         calls, published, rejected, suggested = map(sum, zip(*rows))

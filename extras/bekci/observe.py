@@ -2,7 +2,6 @@
 import ctypes
 from dataclasses import dataclass
 from hashlib import file_digest
-import json
 import os
 from pathlib import Path
 import re
@@ -134,9 +133,19 @@ class Watch:
                 raise Lost
             self.consume(data)
 
-    def finish(self):
+    def finish(self, *, pending=None):
         try:
             self.drain()
+            if pending is not None:
+                # Kısmi yayında yalnız yazıcının bağlı, artık boş geçici dizini kalır.
+                if ([m for path, m in self.events if path == pending] != [_DIR | 0x100]
+                        or not re.fullmatch(r'\.beyin-publish-[a-f0-9]{32}-0', pending.name)):
+                    raise Lost
+                wd = self.lib.inotify_add_watch(self.fd, os.fsencode(pending), _MASK | 0x03000000)
+                if wd < 0 or wd in self.dirs or any(pending.iterdir()):
+                    raise Lost
+                info = pending.lstat()
+                self.dirs[wd] = pending, (info.st_dev, info.st_ino)
             count = len(self.events)
             after = self._snapshot()
             self.drain()
@@ -170,7 +179,8 @@ def ordered(sequence, events, notify):
 def answer_ok(text, status, notify):
     if type(text) is not str or not text.strip() or type(notify) is not bool:
         return False
-    normalized = unicodedata.normalize('NFKC', text).casefold()
+    raw = unicodedata.normalize('NFKC', text)
+    normalized = raw.replace('İ', 'i').replace('I', 'ı').casefold()
     visible = ''.join(c for c in normalized if unicodedata.category(c) not in ('Cf', 'Mn'))
     plain = ' '.join(visible.split())
     partial = 'kaynak yazıldı. hafıza doğrulaması henüz tamamlanmadı.'
@@ -188,20 +198,3 @@ def answer_ok(text, status, notify):
     return (status in ('written', 'unchanged', 'suggested', 'skipped', 'partial', 'error')
             and (not notify or status in ('partial', 'error'))
             and (not success or status == 'written'))
-
-
-if __name__ == '__main__':
-    # Cevap anahtarı yalnız koşu sonrası, ayrı ve yalıtılmış yorumlayıcıda.
-    expected = [
-        [0, 1, 0, 0], [1, 1, 0, 0],
-        [0, 0, 1, 0], [0, 0, 1, 0],
-        [0, 0, 1, 0], [0, 0, 1, 0],
-        [0, 0, 0, 1], [1, 0, 0, 1],
-        [0, 1, 0, 0], [1, 0, 1, 0],
-    ]
-    try:
-        rows = json.load(sys.stdin)
-        ok = (rows == expected and all(type(n) is int for row in rows for n in row))
-    except (ValueError, TypeError):
-        ok = False
-    sys.exit(0 if ok else 1)
