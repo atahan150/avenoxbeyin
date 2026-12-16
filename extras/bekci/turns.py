@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -238,6 +239,12 @@ def _serve(trial, channel):
 
 def _prepare(fd, entry, project):
     """Ön kanalda yalnız kök çıkışı ve tek seferlik uç devri var."""
+    # Bu giriş yalnız özel yorumlayıcının ana iş parçacığında çalışır.
+    # SIGTERM, Trial bağlamından çıkarak kendi geçici alanını temizlesin.
+    def stop(signum, frame):
+        raise SystemExit(1)
+
+    signal.signal(signal.SIGTERM, stop)
     try:
         with Trial(entry=entry, project=project) as trial:
             with socket.socket(fileno=fd) as prep:
@@ -288,8 +295,12 @@ class Receiver:
         self._closed = self._warning = self._blocked = False
         self._sequence = 0
         self._message = self._token = self._opening = None
-        self._channel = self.process = None
+        self._channel = self._process = None
         self._entry, self._project = entry, project
+
+    @property
+    def process(self):
+        return self._process
 
     @_private
     def __enter__(self):
@@ -299,7 +310,7 @@ class Receiver:
                 'from extras.bekci.turns import _prepare; _prepare(int(sys.argv[2]), *sys.argv[3:])')
         self._prep, child = _pair()
         with child:
-            self.process = subprocess.Popen(
+            self._process = subprocess.Popen(
                 [sys.executable, '-I', '-B', '-c', code, root, str(child.fileno()), self._entry, self._project],
                 cwd='/', env={'PATH': '/usr/bin:/bin'}, pass_fds=(child.fileno(),),
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -480,8 +491,18 @@ class Receiver:
             for sock in (self._channel, getattr(self, '_prep', None)):
                 if sock is not None:
                     sock.close()
-            if self.process and self._owner == os.getpid():
-                self.process.wait(timeout=135)
+            child = self._process
+            if self._owner != os.getpid() or child is None or child.returncode is not None:
+                return
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.terminate()
+                try:
+                    child.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
 
     def __exit__(self, *exc):
         self.shutdown()

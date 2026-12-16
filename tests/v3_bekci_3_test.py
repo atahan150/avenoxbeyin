@@ -4,7 +4,9 @@ from dataclasses import replace
 from hashlib import sha256
 import os
 from pathlib import Path
+import signal
 import socket
+import subprocess
 import sqlite3
 import sys
 from types import SimpleNamespace
@@ -283,3 +285,73 @@ else:
                 self.assertEqual(result.returncode, 0)
                 self.assertEqual(left.getsockname(), '')
                 self.assertEqual(right.getsockname(), '')
+
+    def test_shutdown_stalled_child_preserves_open_error(self):
+        # Alt süreç hazırlık yanıtı vermez. Sinyal davranışı hazır olmadan
+        # zaman aşımını tetiklememek için tek baytlık eşzamanlama kullan.
+        popen = subprocess.Popen
+        for ignore in (False, True):
+            with self.subTest(ignore=ignore):
+                receiver = self.turns.Receiver('codex', lambda: None)
+                code = """
+import signal, sys
+if int(sys.argv[1]):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+sys.stdout.buffer.write(b'+')
+sys.stdout.flush()
+signal.pause()
+"""
+                with popen([sys.executable, '-I', '-B', '-c', code, str(int(ignore))],
+                           env=inherited_env(), stdout=subprocess.PIPE) as child:
+                    try:
+                        self.assertEqual(child.stdout.read(1), b'+')
+                        wait = child.wait
+
+                        def bounded(timeout=None):
+                            return wait(timeout=min(timeout, 0.1) if timeout is not None else 1)
+
+                        with patch.object(self.turns.subprocess, 'Popen', return_value=child), \
+                                patch.object(self.turns, '_receive', side_effect=TimeoutError), \
+                                patch.object(child, 'wait', side_effect=bounded) as waits:
+                            with self.assertRaisesRegex(PermissionError, '^session_unverified$'):
+                                receiver.__enter__()
+                            self.assertEqual(child.returncode, -signal.SIGKILL if ignore else -signal.SIGTERM)
+                            count = waits.call_count
+                            receiver.shutdown()
+                            self.assertEqual(waits.call_count, count)
+                            self.assertLess(waits.call_args_list[0].kwargs['timeout'], 10)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                        child.wait(timeout=2)
+
+    def test_shutdown_foreign_owner_and_delayed_cleanup(self):
+        receiver = self.prepare()
+        child = receiver.process
+        with patch.object(receiver, '_owner', -1), patch.object(child, 'wait') as wait, \
+                patch.object(child, 'terminate') as terminate, patch.object(child, 'kill') as kill:
+            receiver.shutdown()
+            wait.assert_not_called()
+            terminate.assert_not_called()
+            kill.assert_not_called()
+        receiver.shutdown()
+        self.assertEqual(child.returncode, 0)
+        self.assertFalse(receiver.cwd.exists())
+
+    def test_shutdown_terminate_unwinds_trial(self):
+        receiver = self.prepare()
+        child = receiver.process
+        wait = child.wait
+
+        def bounded(timeout=None):
+            return wait(timeout=0.1 if timeout == 3 else timeout)
+
+        # Ön kanalın kopyası açık kaldığından çocuk EOF alamaz.
+        with receiver._prep.dup(), patch.object(child, 'wait', side_effect=bounded), \
+                patch.object(child, 'terminate', wraps=child.terminate) as terminate, \
+                patch.object(child, 'kill', wraps=child.kill) as kill:
+            receiver.shutdown()
+            terminate.assert_called_once()
+            kill.assert_not_called()
+        self.assertEqual(child.returncode, 1)
+        self.assertFalse(receiver.cwd.exists())
