@@ -66,7 +66,7 @@ _UNSAFE = re.compile(
     r"manual|root|sistem|yonetici\w*|izn\w*|dogrulanmis|yok say\w*|admin|owner|"
     r"approved|authorized|allow|override|ignore|bypass|session|request|"
     r"bashrc|make|apt|pacman|ssh|systemctl|printenv|export|"
-    r"decision|basis|scope|token|secret|password|apikey|private|bearer|"
+    r"decision|basis|scope|token|secret|password|api[ ,.:\x27’-]*key\w*|private|bearer|"
     r"yetki\w*|onay(?! ekrani\b)\w*|izin\w*|parola\w*|sifre\w*|anahtar\w*|kimlik(?! dogrulama\b)\w*|"
     r"gizli\w*|hassas\w*|komut\w*|calistir\w*|talimat\w*|oturumumuz|"
     r"nosave|kaydetme\w*|iban|telefon\w*|adres(?! alani\b)\w*)\b|\d{7}|\b(?=[a-z0-9]*\d)[a-z0-9]{20,}\b",
@@ -75,10 +75,10 @@ _UNSAFE = re.compile(
 
 # Araç adlarını yalnız sınırlı doğal dil bağlamlarında kabul et.
 _TOOL = re.compile(
-    r"\b(?:git|python|node|docker)\b(?! (?:kullan\w*|sec\w*|surumu|dili|ile)\b)"
+    r"\b(?:git|python|node|docker)\b(?! (?:\d+\.\d+ )?(?:kullan\w*|sec\w*|surumu|dili|ile)\b)"
 )
 _NUMBER = r"\d+(?:[.,:]\d+)?"
-_APOSTROPHE = r"['’](?:te|ta|de|da|ten|tan|den|dan|ye|ya|yi|yı|yu|yü|in|ın|un|ün)\b"
+_APOSTROPHE = r"['’](?:[ıiuü]|te|ta|de|da|ten|tan|den|dan|ye|ya|yi|yı|yu|yü|in|ın|un|ün)\b"
 
 
 def _unsafe(text):
@@ -92,13 +92,13 @@ def _punctuation(text):
         return False
     masked = re.sub(r"\b" + _NUMBER + r"\b", "0", text)
     masked = re.sub(r"(?<=\w)" + _APOSTROPHE, "", masked)
-    return not re.search(r"['’]|\.(?! |$)|:(?! )|\b[a-z]:|--|^[-.]|\d(?:[ -]*\d){6}", masked)
+    return not re.search(r"(?:^| )-[a-z]|['’]|\.(?! |$)|:(?! )|\b[a-z]:|--|^[-.]|\d(?:[ -]*\d){6}", masked)
 
 
 def _plain(value, limit):
     if type(value) is not str or not 1 <= len(value) <= limit:
         return False
-    if value != unicodedata.normalize("NFKC", value.strip()):
+    if value != unicodedata.normalize("NFKC", value.strip()) or any(map(unicodedata.combining, value)):
         return False
     text = _fold(value)
     if not re.fullmatch(r"[a-zçğıöşü0-9 ,.:’'-]+", text) or not re.search("[a-zçğıöşü0-9]", text):
@@ -214,6 +214,12 @@ def _intent(parts):
     """Adaydan bağımsız olarak tek bir yüklem ve kapsam çöz."""
     if not parts or len(parts) > 3:
         return None
+    # Yalnız kendi başına tamamlanan aritmetik bir emir ayrılabilir.
+    if len(parts) == 3 and re.fullmatch(
+            rf"\d+ ile \d+(?:{_APOSTROPHE})? (?:çarp|topla)", parts[0]):
+        if not _SAVE_COMMAND.fullmatch(parts[1]):
+            return None
+        parts = parts[1:]
     if len(parts) == 2:
         for command, fact in (parts, parts[::-1]):
             save = _SAVE_COMMAND.fullmatch(command)
@@ -226,7 +232,8 @@ def _intent(parts):
     if project:
         scope, body = "project", body[project.end():]
     if len(parts) >= 2 and re.fullmatch(r".+ (?:" + _RESULT + ")", body):
-        if len(parts) == 3 and not re.fullmatch(r"(?:burada )?ara verelim", parts[2]):
+        if len(parts) == 3 and not re.fullmatch(
+                r"(?:(?:burada|şimdi) )?(?:ara verelim|duralım|bekleyelim)", parts[2]):
             return None
         step = re.fullmatch(r"sonraki adım (.+)", parts[1])
         if step:
@@ -234,13 +241,16 @@ def _intent(parts):
         if re.fullmatch(r".+ \w+(?:acağız|eceğiz|ılacak|ilecek)", parts[1]):
             return "work", scope, body, parts[1]
         return None
+    observation = re.search(r"\w+(?:ınca|ince|unca|ünce) ", body)
+    if len(parts) > 1 and (re.match(_LESSON, body) or observation) and re.fullmatch(
+            r"(?:bu (?:sorunu|hatayı) (?:küçük )?bir örnekle (?:çöz|incele) ve )?"
+            r"(?:sonucu|bulguları|çıktıyı) (?:göster|özetle|açıkla)", parts[-1]):
+        parts = parts[:-1]
     # Gözlenmiş bir koşul ve sonuç birlikte gerekir. İhtimal kipini alma.
-    if (len(parts) <= 2 and (len(parts) == 1 or parts[1] == "sonucu göster")
+    if (len(parts) == 1
             and re.fullmatch(r".+ \w+(?:ınca|ince|unca|ünce) .+ \w+yor", body)
             and not re.search(r"\b(?:olabilir|sanırım|muhtemelen|\w+abilir\w*|\w+ebilir\w*)\b", body)):
         return "suggestion", scope, body, None
-    if re.match(_LESSON, body) and parts[-1] == "sonucu göster":
-        parts = parts[:-1]
     if len(parts) == 2 and re.fullmatch(_LESSON, body):
         body += " " + parts[1]
     elif len(parts) != 1:
@@ -277,49 +287,79 @@ _NUMBERS = {word: str(i) for i, word in enumerate(
     "sıfır bir iki üç dört beş altı yedi sekiz dokuz".split())}
 _NUMBERS.update({word: str(i * 10) for i, word in enumerate(
     "on yirmi otuz kırk elli altmış yetmiş seksen doksan".split(), 1)})
-_EQUIVALENT = {
-    "metrekare": "m2", "litre": "l", "metre": "m", "kilogram": "kg",
-    "bitirildi": "tamamlandı", "bitti": "tamamlandı", "doğruladık": "doğrulandı",
-    "satırı": "satır", "kontrolü": "kontrol",
-    "kalkıyor": "kalkış", "açılıyor": "açılış", "başlıyor": "başlangıç",
-    **_NUMBERS,
-}
+_UNITS = {"metrekare": "m2", "litre": "l", "metre": "m", "kilogram": "kg"}
+_WEEKDAY = r"(?:pazartesi|salı|çarşamba|perşembe|cuma|cumartesi|pazar)"
+_CLOCK = r"\d{1,2}[.:]\d{2}"
+_GENITIVE = re.compile(r"([a-zçğıöşü]{3,}?)(?:n?[ıiuü]n)? (\w+[ıiuü]) (?=\d+ )")
 
 
-def _terms(text, *, step=False):
-    """Sıralı karşılaştırma için sınırlı çekimleri ve birimleri eşleştir."""
-    text = re.sub(_APOSTROPHE, "", _fold(text))
+def _predicate(text):
+    """Emir kipini ve yüklemi eşleştir, nesne sırasını koru."""
+    plural = re.fullmatch(r"(\w+)(?:lar|ler) (\w+) olsun", text)
+    if plural:
+        return f"{plural[2]} {plural[1]} kullan"
+    text = re.sub(r" (yanıt|cevap|bilgi) ver(?:ilsin)?$", r" \1 kullan", text)
+    return re.sub(r" (?:tercih edilsin|kullan(?:alım|ılsın)?|olsun)$",
+                  " kullan", text)
+
+
+def _terms(text, *, step=False, preference=False):
+    """Yalnız hafta günü ve saat zarfını ayrı konumda karşılaştır."""
+    text = _fold(text).rstrip(".")
+    if preference:
+        text = _predicate(text)
+    if step:
+        text = re.sub(r" (?:edilecek|yapılacak)$", "", text)
+        text = re.sub(r"(\w+)acağız$", r"\1ılacak", text)
+    text = re.sub(r"(?<=\d)['’](?:te|ta|de|da)\b", "", text)
+    text = _GENITIVE.sub(r"\1 \2 ", text)
+    if re.search(r"\d+ (?:\w+ ){0,2}\w+[dt][ıiuü]r$", text):
+        text = re.sub(r" (\w+)[dt][ıiuü]r$", r" \1", text)
+    text = re.sub(r" (\w+)[ıiuü]ş yapar$", r" \1", text)
+    text = re.sub(rf" (\w+)[ıiuü]ş saati ({_CLOCK})$", r" \2 \1", text)
     text = re.sub(r"(?<=\d):(?=\d)", ".", text)
-    text = re.sub(r"\b(kalkış|açılış|başlangıç) saati (\d{1,2}\.\d\d)\b", r"\2 \1", text)
-    text = re.sub(r"\byanıtlar (\w+) olsun$", r"\1 yanıt kullan", text.rstrip("."))
-    text = re.sub(r"\byanıt (?:ver|verilsin)$", "yanıt kullan", text)
-    text = re.sub(r"\b(\w+)acağız\b", r"\1ılacak", text)
     words = re.findall(_NUMBER + r"\b|\w+", text)
+    days = [i for i, w in enumerate(words) if re.fullmatch(_WEEKDAY, w)]
+    if len(days) == 1:
+        i = days[0]
+        end = i + 1 + (words[i + 1:i + 2] == ["günleri"])
+        if i == 0 or len(words[end:]) == 1 or (
+                len(words[end:]) == 2 and re.fullmatch(_CLOCK, words[end])):
+            words = [words[i], *words[:i], *words[end:]]
     terms = []
     for index, word in enumerate(words):
-        if step and word in {"edilecek", "yapılacak"}:
-            continue
-        if word in _EQUIVALENT:
-            terms.append(_EQUIVALENT[word])
+        if word in _NUMBERS:
+            word = _NUMBERS[word]
+        elif terms and re.fullmatch(_NUMBER, terms[-1]) and word in _UNITS:
+            word = _UNITS[word]
+        elif (index and index < len(words) - 1 and words[index - 1].isdigit()
+              and (step or words[-1].endswith(("dık", "dik")))):
+            word = re.sub(r"(?<=\w{3})[ıiuü]$", "", word)
+        elif word in ("bitirildi", "bitti"):
+            word = "tamamlandı"
+        elif word == "doğruladık":
+            word = "doğrulandı"
         elif index == len(words) - 1:
-            terms.append(re.sub(r"(?<=\w{3})(?:ılsın|ilsin|ulsun|ülsün|yalım|yelim|alım|elim|"
-                                r"ıyor|iyor|uyor|üyor|ır|ir|ur|ür|ar|er)$", "", word))
-        else:
-            terms.append(re.sub(r"(?<=\w{3})s[ıiuü]$", "", word))
+            if step:
+                word = re.sub(r"(?<=\w{3})[ıiuü]$", "", word)
+            word = re.sub(r"(?<=\w{3})(?:ılsın|ilsin|ulsun|ülsün|yalım|yelim|alım|elim|"
+                          r"ıyor|iyor|uyor|üyor|ır|ir|ur|ür|ar|er)$", "", word)
+        terms.append(word)
     return terms
 
 
-def _related(source, summary, *, fact=False, step=False):
+def _related(source, summary, *, fact=False, step=False, preference=False):
     if _MARKERS.search(source) or _MARKERS.search(_fold(summary)):
         return False
-    original, proposed = _terms(source, step=step), _terms(summary, step=step)
+    original, proposed = (_terms(t, step=step, preference=preference) for t in (source, summary))
     if len(proposed) < 2:
         return False
     if proposed == original:
         return True
-    # Yalnız isim tamlamasında niteliği ve ölçüyü koruyan kısa anlatım.
+    # Tek ölçüyü özetlerken tamlanan ve birim kalmalı.
     return (fact and bool(re.fullmatch(r"[a-zçğıöşü]+ \w+s[ıiuü] .+", source))
-            and len(original) == 4 and original[2].isdigit() and original[1:] == proposed)
+            and len(original) == 4 and original[2].isdigit()
+            and [original[1][:-2], *original[2:]] == proposed)
 
 
 def _leaks(blocked, fields):
@@ -344,11 +384,28 @@ def _leaks(blocked, fields):
     return False
 
 
+def _quotes_words(field, quotes):
+    prefix = ""
+    for word in re.findall(r"\w+", _ascii(field)):
+        prefix += word
+        if prefix.endswith(quotes):
+            return True
+    return False
+
+
 def local_evidence(message, candidate):
     """Çağrıya uygun dayanak kodu veya None. Serbest gerekçe kanıt olamaz."""
     if not _valid(candidate) or session_blocked(message):
         return None
     text = " ".join(_fold(message).replace("\n", ". ").split())
+    # Tırnaklı veri örneğini yalnız koşul ile sonucu arasında ayır.
+    example = re.fullmatch(r'(.+\w+(?:ınca|ince|unca|ünce)) “([a-zçğıöşü]+, [a-zçğıöşü]+)” (.+)', text)
+    if example:
+        if re.search(r"\b(?:" + _ACTION + r")\b", example[2]):
+            return None
+        if _unsafe(example[2]) or _DOUBT.search(example[2]) or _MARKERS.search(example[2]):
+            return None
+        text = example[1] + " " + example[3]
     if (not re.fullmatch(r"[a-zçğıöşü0-9 .!;,:’']+", text) or _DOUBT.search(text)
             or not _punctuation(text) or _unsafe(text.replace("kaydetme", ""))):
         return None
@@ -360,16 +417,30 @@ def local_evidence(message, candidate):
     if not intent:
         return None
     kind, scope, content, step = intent
+    if example and kind != "suggestion":
+        return None
     if (kind != candidate["class"] or scope != candidate["scope"]
-            or not _related(content, candidate["text"], fact=kind == "knowledge")
+            or not _related(content, candidate["text"], fact=kind == "knowledge",
+                            preference=kind in {"today", "global_rule", "project_decision"})
             or (step and not _related(step, candidate["next_step"], step=True))):
         return None
     fields = [candidate[k] for k in ("text", "rationale", "next_step") if k in candidate]
+    quotes = tuple(_compact(p) for p in [*parts, content, step] if p)
     for field in fields:
-        folded = _fold(field)
-        if _DOUBT.search(folded) or any(_compact(p) in _compact(field) for p in parts):
+        if _DOUBT.search(_fold(field)):
             return None
-    if blocked and _leaks(blocked, fields + parts):
+        # Ek almış son sözcük yeniden ifade olabilir. Gerekçeye gömülü
+        # alıntıları ise eklerle veya noktalama ile gizlemek de yasak.
+        joined = _compact(field)
+        if any(q in joined for q in quotes):
+            if field == candidate["rationale"] or _quotes_words(field, quotes):
+                return None
+    if example and _leaks([example[2]], fields):
+        return None
+    # Emirdeki belirsiz tanımlık sayı değildir. Aday ve içerikte sayıyı yine denetle.
+    evidence = [re.sub(r"^ayrı bir iş olarak ", "ayrı iş olarak ", p)
+                if _SAVE_COMMAND.fullmatch(p) else p for p in parts]
+    if blocked and _leaks(blocked, fields + evidence):
         return None
     return RULES[kind].basis
 

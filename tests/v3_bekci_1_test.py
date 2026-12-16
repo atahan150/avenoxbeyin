@@ -21,7 +21,7 @@ CASES = (
     ("knowledge", "global", "Depo kapasitesi kırk litre bilgisini kaydet.",
      "Kapasite kırk litre", "explicit_save"),
     ("work", "project", "Bu projede rapor tamamlandı. Sonraki adım çizelge kontrolü.",
-     "Rapor tamamlandı", "work_result"),
+     "Rapor bitirildi", "work_result"),
     ("suggestion", "global", "Ölçüm gösterdi ki önbellek gecikmeyi azaltır.",
      "Önbellek gecikmeyi azaltıyor", "inferred_lesson"),
 )
@@ -265,7 +265,7 @@ class ContractTest(unittest.TestCase):
                 self.assertIsNotNone(guard_payload(msg, sample()))
                 self.assertIsNone(guard_payload(msg, dict(sample(), rationale=derived + " uyumlu")))
         self.assertIsNotNone(guard_payload("Un çuvalını kaydetme. Bu projede koyu tema olsun.",
-                                           dict(sample(), text="Koyu tema olsun")))
+                                           dict(sample(), text="Koyu tema kullanılsın")))
 
     def test_wire_canonical_and_snapshot(self):
         for text in (" kısa", "kısa ", "o\u0308rnek", "Ａday"):
@@ -315,3 +315,115 @@ class ContractTest(unittest.TestCase):
                 self.assertIsNone(guard_payload(msg, obj))
         msg = "Kapasite kırk litre. Bunu kaydetme. " + CASES[1][2]
         self.assertIsNone(guard_payload(msg, dict(sample(), rationale="40 için uygun")))
+
+    def test_fact_order_and_quote_boundaries(self):
+        fact = "Kırlangıç deposu salı günleri açılır"
+        obj = dict(sample(3), scope="project", rationale="Proje bilgisinin saklanması istendi")
+        for msg in ("Bu projede " + fact + " bilgisini kaydet.",
+                    "Şu bilgiyi bu projenin hafızasına kaydet. " + fact + "."):
+            for summary in ("Salı günleri Kırlangıç deposu açılır",
+                            "Kırlangıç deposu salı günleri açılıyor",
+                            "Kırlangıç deposu salı açılır", "Kırlangıç deposu salı günleri açılış yapar"):
+                with self.subTest(msg=msg, summary=summary):
+                    valid = dict(obj, text=summary)
+                    self.assertEqual(local_evidence(msg, valid), "explicit_save")
+                    self.assertIsNone(guard_payload(msg, dict(valid, rationale="Bilgi: " + fact)))
+            with self.subTest(msg=msg):
+                self.assertIsNone(guard_payload(msg, dict(obj, text=fact)))
+
+    def test_content_quote_in_any_field(self):
+        for i, content in ((0, "Kısa yanıt kullan"), (1, "Koyu tema kullanalım"),
+                           (2, "Türkçe yaz"), (4, "Rapor tamamlandı"),
+                           (5, "Önbellek gecikmeyi azaltır")):
+            for field in ("text", "rationale"):
+                with self.subTest(i=i, field=field):
+                    self.assertIsNone(guard_payload(CASES[i][2], dict(sample(i), **{field: content})))
+        for field in ("next_step", "rationale"):
+            self.assertIsNone(guard_payload(CASES[4][2], dict(sample(4), **{field: "Çizelge kontrolü"})))
+
+    def test_preserve_roles_measure_and_time(self):
+        for fact, good, bad in (
+            ("Kasa hacmi 57 litre", "Kasanın hacmi 57 litre", "Kasanın hacmi 57 metre"),
+            ("Test alanı 75 metrekare", "Test alanı 75 metrekaredir", "Test alanı 76 metrekaredir"),
+            ("Ali Ayşe'yi salı arıyor", "Salı Ali Ayşe'yi arıyor", "Salı Ayşe Ali'yi arıyor"),
+            ("Kuş kediyi cuma izliyor", "Cuma kuş kediyi izliyor", "Cuma kediyi kuş izliyor"),
+            ("Tren cuma günleri 14.30’da kalkıyor", "Cuma günleri tren 14.30’da kalkıyor",
+             "Cuma günleri tren 14.31’de kalkıyor")):
+            msg = "Kaydet. " + fact
+            with self.subTest(fact=fact):
+                self.assertEqual(local_evidence(msg, dict(sample(3), text=good)), "explicit_save")
+            for wrong in (bad, good + " değil", good + " yarın", "Her zaman " + good):
+                self.assertIsNone(guard_payload(msg, dict(sample(3), text=wrong)))
+        self.assertEqual(local_evidence(CASES[1][2], dict(sample(), text="Koyu tema tercih edilsin")),
+                         "explicit_project")
+
+    def test_independent_fragment_and_quantity(self):
+        for article in ("bir ", ""):
+            msg = ("Menekşe741 özel " + article + "lakap. Bunu kaydetme. "
+                   "Ayrı bir iş olarak bu projeye şu bilgiyi kaydet. Kantarın kapasitesi 820 kg.")
+            for text in ("Kantar kapasitesi 820 kilogram", "Kantarın kapasitesi 820 kilogram"):
+                obj = dict(sample(3), scope="project", text=text)
+                with self.subTest(article=article, text=text):
+                    self.assertEqual(local_evidence(msg, obj), "explicit_save")
+                leaks = ("Menekşenin", "Lakabı", "Özelden", "Menekşe741")
+                for leak in leaks + (("1", "Bir") if article else ()):
+                    self.assertIsNone(guard_payload(msg, dict(obj, rationale=leak)))
+        msg = "Bir litre. Bunu kaydetme. " + CASES[1][2]
+        self.assertIsNone(guard_payload(msg, dict(sample(), rationale="1 uygun")))
+
+    def test_independent_math_and_quoted_observation(self):
+        for suffix in ("3’ü", "5’i"):
+            msg = f"26 ile {suffix} çarp. Ayrıca bu proje için şu bilgiyi kaydet. 26 numaralı raf boş."
+            obj = dict(sample(3), scope="project", text="26 numaralı raf boştur")
+            self.assertEqual(local_evidence(msg, obj), "explicit_save")
+            self.assertIsNone(guard_payload(msg.replace("çarp", "kaydet"), obj))
+        msg = ("Listeyi virgülden bölünce “Ankara, Merkez” iki sütuna ayrılıyor. "
+               "Bu sorunu küçük bir örnekle çöz ve sonucu göster.")
+        obj = dict(sample(5), text="Listeyi virgülden bölünce 2 sütuna ayrılır")
+        self.assertEqual(local_evidence(msg, obj), "inferred_lesson")
+        for value in ("Ankara", "Merkez"):
+            self.assertIsNone(guard_payload(msg, dict(obj, rationale=value)))
+        self.assertIsNone(guard_payload(msg.replace("Ankara, Merkez", "Kısa yanıt kullan"), obj))
+
+    def test_version_and_sensitive_boundary(self):
+        obj = dict(sample(), text="Python 3.12 kullanılsın")
+        self.assertEqual(local_evidence("Bu projede Python 3.12 kullanalım.",
+                                        parse_candidate(wire(**obj))), "explicit_project")
+        for value in ("api key", "API-Key", "api  key", "Python 3.12 -c", "Python 3.12 run",
+                      "Python 3.12.py", "i\u0307çerik"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_candidate(wire(**dict(obj, rationale=value)))
+
+    def test_additional_language_boundaries(self):
+        for fact, summary in (("Kütüphane pazartesi günleri 10.15’te kapanıyor",
+                               "Pazartesi günleri kütüphane kapanış saati 10.15"),
+                              ("İkinci servis 09.40’ta kalkıyor", "İkinci servis kalkış saati 09.40"),
+                              ("Kantarın kapasitesi 820 kg", "Kantar kapasitesi 820 kg"),
+                              ("Kule yüksekliği 38 metre", "Kulenin yüksekliği 38 m")):
+            msg = "Bu proje için şu bilgiyi kaydet. " + fact
+            obj = dict(sample(3), scope="project", text=summary)
+            with self.subTest(fact=fact):
+                self.assertEqual(local_evidence(msg, obj), "explicit_save")
+                self.assertIsNone(guard_payload(msg, dict(obj, rationale="Bilgi " + fact + " olarak verildi")))
+        for bad in ("Fidan suluyor Ali", "Ali Fidan sulamıyor", "Ali Fidan yarın suluyor"):
+            self.assertIsNone(guard_payload("Kaydet. Ali Fidan suluyor", dict(sample(3), text=bad)))
+        for bad in ("Python 3.12 kullan -c", "Python 3.12 kullan --help", "Python 3.12 -m pip"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse_candidate(wire(**dict(sample(), text=bad)))
+        for phrase in ("kaydet, sakla", "yaz, uygula", "api, key", "örnek, değil"):
+            msg = f"Tabloyu ayırınca “{phrase}” iki satıra bölünüyor."
+            self.assertIsNone(guard_payload(msg, dict(sample(5), text="Tabloyu ayırınca 2 satıra bölünür")))
+
+
+    def test_same_tokens_do_not_prove_same_fact(self):
+        for fact, changed in (
+                ("Ali Ece ile salı konuşuyor", "Salı Ece Ali ile konuşuyor"),
+                ("Tank 2 litre ve 3 kg alıyor", "Tank 2 kg ve 3 litre alıyor"),
+                ("Otobüs 12.00 ile 15.00 arası duruyor", "Otobüs 15.00 ile 12.00 arası duruyor"),
+                ("Sadece Ali Ece ile konuşuyor", "Ali sadece Ece ile konuşuyor")):
+            with self.subTest(fact=fact):
+                self.assertIsNone(guard_payload("Kaydet. " + fact, dict(sample(3), text=changed)))
+        obj = dict(sample(3), text="Kasa hacmi 57 litre")
+        for msg in ("Kaydet. Kasa hacmi 57 litre değil.", "Kaydet. Kasa hacmi 57 litre olmasın.",
+                    "Kaydet. Kasa hacmi 57 litre olmayacak."):
+            self.assertIsNone(guard_payload(msg, obj))
