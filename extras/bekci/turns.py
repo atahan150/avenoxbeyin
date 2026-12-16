@@ -219,13 +219,14 @@ def _serve(trial, channel, reviewer=''):
     if reviewer:
         from . import writer
         from .controller import Controller, fake_review
-        _require(reviewer == 'fake')
+        from .reviewer import review
+        _require(reviewer in ('fake', 'codex'))
         writer.install(trial)
     session = TrialSession(trial, channel)
     try:
         session.open(_receive(channel))
         if reviewer:
-            controller = Controller(session, fake_review)
+            controller = Controller(session, fake_review if reviewer == 'fake' else review)
         _send(channel, 'opened')
         while True:
             command, *args = _receive(channel)
@@ -239,6 +240,10 @@ def _serve(trial, channel, reviewer=''):
                 result = session.attest(*args)
             elif command == 'block':
                 result = session.block()
+            elif controller and command == 'stop':
+                _require(not args)
+                controller.stop()
+                result = controller.stopped
             elif controller and command == 'submit':
                 sequence, delivery, candidate = args
                 result = controller.submit(sequence, delivery, _canonical(candidate))
@@ -327,7 +332,7 @@ class Receiver:
     """
 
     def __init__(self, harness, read_event, *, entry='local', project='A', reviewer=''):
-        _require(reviewer in ('', 'fake'))
+        _require(reviewer in ('', 'fake', 'codex'))
         self._reviewer = reviewer
         self.stopped = self.audit_failed = False
         _require(harness in _IDS and callable(read_event))
@@ -508,6 +513,14 @@ class Receiver:
         _send(self._channel, operation, self._sequence, *args)
         result, = _receive(self._channel)
         return result
+
+    @_private
+    def stop(self):
+        """Sürücü başka oturumdan kota işareti aldı. Bu oturumu da durdur."""
+        _require(self._reviewer and self._channel is not None)
+        _send(self._channel, 'stop')
+        _require(_receive(self._channel) == [True])
+        self.stopped = True
 
     def finish_turn(self):
         """Sürücü son yanıtı vermeden önce çağırır. Beklerken olay ucu açık kalır."""

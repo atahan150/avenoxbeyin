@@ -1,5 +1,6 @@
 """Bir doğrulanmış açılışın teslimleri. Özel kanalı yalnız ana iş parçacığı okur."""
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import json
 from threading import Event, RLock, Thread
@@ -8,6 +9,10 @@ from time import monotonic
 from . import writer
 from .audit import Audit
 from .contract import RULES, parse_candidate, parse_verdict
+
+
+# İptal kanalı yalnız yerel işçiye aittir. Aday veya istemciye aktarılmaz.
+_cancelled = ContextVar('review_cancelled', default=lambda: False)
 
 
 class QuotaExceeded(Exception):
@@ -207,16 +212,17 @@ class Controller:
             candidate = parse_candidate(job.proof.candidate)
             with self.authorize(job):
                 job.deadline = self.clock() + 60
-            raw = self.review(dict(candidate, basis=job.proof.basis), job.deadline)
+            token = _cancelled.set(lambda: self.stopped or job.done.is_set()
+                                   or job.proof.cancelled.is_set())
+            try:
+                raw = self.review(dict(candidate, basis=job.proof.basis), job.deadline)
+            finally:
+                _cancelled.reset(token)
             with self.authorize(job):
                 decision, reason = parse_verdict(raw, candidate['class'])
             result = denied(reason) if decision == 'reject' else writer.write(self.session, job, self.authorize)
         except QuotaExceeded:
-            with self.session.lock:
-                self.stopped = True
-                for pending in self._jobs.values():
-                    if not pending.committed:
-                        self._finish(pending, denied('internal_error'))
+            self.stop()
             return
         except writer.Refused as exc:
             result = denied(exc.reason)
@@ -269,6 +275,14 @@ class Controller:
             worker = self._worker
         if worker is not None:
             worker.join(timeout)
+
+    def stop(self):
+        """Kendi veya aynı koşudaki başka bir oturumun kota işareti."""
+        with self.session.lock:
+            self.stopped = True
+            for pending in self._jobs.values():
+                if not pending.committed:
+                    self._finish(pending, denied('internal_error'))
 
     def shutdown(self):
         with self.session.lock:
