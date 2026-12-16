@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import json
-from threading import Event, RLock, Thread, current_thread
+from threading import Event, RLock, Thread
 from time import monotonic
 
 from . import writer
@@ -35,7 +35,6 @@ class _Job:
     deadline: float | None = None
     committed: str | None = None
     audited: bool = False
-    started: bool = False
     outcome: dict | None = None
     done: Event = field(default_factory=Event)
 
@@ -49,7 +48,9 @@ class Controller:
         self.audit = Audit(session.trial)
         self._admission = RLock()
         self._jobs = {}
-        self._workers = set()
+        self._worker = None
+        self._active = None
+        self._release_by = None
         self._sealed = 0
         self._faults = set()
         self._partials = set()
@@ -161,9 +162,10 @@ class Controller:
                 with self.authorize(job):
                     self.audit.start(key)
                     job.audited = True
-                    # İki işçi de takılırsa henüz çağrılmamış teslim de sonsuza kadar beklemez.
-                    job.deadline = self.clock() + 60
-                    self._schedule()
+                    if self._worker is None:
+                        worker = Thread(target=self._run, daemon=True)
+                        worker.start()
+                        self._worker = worker
                     return job.receipt()
             except writer.Refused as exc:
                 result = denied(exc.reason)
@@ -176,28 +178,29 @@ class Controller:
             self._finish(job, result)
             return job.receipt()
 
-    def _schedule(self):
-        """Tur kilidinde en çok iki bağımsız iş. Bekleyen adayın saati çağrıyla başlar."""
-        for job in self._jobs.values():
-            if len(self._workers) >= 2 or self.stopped:
-                return
-            if job.audited and not job.started and not job.done.is_set():
-                job.started = True
-                thread = Thread(target=self._run, args=(job,), daemon=True)
-                try:
-                    thread.start()
-                except RuntimeError:
-                    self._finish(job, denied('internal_error'))
-                else:
-                    self._workers.add(thread)
-
-    def _run(self, job):
-        try:
-            self._work(job)
-        finally:
+    def _run(self):
+        """Bir oturumda tek işçi. İlk kabul sırası tur kilidi altında korunur."""
+        while True:
             with self.session.lock:
-                self._workers.discard(current_thread())
-                self._schedule()
+                self._release_by = None
+                job = next((j for j in self._jobs.values() if j.audited and not j.done.is_set()), None)
+                if self.stopped or job is None:
+                    self._active = self._worker = None
+                    return
+                self._active = job
+            self._work(job)
+
+    def _stalled(self, job):
+        """Süresi biten çağrı dönmezse ikinci bekçiyi açmadan kuyruğu sonlandır."""
+        active = self._active
+        if (active is None or active is job or active.deadline is None
+                or self.clock() < active.deadline):
+            return False
+        # Sınırda dönen işçinin kilidi bırakması için en çok bir gerçek saniye.
+        # Bu aralık eski çağrıya yazma yetkisi veya ek çağrı süresi vermez.
+        if self._release_by is None:
+            self._release_by = monotonic() + 1
+        return monotonic() >= self._release_by
 
     def _work(self, job):
         try:
@@ -226,8 +229,10 @@ class Controller:
             job = self._jobs.get(key) if type(key) is str else None
             if not job or job.proof.sequence != turn:
                 return denied('conflict')
-            if not job.done.is_set() and (reason := self._reason(job)):
-                self._finish(job, denied(reason))
+            if not job.done.is_set():
+                reason = self._reason(job)
+                if reason or self._stalled(job):
+                    self._finish(job, denied(reason or 'internal_error'))
             return job.receipt()
 
     def cancel(self, turn):
@@ -260,11 +265,10 @@ class Controller:
         return results
 
     def join(self, timeout):
-        until = monotonic() + timeout
         with self.session.lock:
-            workers = tuple(self._workers)
-        for worker in workers:
-            worker.join(max(0, until - monotonic()))
+            worker = self._worker
+        if worker is not None:
+            worker.join(timeout)
 
     def shutdown(self):
         with self.session.lock:

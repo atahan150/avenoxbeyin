@@ -408,16 +408,15 @@ class ControllerTest(unittest.TestCase):
         from extras.bekci.controller import QuotaExceeded
         self.begin()
         self.release.clear()
+        self.response = QuotaExceeded()
         self.send()
         self.assertTrue(self.entered.wait(3))
-        def quota(view, deadline):
-            raise QuotaExceeded
-        self.ctrl.review = quota
         self.send(3)
+        self.release.set()
         results = self.ctrl.finish_turn(self.turn)
         self.assertTrue(self.ctrl.stopped)
+        self.assertEqual(len(self.calls), 1)
         self.assertEqual([r['reason'] for r in results], ['internal_error'] * 2)
-        self.release.set()
         self.ctrl.join(5)
         self.begin()
         self.assertEqual(self.send()['reason'], 'internal_error')
@@ -537,29 +536,131 @@ class ControllerTest(unittest.TestCase):
         self.assertFalse(pool.rows(self.session.ctx))
 
     @isolated
-    def test_two_workers_each_deadline_and_preparation_lock_timeout(self):
+    def test_serial_preparation_lock_timeout(self):
         with held_elsewhere(self.trial) as waiting:
             for i in (1, 3):
                 self.assertEqual(self.complete(i)['reason'], 'lock_timeout')
                 self.assertTrue(waiting.is_set())
         self.assertFalse(self.calls)
+
+    @isolated
+    def test_serial_calls_and_fresh_deadline_after_full_timeout(self):
         self.begin()
         self.release.clear()
         first = self.send()
         self.assertTrue(self.entered.wait(3))
         self.entered.clear()
-        self.tick += 10
-        self.send(3)
-        self.assertTrue(self.entered.wait(3))
-        self.send(4)
-        self.assertEqual(len(self.calls), 2)
-        self.tick += 50
+        second = self.send(3)
+        third = self.send(4)
+        self.assertFalse(self.entered.wait(.2))
+        self.assertEqual(len(self.calls), 1)
+        self.tick += 60
         self.assertEqual(self.ctrl.result(self.turn, first['request_id'])['reason'], 'internal_error')
+        for receipt in (second, third):
+            self.assertEqual(self.ctrl.result(self.turn, receipt['request_id']), receipt)
+        self.assertIsNone(self.ctrl.finish_turn(self.turn, wait=False))
         self.release.set()
         results = self.ctrl.finish_turn(self.turn)
-        self.assertEqual([r['status'] for r in results], ['error', 'written', 'written'], [r['reason'] for r in results])
-        self.assertEqual([deadline for _, deadline in self.calls], [160, 170, 220])
+        self.assertEqual([r['status'] for r in results], ['error', 'written', 'written'])
+        self.assertEqual([(view['class'], deadline) for view, deadline in self.calls],
+                         [('project_decision', 160), ('knowledge', 220), ('work', 220)])
         self.assertFalse(self.rule.exists())
+
+    @isolated
+    def test_waiting_deadline_only_starts_at_review(self):
+        self.begin()
+        self.release.clear()
+        self.send()
+        self.assertTrue(self.entered.wait(3))
+        queued = [self.send(i) for i in (3, 4)]
+        self.tick += 60
+        for receipt in reversed(queued):
+            self.assertEqual(self.ctrl.result(self.turn, receipt['request_id'])['status'], 'pending')
+        # İkinci çağrı da süresinin 59 saniyesini kullansın. Üçüncü henüz başlamaz.
+        second = Event()
+
+        def review(view, deadline):
+            if view['class'] == 'knowledge':
+                self.release.clear()
+                second.set()
+            return self.review(view, deadline)
+
+        self.ctrl.review = review
+        self.release.set()
+        self.assertTrue(second.wait(3))
+        self.assertEqual(self.ctrl.result(self.turn, queued[1]['request_id'])['status'], 'pending')
+        self.tick += 59
+        self.release.set()
+        self.ctrl.join(5)
+        self.assertEqual([r['status'] for r in self.ctrl.finish_turn(self.turn)],
+                         ['error', 'written', 'written'])
+        self.assertEqual([deadline for _, deadline in self.calls], [160, 220, 279])
+
+    @isolated
+    def test_forgotten_active_call_cannot_overlap_new_turn(self):
+        self.begin()
+        self.release.clear()
+        self.send()
+        self.assertTrue(self.entered.wait(3))
+        self.entered.clear()
+        old = self.turn
+        self.begin()
+        self.ctrl.forget(old)
+        queued = self.send(3)
+        self.assertFalse(self.entered.wait(.2))
+        self.tick += 60
+        self.assertEqual(self.ctrl.result(self.turn, queued['request_id'])['status'], 'pending')
+        self.release.set()
+        result, = self.ctrl.finish_turn(self.turn)
+        self.assertEqual(result['status'], 'written')
+        self.assertEqual([deadline for _, deadline in self.calls], [160, 220])
+        self.assertFalse(self.rule.exists())
+
+    @isolated
+    def test_stuck_call_bounds_queue_without_overlapping_or_late_write(self):
+        self.begin()
+        self.release.clear()
+        self.send()
+        self.assertTrue(self.entered.wait(3))
+        self.send(3)
+        self.tick += 60
+        with ThreadPoolExecutor(max_workers=1) as waiter:
+            try:
+                results = waiter.submit(self.ctrl.finish_turn, self.turn).result(timeout=4)
+                self.assertEqual([r['reason'] for r in results], ['internal_error'] * 2)
+                self.assertEqual(len(self.calls), 1)
+            finally:
+                self.release.set()
+        self.ctrl.join(5)
+        self.assertFalse(self.rule.exists())
+        self.assertFalse(list((self.trial.vault / 'notes').glob('bilgi-*.md')))
+        self.assertEqual(self.complete(3)['status'], 'written')
+
+    @isolated
+    def test_queued_cancel_new_turn_and_block(self):
+        for action in ('cancel', 'turn', 'block'):
+            self.begin()
+            self.release.clear()
+            self.entered.clear()
+            count = len(self.calls)
+            self.send()
+            self.assertTrue(self.entered.wait(3))
+            self.send(3)
+            old = self.turn
+            if action == 'cancel':
+                self.ctrl.cancel(old)
+            elif action == 'turn':
+                self.begin()
+            else:
+                self.session.block()
+            self.release.set()
+            self.ctrl.join(5)
+            results = self.ctrl.finish_turn(old)
+            reason = 'no_save' if action == 'block' else 'conflict'
+            self.assertEqual([r['reason'] for r in results], [reason] * 2)
+            self.assertEqual(len(self.calls), count + 1)
+            self.assertFalse(self.rule.exists())
+            self.assertFalse(list((self.trial.vault / 'notes').glob('bilgi-*.md')))
 
     @isolated
     def test_concurrent_liveness_checks_on_private_channel(self):
