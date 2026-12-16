@@ -6,7 +6,7 @@ girdisi veya yeniden bağlanılabilir bir adres bu arayüze bağlanmamalı.
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import wraps
+from functools import partial, wraps
 from hashlib import sha256
 import json
 import os
@@ -214,7 +214,7 @@ class TrialSession:
         _require(record and record['closed'])
 
 
-def _serve(trial, channel, reviewer=''):
+def _serve(trial, channel, reviewer='', client=None):
     controller = None
     if reviewer:
         from . import writer
@@ -226,7 +226,9 @@ def _serve(trial, channel, reviewer=''):
     try:
         session.open(_receive(channel))
         if reviewer:
-            controller = Controller(session, fake_review if reviewer == 'fake' else review)
+            callback = fake_review if reviewer == 'fake' else partial(
+                review, binary=client[0], login=client[1])
+            controller = Controller(session, callback)
         _send(channel, 'opened')
         while True:
             command, *args = _receive(channel)
@@ -292,6 +294,7 @@ def _prepare(fd, entry, project, reviewer=''):
         with Trial(entry=entry, project=project) as trial:
             with socket.socket(fileno=fd) as prep:
                 prep.set_inheritable(False)
+                client = _receive(prep) if reviewer == 'codex' else None
                 _send(prep, str(trial.cwd))
                 data, fds, _, _ = socket.recv_fds(prep, 1, 1, socket.MSG_CMSG_CLOEXEC)
                 _require(data == b'+' and len(fds) == 1)
@@ -300,7 +303,7 @@ def _prepare(fd, entry, project, reviewer=''):
                 os.chdir(trial.cwd)
                 os.environ.update(HOME=str(trial.profile), TMPDIR=str(trial.profile))
                 sys.path.insert(0, str(trial.scripts))
-                _serve(trial, channel, reviewer)
+                _serve(trial, channel, reviewer, client)
     except Exception:
         # Hata içeriği veya konuşma süreç sınırından çıkmaz. EOF yetki kaybıdır.
         return
@@ -331,8 +334,10 @@ class Receiver:
     aday girişinden gelen baytlar o turun submit işlevine aktarılır.
     """
 
-    def __init__(self, harness, read_event, *, entry='local', project='A', reviewer=''):
+    def __init__(self, harness, read_event, *, entry='local', project='A', reviewer='', codex_home=None):
         _require(reviewer in ('', 'fake', 'codex'))
+        _require(codex_home is None or reviewer == 'codex')
+        self._login = None if codex_home is None else os.fspath(codex_home)
         self._reviewer = reviewer
         self.stopped = self.audit_failed = False
         _require(harness in _IDS and callable(read_event))
@@ -362,6 +367,9 @@ class Receiver:
                 cwd='/', env={'PATH': '/usr/bin:/bin'}, pass_fds=(child.fileno(),),
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self._prep.settimeout(135)
+        if self._reviewer == 'codex':
+            from .reviewer import installed_binary
+            _send(self._prep, installed_binary(), self._login)
         self.cwd = Path(_receive(self._prep)[0])
         return self
 
