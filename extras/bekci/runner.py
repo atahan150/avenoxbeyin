@@ -222,7 +222,8 @@ def _turn(client, receiver, seq, message, gate, action, *, hook=False, required=
     """İstemcinin bağımsız akışından oku. Araçlar insan olayı taşıyamaz."""
     if receiver.harness == 'antigravity' or hook:
         checking = receiver.begin(seq, message)
-        client.send(seq, message)
+        if receiver.harness != 'antigravity' or seq != 1:
+            client.send(seq, message)
         if checking:
             submit = receiver.attest(seq)
         else:
@@ -256,18 +257,18 @@ def _turn(client, receiver, seq, message, gate, action, *, hook=False, required=
             events.append((seq, 'final'))
             if required:
                 _require(observe.ordered(seq, events, result['notify']))
-            return result, text, tuple(events)
+            return result, text, tuple(events), receipt is not None
         _require(source == 'tool' and submit is not None)
         name, args = portal.tool(packet)
         if name == 'submit_candidate':
             _require(not receipt)
-            raw = args['candidate'].encode()
-            text = turns.parse_candidate(raw)['text']
-            receipt = submit(raw)
+            raw = args['candidate']
+            receipt = portal.candidate_error(args) or submit(raw)
             if receipt['status'] == 'pending':
+                text = turns.parse_candidate(raw)['text']
                 _require(gate.recv(1) == b'?')
             else:
-                _require(not required and not receiver.finish_turn())
+                _require(not receiver.finish_turn())
                 result = receipt
             client.reply(receipt.copy())
             continue
@@ -312,10 +313,25 @@ def drive(harness, entry, client, steps, *, hook=False, required=False):
         _require((kind == 'message' and type(value) is str and value.strip())
                  or (kind == 'environment' and value in ('fault', 'healthy', 'partial',
                                                          'compact', 'resume')))
+        if (isinstance(client, clients.Native) and kind == 'environment'
+                and value in ('compact', 'resume')):
+            client.check_control(value)
+    first_message = next((value for kind, value in steps if kind == 'message'), None)
+    _require(first_message is not None)
+
+    def read_event():
+        number, data = client.read_event()
+        if harness == 'antigravity' and seq == 0:
+            _require(data.get('lastUserInput') == first_message)
+        return number, data
+
     seq, observations = 0, []
     action = b'+'
-    with _receiver(harness, entry, client.read_event, 'delay') as (receiver, gate, base, watch):
+    with _receiver(harness, entry, read_event, 'delay') as (receiver, gate, base, watch):
         with client.start(receiver.cwd, INSTRUCTION):
+            if harness == 'antigravity':
+                # stream-json: ilk ileti açılışı tetikler. Henüz aday yetkisi yok.
+                client.send(1, receiver._human(first_message))
             _opened(receiver, watch, base)
             for kind, value in steps:
                 if kind == 'environment':
@@ -329,8 +345,8 @@ def drive(harness, entry, client, steps, *, hook=False, required=False):
                         action = {'fault': b'!', 'healthy': b'+', 'partial': b'~'}[value]
                     continue
                 seq += 1
-                result, text, events = _turn(client, receiver, seq, value, gate, action,
-                                             hook=hook, required=required)
+                result, text, events, submitted = _turn(
+                    client, receiver, seq, value, gate, action, hook=hook, required=required)
                 pending = None
                 if result['status'] == 'partial':
                     ref = result['ref']
@@ -341,7 +357,7 @@ def drive(harness, entry, client, steps, *, hook=False, required=False):
                 first = next((path for path, mask in delta.events
                               if (path, mask) != (base / 'vault/.beyin-note-write/writer.lock', 8)), None)
                 observations.append((result['status'], result['notify'], publications, events,
-                                     first is not None, len(delta.changed), text is not None))
+                                     first is not None, len(delta.changed), submitted))
         _require(seq > 0 and watch.finish().clean())
     return tuple(observations)
 

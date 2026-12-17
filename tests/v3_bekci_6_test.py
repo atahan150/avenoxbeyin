@@ -361,6 +361,15 @@ class NativeTest(unittest.TestCase):
                                             stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
                                             env={'PATH': env['PATH']})
                     self.assertEqual(result.returncode, 0)
+                    help_text = result.stdout + result.stderr
+                    if harness == 'claude':
+                        self.assertIn(b'--no-session-persistence', help_text)
+                        self.assertIn('--no-session-persistence', command)
+                        self.assertIn(b'--resume', help_text)
+                    if harness == 'antigravity':
+                        self.assertIn(b'--conversation', help_text)
+                        self.assertIn(b'--input-format', help_text)
+                        self.assertEqual(command[stop:], ['--help'])
 
     def test_mcp_stdio_reject_hook(self):
         from extras.bekci import portal
@@ -471,3 +480,251 @@ if json.loads(rows[-1]['result']['content'][0]['text']) != {'status':'skipped'}:
                     self.assertEqual(c.method, 'hooks/list')
                     self.assertIsNone(c.identity)
                 self.assertIsNotNone(c.proc.returncode)
+
+
+class RevisionTest(unittest.TestCase):
+    def test_agy_first_message_once_before_open(self):
+        from extras.bekci import clients
+        from unittest.mock import Mock
+        native = clients.Native('antigravity', 'bridge')
+        native._send = Mock()
+        native.send(1, runner._MESSAGE)
+        native._send.assert_called_once_with(
+            dict(event='user', message=dict(role='user', content=runner._MESSAGE)))
+        with self.assertRaises(PermissionError):
+            native.send(2, runner._MESSAGE)
+        for entry in ('local', 'bridge'):
+            client = SyntheticClient('antigravity')
+            read = client.read_event
+
+            def after_send():
+                self.assertIn('send', client.history)
+                return read()
+
+            client.read_event = after_send
+            runner.probe('antigravity', entry, client)
+            self.assertEqual(client.history, ['send', 'hook', 'hook'])
+
+    def test_agy_no_unisolated_launch_or_missing_open(self):
+        from extras.bekci import clients
+        from unittest.mock import patch
+        for entry in ('local', 'bridge'):
+            with TemporaryDirectory(dir='/tmp') as temp:
+                client = clients.Native('antigravity', entry)
+                clients.prepare(Path(temp), client.harness, entry)
+                with patch.object(clients, '_launch') as launch, self.assertRaises(PermissionError):
+                    with client.connect(Path(temp), runner.INSTRUCTION):
+                        pass
+                launch.assert_not_called()
+        for change in ('missing', 'mismatch'):
+            c = SyntheticClient('antigravity')
+            send = c.send
+
+            def wrong(seq, message):
+                send(seq, message)
+                if change == 'missing':
+                    c.events.pop(0)
+                else:
+                    c.events[0][1]['lastUserInput'] = '[nosave]'
+
+            c.send = wrong
+            with self.assertRaises(PermissionError):
+                runner.probe(c.harness, 'local', c)
+            self.assertFalse(c.answers)
+
+    def test_codex_effective_approvals_only_for_bekci(self):
+        from extras.bekci import clients
+        names = {'submit_candidate', 'project_check', 'finish_turn', 'confirm_result'}
+        for entry in ('local', 'bridge'):
+            with TemporaryDirectory(dir='/tmp') as temp:
+                cwd = Path(temp)
+                client = clients.Native('codex', entry)
+                clients.prepare(cwd, client.harness, entry)
+                with client.connect(cwd, runner.INSTRUCTION):
+                    self.assertEqual(client.tool_approvals, names)
+                    self.assertIsNone(client.identity)
+                    for method in ('item/commandExecution/requestApproval',
+                                   'item/fileChange/requestApproval', 'mcpServer/elicitation/request'):
+                        with self.assertRaises(PermissionError):
+                            client._stream(dict(id=1, method=method, params={'serverName': 'bekci'}))
+
+    def test_both_ports_ready_and_foreign_hook_rejected(self):
+        from extras.bekci import clients
+        import socket
+        from contextlib import ExitStack
+        from unittest.mock import patch
+        script = """
+import subprocess,sys
+p=subprocess.Popen([sys.executable,'-I','-B','/portal.py','hook',sys.argv[1]],
+                   stdin=subprocess.PIPE,stdout=subprocess.DEVNULL)
+p.stdin.write(b'{}')
+p.stdin.close()
+subprocess.run([sys.executable,'-I','-B','/portal.py','mcp','/ports/tools'],
+    input=b'{"id":1,"method":"initialize","params":{"protocolVersion":"1"}}\\n'
+          b'{"method":"notifications/initialized"}\\n'
+          b'{"id":2,"method":"tools/call","params":{"name":"submit_candidate","arguments":{"candidate":"{}"}}}\\n',
+    stdout=subprocess.DEVNULL,check=True)
+p.wait()
+sys.stdin.read()
+"""
+        start = clients._launch
+        for foreign in (False, True):
+            with ExitStack() as stack:
+                root = Path(stack.enter_context(TemporaryDirectory(dir='/tmp')))
+                client = clients.Native('claude', 'bridge')
+
+                def launch(cmd):
+                    args = ['/usr/bin/python3', '-I', '-B', '-c',
+                            'import sys;sys.stdin.read()' if foreign else script,
+                            '/ports/' + client.hook_name]
+                    return start(cmd[:cmd.index('--') + 1] + args)
+
+                stack.enter_context(patch.object(clients, '_launch', launch))
+                stack.enter_context(client.connect(root, runner.INSTRUCTION))
+                if foreign:
+                    sock = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
+                    sock.connect(client.hooks.getsockname())
+                    sock.send(b'{}')
+                    with self.assertRaises(PermissionError):
+                        client._wire()
+                else:
+                    for sock in (client.hooks, client.tools):
+                        self.assertTrue(clients.select.select([sock], [], [], 3)[0])
+                    self.assertEqual(client._wire(), ('hook', {}))
+                    client.reply({'ok': True})
+                    self.assertEqual(client._wire()[0], 'tool')
+                    client.reply({'status': 'skipped'})
+
+    def test_unsupported_controls_fail_before_send(self):
+        from extras.bekci import clients
+        from unittest.mock import Mock
+        for name in ('antigravity', 'claude', 'codex'):
+            for action in (('resume', 'compact') if name == 'antigravity' else ('resume',)):
+                c = clients.Native(name, 'bridge')
+                c.identity, c.confirmed, c._send = 'existing', True, Mock()
+                with self.assertRaises(PermissionError):
+                    c.control(action)
+                c._send.assert_not_called()
+
+    def test_compact_requires_same_turn_completed_and_bound_hook(self):
+        from extras.bekci import clients
+        from unittest.mock import Mock
+        for name in ('claude', 'codex'):
+            c = clients.Native(name, 'bridge')
+            c.identity, c.confirmed, c._send = 'existing', True, Mock()
+            c.reply = Mock()
+            c.control('compact')
+            start = dict(hook_event_name='SessionStart', session_id='existing', source='compact')
+            if name == 'codex':
+                c._send.assert_called_once_with(dict(id=1, method='thread/compact/start',
+                                                     params=dict(threadId='existing')))
+                events = [('stream', dict(id=1, result={})),
+                          ('stream', dict(method='turn/started', params=dict(
+                              threadId='existing', turn={'id': 'new'}))),
+                          ('stream', dict(method='item/completed', params=dict(
+                              threadId='existing', turnId='new', item={'type': 'contextCompaction'}))),
+                          ('hook', start),
+                          ('stream', dict(method='turn/completed', params=dict(
+                              threadId='existing', turn=dict(id='new', status='completed'))))]
+            else:
+                events = [('hook', start),
+                          ('stream', dict(type='system', subtype='compact_boundary', session_id='existing')),
+                          ('stream', dict(type='result', is_error=False, session_id='existing', result=''))]
+            c._wire = Mock(side_effect=events)
+            self.assertEqual(c.read_event(), (None, start))
+            self.assertTrue(c.confirm_control('compact'))
+            self.assertEqual(c._wire.call_count, len(events))
+            self.assertIsNone(c.control_event)
+
+    def test_compact_reject_stale_or_incomplete_evidence(self):
+        from extras.bekci import clients
+        from unittest.mock import Mock
+        for name, packet in (
+            ('claude', dict(type='system', subtype='compact_boundary')),
+            ('codex', dict(method='thread/compacted', params=dict(threadId='existing', turnId='old'))),
+            ('codex', dict(method='turn/completed', params=dict(
+                threadId='existing', turn=dict(id='old', status='completed'))))):
+            c = clients.Native(name, 'local')
+            c.identity, c.confirmed, c._send = 'existing', True, Mock()
+            c.control('compact')
+            with self.assertRaises(PermissionError):
+                c._stream(packet)
+
+    def test_invalid_candidate_gets_error_without_publication(self):
+        c = SyntheticClient('codex')
+        bad = ['{', '{}', 'a' * 8193, '{"text":"a","text":"b"}', '', '\ud800']
+
+        def event(seq):
+            if not c.stage:
+                c.stage += 1
+                return 'tool', dict(name='submit_candidate', arguments={'candidate': bad[seq-1]})
+            self.assertEqual(c.received, dict(status='error', reason='invalid_request',
+                                              notify=False, target_kind='none'))
+            return 'final', '56'
+
+        c.next_event = event
+        rows = runner.drive(c.harness, 'bridge', c, [('message', runner._MESSAGE)] * len(bad))
+        for row in rows:
+            self.assertEqual(row[:3], ('error', False, 0))
+            self.assertEqual(row[4:6], (False, 0))
+            self.assertTrue(row[6])
+
+    def test_codex_actual_control_schema(self):
+        from extras.bekci import clients
+        script = """
+import json, subprocess
+from pathlib import Path
+d = Path('/tmp/schema')
+subprocess.run(['/codex','app-server','generate-json-schema','--experimental','--out',str(d)],
+               stdout=subprocess.DEVNULL,check=True)
+def schema(name):
+    return json.loads((d / 'v2' / (name + '.json')).read_text())
+assert 'threadId' in schema('ThreadCompactStartParams')['required']
+assert 'threadId' in schema('ThreadResumeParams')['required']
+assert 'ephemeral' in schema('ThreadStartParams')['properties']
+assert {'threadId','turnId'} <= set(schema('ContextCompactedNotification')['required'])
+assert 'contextCompaction' in json.dumps(schema('ItemCompletedNotification'))
+"""
+        with TemporaryDirectory(dir='/tmp') as temp:
+            root = Path(temp)
+            (root / 'ports').mkdir()
+            (root / 'A').mkdir()
+            c = clients.Native('codex', 'bridge')
+            cmd = c._command(root, root / 'A', runner.INSTRUCTION)
+            env = inherited_env(PATH='/usr/bin:/bin')
+            result = subprocess.run(cmd[:cmd.index('--')+1] + ['/usr/bin/python3','-I','-B','-c',script],
+                                    stdin=subprocess.DEVNULL, env={'PATH': env['PATH']},
+                                    capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0)
+
+    def test_codex_untrusted_settings_rejected(self):
+        from extras.bekci import clients
+        server = dict(enabled=True, command='/usr/bin/python3',
+                      args=['-I', '-B', '/portal.py', 'mcp', '/ports/tools'],
+                      enabled_tools=[x['name'] for x in runner.portal.TOOLS],
+                      tools={x['name']: {'approval_mode': 'approve'} for x in runner.portal.TOOLS})
+        for cfg in (dict(features={'shell_tool': True}), dict(approval_policy='never'),
+                    dict(mcp_servers={'bekci': dict(server, enabled_tools=['other'])})):
+            client = clients.Native('codex', 'bridge')
+            client.method, client.rpc = 'config/read', 1
+            features = dict.fromkeys(('shell_tool', 'unified_exec', 'code_mode', 'apps',
+                                      'plugins', 'multi_agent_v2'), False)
+            config = dict(approval_policy='on-request', mcp_servers={'bekci': server}, features=features)
+            config.update(cfg)
+            with self.assertRaises(PermissionError):
+                client._stream(dict(id=1, result={'config': config}))
+
+    def test_oversize_mcp_candidate_local_error(self):
+        from extras.bekci import portal
+        env = inherited_env(PATH='/usr/bin:/bin')
+        requests = [dict(id=1, method='initialize', params={'protocolVersion': '1'}),
+                    dict(method='notifications/initialized'),
+                    dict(id=2, method='tools/call', params={
+                        'name': 'submit_candidate', 'arguments': {'candidate': 'a' * 40000}})]
+        result = subprocess.run([sys.executable, '-I', '-B', portal.__file__, 'mcp', '/absent'],
+                                input=b''.join(json.dumps(x).encode()+b'\n' for x in requests),
+                                env={'PATH': env['PATH']}, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0)
+        reply = json.loads(result.stdout.splitlines()[-1])
+        self.assertEqual(json.loads(reply['result']['content'][0]['text']), dict(
+            status='error', reason='invalid_request', notify=False, target_kind='none'))

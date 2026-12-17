@@ -49,17 +49,22 @@ def tool(params):
             if props[k]['type'] == 'boolean':
                 if type(v) is not bool:
                     raise ValueError
-            elif type(v) is not str or not 0 < len(v) <= 8192:
+            elif type(v) is not str or (k != 'candidate' and not 0 < len(v) <= 8192):
                 raise ValueError
         return item['name'], args
     raise ValueError
+
+
+def candidate_error(args):
+    if len(args.get('candidate', '')) > 8192:
+        return dict(status='error', reason='invalid_request', notify=False, target_kind='none')
 
 
 def relay(path, payload):
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel:
         channel.settimeout(80)
         channel.connect(path)
-        data = json.dumps(payload, ensure_ascii=False).encode()
+        data = json.dumps(payload, ensure_ascii=False).encode('utf-8', 'backslashreplace')
         if len(data) > 32768 or channel.send(data) != len(data):
             raise ValueError
         return read(channel.recv(32768))
@@ -83,8 +88,8 @@ def mcp(path):
             result = dict(tools=TOOLS)
         elif method == 'tools/call' and ready:
             params = packet['params']
-            tool(params)
-            reply = relay(path, params)
+            _, args = tool(params)
+            reply = candidate_error(args) or relay(path, params)
             result = dict(content=[dict(type='text', text=json.dumps(reply))])
         elif method != 'ping':
             raise ValueError
