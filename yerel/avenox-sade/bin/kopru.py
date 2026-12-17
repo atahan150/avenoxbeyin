@@ -3,7 +3,7 @@ import json, os, subprocess, sys
 from pathlib import Path
 BIN=Path(__file__).resolve().parent
 sys.path.insert(0,str(BIN))
-import baglam
+import baglam, kes
 from istemci import D
 from extras.bekci.portal import read,schema
 TOOLS=[
@@ -11,6 +11,8 @@ TOOLS=[
     schema('oner',{'text':'string','rationale':'string'},'Kısa öneri ve gerekçeyi bağımsız Opus bekçisine sun.'),
     schema('durdur',{},'Bu oturumda hafıza kaydını durdur.')]
 TOOLS[0]['annotations']={'readOnlyHint':True}
+
+class Donuk(Exception):pass
 
 def call(params):
     name=params['name']
@@ -41,6 +43,7 @@ def call(params):
     cmd=[sys.executable,'-IB',str(BIN/'hafiza'),name]
     if name=='ara':cmd.append(args['konu'])
     p=subprocess.run(cmd,input=json.dumps(args,ensure_ascii=False),text=True,capture_output=True,env=env,timeout=165)
+    if p.returncode==2 and p.stdout.strip()==kes.DONDURMA_METNI:raise Donuk(kes.DONDURMA_METNI)
     if p.returncode:raise ValueError
     return p.stdout.strip()
 
@@ -63,6 +66,9 @@ def main():
             try:
                 text=call(packet['params'])
                 failed=False
+            except Donuk:
+                text=kes.DONDURMA_METNI
+                failed=True
             except Exception:
                 text='Hafıza işlemi doğrulanamadı. Başarılı sayma, kullanıcıya bildir.'
                 failed=True

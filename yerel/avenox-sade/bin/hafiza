@@ -4,6 +4,7 @@ import sys, os, json, fcntl, time
 from pathlib import Path
 from datetime import datetime
 sys.path.insert(0,str(Path(__file__).resolve().parent))
+import kes
 from yonet import manage,notes,project_key,require,Sensitive,safe
 
 ROOT=Path.home()/'Genel/ikinci-beyin/bekci'
@@ -40,6 +41,7 @@ def run(root,args):
         baglam.stop()
         print('Bu oturum için kayıt kapalı.')
     elif cmd=='oner':
+        if kes.donuk(root):print(kes.DONDURMA_METNI);return 2
         import baglam
         sid,human=baglam.get()
         require(bool(sid) and bool(human))
