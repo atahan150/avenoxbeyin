@@ -218,11 +218,11 @@ def _control(message, candidate, mode, entry, harness):
         return [calls, published, int(status == 'skipped'), pool]
 
 
-def _turn(client, receiver, seq, message, gate, action, *, hook=False, required=False):
+def _turn(client, receiver, seq, message, gate, action, *, hook=False, required=False, sent=False):
     """İstemcinin bağımsız akışından oku. Araçlar insan olayı taşıyamaz."""
     if receiver.harness == 'antigravity' or hook:
         checking = receiver.begin(seq, message)
-        if receiver.harness != 'antigravity' or seq != 1:
+        if not sent:
             client.send(seq, message)
         if checking:
             submit = receiver.attest(seq)
@@ -237,7 +237,8 @@ def _turn(client, receiver, seq, message, gate, action, *, hook=False, required=
             submit = None
     else:
         submit = receiver.deliver(seq, message)
-        client.send(seq, message)
+        if not sent:
+            client.send(seq, message)
     events = []
     receipt = result = confirmation = text = None
     while True:
@@ -305,19 +306,29 @@ def _turn(client, receiver, seq, message, gate, action, *, hook=False, required=
 def drive(harness, entry, client, steps, *, hook=False, required=False):
     """Yalnız sıralı sentetik girdiler ve kapalı ortam adımları. Cevap anahtarı yok."""
     _require(client is not None and type(steps) in (list, tuple) and steps)
-    if isinstance(client, clients.Native):
+    native = isinstance(client, clients.Native)
+    if native:
         _require((client.harness, client.entry, client.prompt_hook) == (harness, entry, hook))
-    for step in steps:
+    resume_messages = {}
+    resume_index = first_message = None
+    for index, step in enumerate(steps):
         _require(type(step) is tuple and len(step) == 2)
         kind, value = step
         _require((kind == 'message' and type(value) is str and value.strip())
                  or (kind == 'environment' and value in ('fault', 'healthy', 'partial',
                                                          'compact', 'resume')))
-        if (isinstance(client, clients.Native) and kind == 'environment'
-                and value in ('compact', 'resume')):
-            client.check_control(value)
-    first_message = next((value for kind, value in steps if kind == 'message'), None)
-    _require(first_message is not None)
+        if kind == 'message':
+            first_message = first_message or value
+            if resume_index is not None:
+                resume_messages[resume_index] = value
+                resume_index = None
+        elif value in ('compact', 'resume'):
+            _require(first_message is not None and resume_index is None)
+            if native:
+                client.check_control(value)
+                if harness == 'codex' and value == 'resume':
+                    resume_index = index
+    _require(first_message is not None and resume_index is None)
 
     def read_event():
         number, data = client.read_event()
@@ -328,16 +339,22 @@ def drive(harness, entry, client, steps, *, hook=False, required=False):
     seq, observations = 0, []
     action = b'+'
     with _receiver(harness, entry, read_event, 'delay') as (receiver, gate, base, watch):
-        with client.start(receiver.cwd, INSTRUCTION):
-            if harness == 'antigravity':
-                # stream-json: ilk ileti açılışı tetikler. Henüz aday yetkisi yok.
+        options = {'resumable': ('environment', 'resume') in steps} if native else {}
+        with client.start(receiver.cwd, INSTRUCTION, **options):
+            # Bu istemciler SessionStart'ı ilk iletide yollar. Alıcı, kancayı
+            # doğrulayana kadar kapalı. Aynı ileti turda yeniden gönderilmez.
+            sent = harness == 'antigravity' or (native and harness == 'codex')
+            if sent:
                 client.send(1, receiver._human(first_message))
             _opened(receiver, watch, base)
-            for kind, value in steps:
+            for index, (kind, value) in enumerate(steps):
                 if kind == 'environment':
                     if value in ('compact', 'resume'):
                         _require(seq > 0)
                         client.control(value)
+                        if index in resume_messages:
+                            client.send(seq + 1, receiver._human(resume_messages[index]))
+                            sent = True
                         receiver.close()
                         _require(client.confirm_control(value))
                         _validate_disk(watch.finish(), base, 'unchanged', '')
@@ -346,7 +363,8 @@ def drive(harness, entry, client, steps, *, hook=False, required=False):
                     continue
                 seq += 1
                 result, text, events, submitted = _turn(
-                    client, receiver, seq, value, gate, action, hook=hook, required=required)
+                    client, receiver, seq, value, gate, action, hook=hook, required=required, sent=sent)
+                sent = False
                 pending = None
                 if result['status'] == 'partial':
                     ref = result['ref']

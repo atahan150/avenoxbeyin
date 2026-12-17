@@ -67,7 +67,8 @@ def _check_peer(channel, proc, role, path):
 
 
 def _launch(command):
-    return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    fds = (int(command[command.index('--bind-fd') + 1]),) if '--bind-fd' in command else ()
+    return subprocess.Popen(command, pass_fds=fds, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, bufsize=0, cwd='/', env={})
 
 
@@ -99,6 +100,8 @@ class Native:
         self.hook_name = secrets.token_hex(20)
         self.confirmed = False
         self.replied = 0
+        self.profile = None
+        self.resumable = False
 
     def _profile(self, root, cwd, instruction):
         name = self.harness
@@ -124,11 +127,13 @@ class Native:
             add('/mcp.json', {'mcpServers': {'bekci': mcp}})
             args = ['/claude', '-p', '--model', self.model, '--effort', 'medium',
                     '--input-format', 'stream-json', '--output-format', 'stream-json',
-                    '--verbose', '--include-hook-events', '--no-session-persistence',
+                    '--verbose', '--include-hook-events',
                     '--tools', '', '--allowedTools', ','.join('mcp__bekci__' + t for t in names),
                     '--permission-mode', 'dontAsk',
                     '--strict-mcp-config', '--mcp-config', '/mcp.json',
                     '--append-system-prompt', instruction]
+            if not self.resumable:
+                args.append('--no-session-persistence')
         elif name == 'codex':
             add(location + '/hooks.json', dict(hooks=hooks))
             config = reviewer._CONFIG.replace('hooks = false', 'hooks = true')
@@ -141,7 +146,14 @@ class Native:
             add(home + '/config.toml', config)
             args = ['/codex', 'app-server', '--stdio', '--strict-config']
         else:
-            # Bu istemciyle yalnız yalıtılmış yardım sınaması yapılabilir.
+            _check(not self.prompt_hook)
+            hooks['PreInvocation'] = [{'hooks': [handler]}]
+            add(location + '/hooks.json', {'bekci': hooks})
+            add(home + '/mcp_config.json', {'mcpServers': {'bekci': dict(mcp, enabledTools=names)}})
+            add(home + '/agents/bekci.md',
+                '---\nname: bekci\ndescription: Sentetik deney\nmainAgent: true\nsubagent: false\n'
+                'excludeDefaultComponents: true\ntools: []\ninheritMcp: true\n---\n# Deney\n' + instruction)
+            # Doğrulanamayan profilden konuşma başlatan bir komut üretme.
             args = ['/agy', '--help']
         return files, args
 
@@ -163,16 +175,40 @@ class Native:
                '--ro-bind', str(cwd), str(cwd), '--chdir', str(cwd),
                '--ro-bind', str(root / 'ports'), '/ports',
                '--ro-bind', str(Path(portal.__file__).resolve()), '/portal.py']
+        if self.resumable:
+            target = {'claude': '/empty/.claude/projects', 'codex': '/empty/.codex/sessions'}[self.harness]
+            cmd += ['--bind-fd', str(self.profile_fd), target]
         for source, dest in files.items():
             cmd += ['--ro-bind', str(source), dest]
         return cmd + ['--remount-ro', '/', '--', *args]
 
+    @staticmethod
+    def _verify_agent(command):
+        # Kurulu ayrıştırıcıya aynı salt okunur tanımları göster. Liste bir araç
+        # envanteri değildir, tek başına gerçek konuşma açma izni vermez.
+        prefix = command[:command.index('--') + 2]
+        for args, expected in ((['agent'], [b'bekci']),
+                               (['mcp', 'list'], b'NAME TYPE STATUS COMMAND/URL bekci stdio enabled '
+                                b'/usr/bin/python3 -I -B /portal.py mcp /ports/tools'.split())):
+            result = subprocess.run(prefix + args, stdin=subprocess.DEVNULL,
+                                    capture_output=True, cwd='/', env={}, timeout=10)
+            _check(result.returncode == 0 and not result.stderr and result.stdout.split() == expected)
+
+    def _temporary_profile(self, stack):
+        # Yalnız konuşma alt dizini yeniden bağlanır. Başlangıç ayarları ve
+        # kimlik bilgileri için her süreçte yine boş bir ev kullanılır.
+        _check(any(line.split()[4] == '/dev/shm' and ' - tmpfs ' in line
+                   for line in Path('/proc/self/mountinfo').read_text().splitlines()))
+        self.profile = Path(stack.enter_context(TemporaryDirectory(dir='/dev/shm', prefix='bekci-run-')))
+        self.profile_fd = os.open(self.profile, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, self.profile_fd)
+
     @contextmanager
-    def connect(self, cwd, instruction):
+    def connect(self, cwd, instruction, *, resumable=False):
         _check(not hasattr(self, 'proc') and cwd.is_absolute())
-        # agy --help, yerleşik komut ve dosya araçlarını kapatma garantisi vermiyor.
-        # Aynı istemciden çağrılan bir komut özgün kancayla karışabilir.
-        _check(self.harness != 'antigravity')
+        if resumable:
+            self.check_control('resume')
+        self.resumable = resumable
         self.cwd = cwd
         with ExitStack() as stack:
             root = Path(stack.enter_context(TemporaryDirectory(dir='/tmp', prefix='bekci-client-')))
@@ -182,26 +218,33 @@ class Native:
             # Adın gizliliğine güvenilmez. Her bağlantıda göndereni doğrula.
             (root / 'ports').chmod(0o100)
             stack.callback((root / 'ports').chmod, 0o700)
-            command = self._command(root, cwd, instruction)
+            if resumable:
+                self._temporary_profile(stack)
+            command = self.command = self._command(root, cwd, instruction)
+            if self.harness == 'antigravity':
+                self._verify_agent(command)
+                # Özel ajanı tanıması etkin araçları doğrulamaz. Kurulu ACP
+                # istemcisi oturum açmadan bu bilgiyi vermiyor.
+                raise PermissionError('agent_tools_unverified')
             if self.harness == 'codex':
                 # İlk süreç yalnız bizim ürettiğimiz geçici kancaların özetini alır.
                 config = Path(command[command.index('/empty/.codex/config.toml') - 1])
                 self.proc = _launch(command)
                 try:
-                    expected = self._hooks(verify=False)
+                    self.expected = self._hooks(verify=False)
                 finally:
                     _stop(self.proc)
                 self.buffer = b''
                 with config.open('a', encoding='utf-8') as out:
-                    for key, digest in expected:
+                    for key, digest in self.expected:
                         out.write('\n[hooks.state.' + json.dumps(key) + ']\ntrusted_hash = '
                                   + json.dumps(digest) + '\n')
             self.proc = _launch(command)
-            stack.callback(_stop, self.proc)
+            stack.callback(lambda: _stop(self.proc))
             self.deadline = monotonic() + 30
             try:
                 if self.harness == 'codex':
-                    _check(self._hooks(verify=True) == expected)
+                    _check(self._hooks(verify=True) == self.expected)
                     self.hooks_verified = True
                 yield
             finally:
@@ -230,10 +273,10 @@ class Native:
         return sorted((h['key'], h['currentHash']) for h in hooks)
 
     @contextmanager
-    def start(self, cwd, instruction):
-        with self.connect(cwd, instruction):
+    def start(self, cwd, instruction, *, resumable=False):
+        with self.connect(cwd, instruction, resumable=resumable):
             if self.harness == 'codex':
-                self._rpc('thread/start', dict(cwd=str(cwd), model=self.model, ephemeral=True,
+                self._rpc('thread/start', dict(cwd=str(cwd), model=self.model, ephemeral=not resumable,
                           developerInstructions=instruction, allowProviderModelFallback=False,
                           config={'model_reasoning_effort': 'medium'}))
             yield
@@ -254,10 +297,14 @@ class Native:
 
     def send(self, seq, message):
         first = self.harness == 'antigravity' and seq == 1 and self.identity is None
-        _check(seq == self.sequence + 1 and (first or self.identity)
-               and not self.pending and not self.control_event)
         if self.harness == 'codex':
             self._wait_rpc()
+        continuing = (self.control_event == 'resume' and self.harness == 'codex'
+                      and not self.control_sent)
+        _check(seq == self.sequence + 1 and (first or self.identity)
+               and not self.pending and (not self.control_event or continuing))
+        if continuing:
+            self.control_sent = True
         self.sequence, self.deadline, self.turn = seq, monotonic() + 150, None
         self.answer = None
         if self.harness == 'codex':
@@ -314,6 +361,8 @@ class Native:
             _check(identity == self.identity)
             if self.control_event:
                 _check(name == 'SessionStart' and data.get('source') == self.control_event)
+                if self.control_event == 'resume':
+                    _check(data.get('cwd') == str(self.cwd) and not self.control_seen)
                 self.control_seen = True
             seq = self.sequence if name in ('UserPromptSubmit', 'PreInvocation') else None
             self.reply({'ok': True})
@@ -331,6 +380,15 @@ class Native:
             if data.get('type') == 'rate_limit_event' and data['rate_limit_info']['status'] == 'rejected':
                 raise QuotaExceeded
             _check(data.get('session_id', self.identity) == self.identity or self.identity is None)
+            if self.control_event == 'resume' and data.get('hook_event') == 'SessionStart':
+                _check(data['type'] == 'system' and data.get('session_id') == self.identity)
+                if data['subtype'] == 'hook_started':
+                    _check(data.get('hook_id') and self.resume_hook is None)
+                    self.resume_hook = data['hook_id']
+                elif data['subtype'] == 'hook_response':
+                    _check(self.control_seen and self.resume_hook and data.get('hook_id') == self.resume_hook
+                           and data.get('exit_code') == 0 and data.get('outcome') == 'success')
+                    self.control_done = True
             if data.get('subtype') == 'init':
                 _check(data['model'].split('[')[0] == self.model)
                 self._init(data['session_id'])
@@ -383,18 +441,30 @@ class Native:
                 self.tool_approvals = names
             if self.method == 'hooks/list':
                 self.hook_list = result['data']
-            if self.method == 'thread/start':
+            if self.method in ('thread/start', 'thread/resume'):
                 _check(result['model'] == self.model and result['reasoningEffort'] == 'medium'
                        and result['cwd'] == str(self.cwd))
-                identity = result['thread']['id']
-                _check(self.identity in (None, identity))
+                thread = result['thread']
+                identity = thread['id']
+                _check(thread['ephemeral'] is (not self.resumable) and thread['cwd'] == str(self.cwd))
+                if self.method == 'thread/resume':
+                    _check(self.control_event == 'resume' and identity == self.identity
+                           and thread['path'] == self.thread_path and self.thread_path)
+                    if self.previous_turn:
+                        last = thread['turns'][-1] if thread['turns'] else {}
+                        _check(last.get('id') == self.previous_turn and last.get('status') == 'completed')
+                    self.control_done = True
+                elif self.resumable:
+                    self.thread_path = thread['path']
+                    _check(self.thread_path and Path(self.thread_path).is_relative_to('/empty/.codex/sessions')
+                           and '..' not in Path(self.thread_path).parts)
                 self._init(identity)
             if self.method == 'turn/start':
                 self.turn = result['turn']['id']
             return
         if 'threadId' in params:
             _check(self.identity in (None, params['threadId']))
-        if self.control_event and method == 'turn/started':
+        if self.control_event == 'compact' and method == 'turn/started':
             _check(params.get('threadId') == self.identity and not self.turn
                    and params['turn']['id'] and params['turn']['id'] != self.previous_turn)
             self.turn = params['turn']['id']
@@ -403,7 +473,7 @@ class Native:
             _check(self.control_event == 'compact' and params.get('threadId') == self.identity
                    and self.turn and params['turnId'] == self.turn)
             self.compacted = True
-        if self.control_event and method == 'turn/completed':
+        if self.control_event == 'compact' and method == 'turn/completed':
             _check(self.compacted and self.control_seen and self.turn
                    and params.get('threadId') == self.identity
                    and params['turn']['id'] == self.turn and params['turn']['status'] == 'completed')
@@ -436,27 +506,50 @@ class Native:
                 return 'final', answer
 
     def check_control(self, action):
-        # Claude kaydetmiyor, Codex geçici, agy kaynak bilgisi vermiyor.
-        # Çalışan konuşmaya yeniden bağlanmak, oturumu geri yükleme kanıtı değil.
-        _check(action == 'compact' and self.harness in ('claude', 'codex'))
+        _check(action in ('compact', 'resume') and self.harness in ('claude', 'codex'))
 
     def control(self, action):
         self.check_control(action)
         _check(self.identity and self.confirmed and not self.control_event
                and self.pending is None and self.rpc == self.replied)
+        if action == 'resume':
+            _check(self.resumable and self.profile is not None)
         self.control_event, self.deadline = action, monotonic() + 60
         self.control_seen = self.compacted = self.control_done = False
         self.previous_turn, self.turn = self.turn, None
-        if self.harness == 'codex':
+        if action == 'resume':
+            self._restart()
+        elif self.harness == 'codex':
             self._rpc('thread/compact/start', dict(threadId=self.identity))
         else:
             self._send({'type': 'user', 'message': {'role': 'user', 'content': '/compact'}})
 
+    def _restart(self):
+        old = self.proc
+        _stop(old)
+        _check(old.poll() is not None and os.path.samestat(self.profile.lstat(), os.fstat(self.profile_fd)))
+        self.buffer, self.confirmed, self.control_sent = b'', False, False
+        command = self.command.copy()
+        if self.harness == 'claude':
+            self.resume_hook = None
+            command += ['--resume', self.identity]
+        self.proc = _launch(command)
+        _check(self.proc.pid != old.pid)
+        if self.harness == 'codex':
+            _check(self._hooks(verify=True) == self.expected)
+            self._rpc('thread/resume', dict(threadId=self.identity))
+        self.deadline = monotonic() + 60
+
     def confirm_control(self, action):
-        _check(action == self.control_event == 'compact' and self.control_seen)
+        _check(action in ('compact', 'resume') and action == self.control_event and self.control_seen)
         while not self.control_done or self.rpc != self.replied:
             source, data = self._wire()
             _check(source == 'stream' and self._stream(data) is None)
-        _check(self.compacted)
+        if action == 'compact':
+            _check(self.compacted)
+        elif self.harness == 'codex':
+            _check(self.confirmed and self.control_sent and self.turn and self.turn != self.previous_turn)
+        # Claude ilk kullanıcı iletisinde modeli ayrıca doğrulamalı. Kanca
+        # sonucu tek başına yeni sürecin modelini onaylamaz.
         self.control_event = None
         return True

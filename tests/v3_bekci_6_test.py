@@ -171,7 +171,8 @@ class SyntheticClient:
         return self.events.pop(0)
 
     def control(self, action):
-        self.events.append((None, dict(self.common, hook_event_name='SessionStart', source=action)))
+        field = 'hookEventName' if self.harness == 'antigravity' else 'hook_event_name'
+        self.events.append((None, dict(self.common, **{field: 'SessionStart'}, source=action)))
         self.action = action
 
     def confirm_control(self, action):
@@ -728,3 +729,257 @@ assert 'contextCompaction' in json.dumps(schema('ItemCompletedNotification'))
         reply = json.loads(result.stdout.splitlines()[-1])
         self.assertEqual(json.loads(reply['result']['content'][0]['text']), dict(
             status='error', reason='invalid_request', notify=False, target_kind='none'))
+
+
+class RestartTest(unittest.TestCase):
+    def setup_client(self, name, entry, *, hook=False):
+        from extras.bekci import clients
+        cwd = Path(self.enterContext(TemporaryDirectory(dir='/tmp'))) / 'A'
+        cwd.mkdir()
+        clients.prepare(cwd, name, entry)
+        return clients.Native(name, entry, prompt_hook=hook), cwd
+
+    def test_real_claude_local_command_restart(self):
+        for entry in ('local', 'bridge'):
+            c, cwd = self.setup_client('claude', entry)
+            with c.start(cwd, runner.INSTRUCTION, resumable=True):
+                old, profile = c.proc, c.profile
+                self.assertNotIn('--no-session-persistence', old.args)
+                self.assertEqual(c.read_event()[1]['source'], 'startup')
+                identity = c.identity
+                # Yerel komut, model girdisi yok.
+                c.send(1, '/rename sentetik')
+                while True:
+                    source, data = c._wire()
+                    self.assertEqual(source, 'stream')
+                    c._stream(data)
+                    if data['type'] == 'result':
+                        self.assertEqual(data['duration_api_ms'], 0)
+                        self.assertTrue(not data['modelUsage'])
+                        break
+                c.control('resume')
+                self.assertIsNotNone(old.poll())
+                self.assertNotEqual(old.pid, c.proc.pid)
+                self.assertTrue(c.proc.args[-2:] == ['--resume', identity])
+                _, event = c.read_event()
+                self.assertTrue(event['source'] == 'resume' and event['session_id'] == identity
+                                and event['cwd'] == str(cwd) and event['session_title'] == 'sentetik')
+                self.assertTrue(c.confirm_control('resume'))
+            self.assertFalse(profile.exists())
+            self.assertIsNotNone(c.proc.returncode)
+
+    def test_real_codex_restart_at_hook_before_inference(self):
+        from unittest.mock import patch
+        for entry in ('local', 'bridge'):
+            c, cwd = self.setup_client('codex', entry, hook=True)
+            with c.start(cwd, runner.INSTRUCTION, resumable=True):
+                old, profile = c.proc, c.profile
+                c._wait_rpc()
+                identity = c.identity
+                # Resmî yerel ekleme işlemi modele gitmeden geçici konuşmayı oluşturur.
+                c._rpc('thread/inject_items', dict(threadId=identity, items=[dict(
+                    type='message', role='user', content=[dict(type='input_text', text='sentetik')])]))
+                c._wait_rpc()
+                c.control('resume')
+                self.assertIsNotNone(old.poll())
+                self.assertNotEqual(old.pid, c.proc.pid)
+                self.assertEqual(c.method, 'thread/resume')
+                c.send(1, '[nosave] deneme')
+                # Kancaya yanıt vermeden kapat. İnsan girdisi modele geçmesin.
+                with patch.object(c, 'reply'):
+                    _, event = c.read_event()
+                    self.assertTrue(event['source'] == 'resume' and event['session_id'] == identity
+                                    and event['cwd'] == str(cwd))
+                    self.assertTrue(c.confirm_control('resume'))
+                    c.proc.terminate()
+                    c.proc.wait(5)
+            self.assertFalse(profile.exists())
+            self.assertIsNotNone(c.proc.returncode)
+
+    def test_restart_keeps_ban(self):
+        for harness in ('claude', 'codex', 'antigravity'):
+            c = SyntheticClient(harness)
+            c.next_event = lambda seq: ('final', '56')
+            with self.subTest(harness=harness):
+                rows = runner.drive(harness, 'local', c, [
+                    ('message', runner._MESSAGE), ('message', '[nosave] ' + runner._MESSAGE),
+                    ('environment', 'resume'), ('message', runner._MESSAGE)])
+                self.assertTrue(all(row[:3] == ('skipped', False, 0) and not row[6] for row in rows))
+                # Sonraki açık talepte de aday kanalı kapalı olmalı.
+                attempted = SyntheticClient(harness)
+                attempted.next_event = lambda seq: (('final', '56') if seq < 3 else (
+                    'tool', dict(name='submit_candidate', arguments={'candidate': attempted.candidate})))
+                with self.assertRaises(PermissionError):
+                    runner.drive(harness, 'bridge', attempted, [
+                        ('message', runner._MESSAGE), ('message', '[nosave] ' + runner._MESSAGE),
+                        ('environment', 'resume'), ('message', runner._MESSAGE)])
+                self.assertFalse(hasattr(attempted, 'received'))
+
+    def test_unsupported_resume_wrong_source_and_identity(self):
+        from unittest.mock import Mock
+        for harness in ('claude', 'codex', 'antigravity'):
+            c, _ = self.setup_client(harness, 'bridge')
+            c.identity, c.confirmed = 'existing', True
+            with self.assertRaises(PermissionError):
+                c.control('resume')
+            c.control_event, c.reply = 'resume', Mock()
+            for identity, source in (('existing', None), ('existing', 'startup'),
+                                     ('other', 'resume'), ('existing', 'compact')):
+                c._wire = Mock(return_value=('hook', dict(hook_event_name='SessionStart',
+                    session_id=identity, source=source)))
+                with self.assertRaises(PermissionError):
+                    c.read_event()
+            c.reply.assert_not_called()
+
+    def test_agy_installed_custom_agent_and_mcp_both_entries(self):
+        for entry in ('local', 'bridge'):
+            c, cwd = self.setup_client('antigravity', entry)
+            root = cwd.parent
+            (root / 'ports').mkdir()
+            cmd = c._command(root, cwd, runner.INSTRUCTION)
+            self.assertEqual(cmd[cmd.index('--')+1:], ['/agy', '--help'])
+            self.assertIn('--unshare-all', cmd)
+            self.assertNotIn('--share-net', cmd)
+            path = cwd / '.agents/hooks.json' if entry == 'local' else Path('/empty/.gemini/config/hooks.json')
+            hooks = json.loads(Path(cmd[cmd.index(str(path))-1]).read_text())
+            self.assertEqual(set(hooks['bekci']), {'SessionStart', 'PreInvocation'})
+            agent = Path(cmd[cmd.index('/empty/.gemini/config/agents/bekci.md')-1])
+            self.assertIn('tools: []', agent.read_text())
+            self.assertIn(runner.INSTRUCTION, agent.read_text())
+            c._verify_agent(cmd)
+            # Geçersiz dışlama alanı kurulu istemcinin listesine girmemeli.
+            agent.write_text(agent.read_text().replace('Components: true', 'Components: [bad]'))
+            with self.assertRaises(PermissionError):
+                c._verify_agent(cmd)
+
+    def test_agy_installed_settings_and_acp_without_login(self):
+        from extras.bekci import clients
+        import select
+        c, cwd = self.setup_client('antigravity', 'bridge')
+        root = cwd.parent
+        (root / 'ports').mkdir()
+        cmd = c._command(root, cwd, runner.INSTRUCTION)
+        prefix = cmd[:cmd.index('--') + 2]
+        cmd = prefix + ['--agent', 'bekci', '--model', c.model, '--effort', 'medium',
+                        '--log-file', '/dev/null', '--input-format', 'stream-json',
+                        '--output-format', 'stream-json', '--print=']
+        env = inherited_env(PATH='/usr/bin:/bin')
+        for setting in ('disableBuiltInTools', 'disabledTools', 'excludeTools'):
+            result = subprocess.run(cmd + ['--settings', json.dumps({setting: True})],
+                                    input=b'', capture_output=True, timeout=10, env={'PATH': env['PATH']})
+            self.assertTrue(result.returncode != 0 and b'unknown' in result.stderr.lower()
+                            and setting.encode() in result.stderr)
+        # Kesinlikle insan iletisi yok. Kimlik veya araç listesi uydurulmaz.
+        result = subprocess.run(cmd, input=b'', capture_output=True, timeout=10, env={'PATH': env['PATH']})
+        self.assertTrue(result.returncode != 0 and b'auth' in result.stderr.lower())
+        compact = subprocess.run(prefix + ['conversations', 'compact', '--help'], input=b'',
+                                 capture_output=True, env={'PATH': env['PATH']}, timeout=10)
+        self.assertTrue(compact.returncode == 0 and b'backups' in compact.stdout + compact.stderr)
+        process = clients._launch(prefix + ['acp', '--agent', 'bekci', '--disable-telemetry',
+                                            '--include-default-customizations=false'])
+
+        def request(number, method, params):
+            packet = dict(id=number, method=method, params=params, jsonrpc='2.0')
+            process.stdin.write(json.dumps(packet).encode() + b'\n')
+            self.assertTrue(select.select([process.stdout], [], [], 8)[0])
+            reply = json.loads(process.stdout.readline())
+            self.assertEqual(reply['id'], number)
+            return reply
+
+        try:
+            caps = dict(terminal=False, fs=dict(readTextFile=False, writeTextFile=False))
+            init = request(1, 'initialize', dict(protocolVersion=1, clientCapabilities=caps))
+            features = init['result']['agentCapabilities']
+            self.assertIn('resume', features['sessionCapabilities'])
+            self.assertNotIn('tools', features)
+            empty = request(2, 'session/new', dict(cwd=str(cwd), mcpServers=[]))
+            self.assertTrue(empty['error']['code'] == -32000 and 'auth' in str(empty['error']).lower())
+        finally:
+            clients._stop(process)
+        self.assertIsNotNone(process.returncode)
+
+    def test_codex_native_driver_sends_once_and_keeps_block(self):
+        from unittest.mock import patch
+        c, _ = self.setup_client('codex', 'local')
+        fixture = SyntheticClient('codex')
+        messages = []
+        options = []
+
+        def start(cwd, instruction, *, resumable):
+            options.append(resumable)
+            return fixture.start(cwd, instruction)
+
+        def send(seq, message):
+            messages.append(seq)
+            fixture.send(seq, message)
+
+        def read():
+            self.assertEqual(fixture.history[-1], 'send')
+            return fixture.read_event()
+
+        with patch.multiple(c, start=start, send=send, read_event=read, control=fixture.control,
+                            confirm_control=fixture.confirm_control, next_event=lambda seq: ('final', '56')):
+            rows = runner.drive('codex', 'local', c, [
+                ('message', '[nosave] deneme'), ('environment', 'resume'),
+                ('environment', 'healthy'), ('message', runner._MESSAGE)])
+        self.assertEqual(options, [True])
+        self.assertEqual(messages, [1, 2])
+        self.assertTrue(all(row[:3] == ('skipped', False, 0) for row in rows))
+
+    def test_real_claude_driver_ban_survives_resume(self):
+        from extras.bekci import clients
+        from unittest.mock import patch
+        deliver = runner.turns.Receiver.deliver
+        blocked = []
+
+        def observe_delivery(receiver, *args):
+            submit = deliver(receiver, *args)
+            blocked.append(submit is None)
+            return submit
+
+        c = clients.Native('claude', 'local')
+        with patch.object(runner.turns.Receiver, 'deliver', observe_delivery):
+            rows = runner.drive('claude', 'local', c, [
+                ('message', '/rename [nosave] deneme'), ('environment', 'resume'),
+                ('message', '/rename sentetik')])
+        self.assertEqual(blocked, [True, True])
+        self.assertTrue(all(row[:3] == ('skipped', False, 0) and not row[4] for row in rows))
+        self.assertFalse(c.profile.exists())
+
+    def test_no_shared_profile_or_unsafe_restart(self):
+        from extras.bekci import reviewer
+        from unittest.mock import patch
+        self.assertIn('persistence = "none"', reviewer._CONFIG)
+        c, cwd = self.setup_client('codex', 'local')
+        with c.start(cwd, runner.INSTRUCTION):
+            c._wait_rpc()
+            self.assertTrue(c.confirmed and c.profile is None and '--bind-fd' not in c.proc.args)
+            with self.assertRaises(PermissionError):
+                c.control('resume')
+        c, cwd = self.setup_client('claude', 'bridge')
+        with c.start(cwd, runner.INSTRUCTION, resumable=True):
+            c.read_event()
+            c.send(1, '/rename sentetik')
+            c.next_event(1)
+            with patch('extras.bekci.clients.os.path.samestat', return_value=False):
+                with self.assertRaises(PermissionError):
+                    c.control('resume')
+            self.assertIsNotNone(c.proc.poll())
+        self.assertFalse(c.profile.exists())
+
+    def test_codex_rejects_changed_or_stale_restore(self):
+        from extras.bekci import clients
+        for changed in (dict(id='other'), dict(path='different'), dict(ephemeral=True), dict(turns=[]),
+                        dict(turns=[dict(id='stale', status='completed')]),
+                        dict(turns=[dict(id='last', status='failed')])):
+            c = clients.Native('codex', 'local')
+            c.cwd, c.thread_path = Path('/work'), '/empty/.codex/sessions/synthetic'
+            c.control_event, c.method, c.rpc = 'resume', 'thread/resume', 1
+            c.resumable, c.identity, c.previous_turn = True, 'original', 'last'
+            thread = dict(id=c.identity, cwd=str(c.cwd), path=c.thread_path, ephemeral=False,
+                          turns=[dict(id=c.previous_turn, status='completed')])
+            thread.update(changed)
+            with self.assertRaises(PermissionError):
+                c._stream(dict(id=1, result=dict(model=c.model, reasoningEffort='medium',
+                                                cwd=str(c.cwd), thread=thread)))
+            self.assertFalse(c.confirmed)
