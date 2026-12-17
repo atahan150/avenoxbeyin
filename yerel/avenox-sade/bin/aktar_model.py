@@ -72,20 +72,20 @@ def _metin(cikti:str)->str:
     if sonuc is None:return cikti
     return sonuc.get('result') if isinstance(sonuc.get('result'),str) else ''
 
+def _json_dizi(m:str):
+    try:v=json.loads(m)
+    except ValueError:return False,None
+    return True,(v if isinstance(v,list) else None)
+
 def _dizi(metin:str):
+    ok,v=_json_dizi(metin.strip())
+    if ok:return v
     m=re.search(r'```(?:json)?\s*(.*?)```',metin,re.S)
     aday=m[1] if m else metin
-    for a in (aday.strip(),):
-        try:
-            v=json.loads(a)
-            return v if isinstance(v,list) else None
-        except ValueError:pass
+    ok,v=_json_dizi(aday.strip())
+    if ok:return v
     i,j=aday.find('['),aday.rfind(']')
-    if 0<=i<j:
-        try:
-            v=json.loads(aday[i:j+1])
-            return v if isinstance(v,list) else None
-        except ValueError:pass
+    if 0<=i<j:return _json_dizi(aday[i:j+1])[1]
     return None
 
 def _cagir(sistem,paket,calistir):
@@ -127,7 +127,7 @@ def _not_gecerli(hedefler):
         if karar not in ('ekle','sayfaya-kat','arsiv'):return None
         if g.get('kova')=='c':
             if karar=='sayfaya-kat':return None
-            if karar=='ekle' and (o.get('yukle')!='her-zaman' or g.get('tur') not in ('feedback','user')):return None
+            if karar=='ekle' and (o.get('yukle')!='her-zaman'):return None
         r={'id':g['id'],'karar':karar,'gerekce':o['gerekce'] if isinstance(o.get('gerekce'),str) else ''}
         if karar=='arsiv':
             r.update(yukle=None,kapsam='genel',baslik=o['baslik'] if _str(o.get('baslik')) else None,ozet=None,hedef=None,ekle_metni=None)
@@ -139,7 +139,7 @@ def _not_gecerli(hedefler):
         if o['yukle']=='her-zaman' and not _str(ozet):return None
         hedef,metin=o.get('hedef'),o.get('ekle_metni')
         if karar=='sayfaya-kat':
-            if not isinstance(hedef,str) or (hedefler is not None and hedef not in hedefler) or not _str(metin):return None
+            if not isinstance(hedef,str) or not hedef.startswith('wiki/') or (hedefler is not None and hedef not in hedefler) or not _str(metin):return None
         else:hedef,metin=None,None
         r.update(yukle=o['yukle'],kapsam=o['kapsam'],baslik=o['baslik'],ozet=ozet,hedef=hedef,ekle_metni=metin)
         return r

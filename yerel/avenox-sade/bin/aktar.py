@@ -91,19 +91,21 @@ def kuru(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,calistir=None,
         for g,p in gecerli.items():
             h=tk/'vault'/g;h.parent.mkdir(parents=True,exist_ok=True)
             h.write_text(istemci.redact(p.yol.read_text(encoding='utf-8'),durum)[0],encoding='utf-8')
-        if gecerli:
+        ab=any(kova[n.goreli] in ('a','b') for n in gonder)
+        if gecerli and ab:
             istemci.engine(tk,['init'],timeout=120)
             istemci.engine(tk,['sync'],timeout=600)
         girdi=[]
         for n in gonder:
             ob=n.on_bilgi or {}
             g={'id':n.goreli,'kova':kova[n.goreli],'baslik':_baslik(n),'aciklama':str(ob.get('description') or ''),'tur':ob.get('type'),'metin':istemci.redact(n.govde,durum)[0]}
-            if kova[n.goreli] in ('a','b') and gecerli:
+            if kova[n.goreli] in ('a','b') and gecerli and ab:
                 g['adaylar']=[{'kimlik':y,'metin':maske[y]} for y in yakin(tk,n) if y in maske]
             girdi.append(g)
+        gid={x.goreli:x for x in gonder}
         sonuc=am.siniflandir_not(girdi,calistir=say,gecerli_hedefler=set(gecerli))
         for r in sonuc:
-            n=next(x for x in gonder if x.goreli==r['id']);o=ogeler[n.goreli]
+            n=gid[r['id']];o=ogeler[n.goreli]
             o.update({a:r.get(a) for a in ('karar','yukle','kapsam','baslik','ozet','hedef','ekle_metni','gerekce') if a in r})
             if o.get('kapsam')=='proje' and not n.proje:o['kapsam']='genel'
             if o.get('kapsam')=='proje':o['proje']=n.proje

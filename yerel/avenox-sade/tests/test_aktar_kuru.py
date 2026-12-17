@@ -236,6 +236,58 @@ class Duzeltme(Taban):
         self.assertIn('- en_yakin çağrısı: 2',b)
         self.assertTrue(any(re.fullmatch(r'- en_yakin süresi: \d+\.\d sn',x) for x in b))
 
+class Tur2(Taban):
+    def test_fihristte_c_notu_turu_olmadan_her_zaman(self):
+        self.claude_not('-p','f.md','tipsiz kural\n')
+        self.claude_not('-p','MEMORY.md','- [F](f.md) - kanca\n')
+        self.yaz(self.kasa/'wiki/w.md','~/.claude/projects/-p/memory/f.md\n')
+        s=Sahte(notlar=lambda g:her_zaman('F'));self.kuru(s)
+        self.assertEqual([g['id'] for g in s.not_girdileri()],['-p/f.md'])
+        o=self.plan()['ogeler']['-p/f.md']
+        self.assertEqual((o['karar'],o['yukle']),('ekle','her-zaman'))
+    def test_cit_ic_metinde_cikti_bozulmaz(self):
+        ic='Şunu ekle:\n```sh\nls\n```\nbitti'
+        yanit=json.dumps([{'id':'a','karar':'sayfaya-kat','yukle':'arandiginda','kapsam':'genel','baslik':'b','ozet':None,'hedef':'wiki/x.md','ekle_metni':ic,'gerekce':'g'}],ensure_ascii=False)
+        r=am.siniflandir_not([{'id':'a','kova':'b','metin':'x'}],calistir=lambda s,g:(0,yanit,''))
+        self.assertEqual((r[0]['karar'],r[0]['ekle_metni']),('sayfaya-kat',ic))
+    def test_hedef_bos_ya_da_wiki_degil(self):
+        def yanit(h):
+            return lambda s,g:(0,json.dumps([{'id':'a','karar':'sayfaya-kat','yukle':'arandiginda','kapsam':'genel','baslik':'b','ozet':None,'hedef':h,'ekle_metni':'c','gerekce':'g'}]),'')
+        for h in ('','notes/x.md',None):
+            r=am.siniflandir_not([{'id':'a','kova':'b','metin':'x'}],calistir=yanit(h))
+            self.assertEqual(r[0]['karar'],'siniflandirilamadi',h)
+        r=am.siniflandir_not([{'id':'a','kova':'b','metin':'x'}],calistir=yanit('wiki/x.md'))
+        self.assertEqual(r[0]['karar'],'sayfaya-kat')
+    def test_rapor_var_modele_gitmeden_durur(self):
+        self.claude_not('-p','a.md','x')
+        self.kuru(Sahte())
+        s=Sahte()
+        with self.assertRaises(aktar.RaporVarHatasi):self.kuru(s)
+        self.assertEqual(s.cagri,0)
+    def test_sirli_wiki_sayfasi_maskeli_gider(self):
+        self.yaz(self.kasa/'wiki/s.md','---\ntitle: S\n---\nanahtar '+SAHTE_ANAHTAR+' bal arısı\n')
+        kopyalar=[]
+        gercek=am.istemci.engine
+        def izle(root,args,*a,**k):
+            if args==['sync']:kopyalar.append((Path(root)/'vault/wiki/s.md').read_text(encoding='utf-8'))
+            return gercek(root,args,*a,**k)
+        self.claude_not('-p','a.md','bal arısı\n')
+        s=Sahte()
+        with mock.patch.object(am.istemci,'engine',izle),mock.patch.object(aktar.istemci,'engine',izle):
+            rapor=self.kuru(s)
+        self.assertNotIn(SAHTE_ANAHTAR,json.dumps(s.girdiler))
+        self.assertTrue(s.kasa_girdileri())
+        self.assertEqual(len(kopyalar),1);self.assertNotIn(SAHTE_ANAHTAR,kopyalar[0])
+        self.assertTrue(any(re.fullmatch(r'- \[ \] wiki/s\.md · [1-9]\d* işaret',x) for x in self.bolum(rapor,'Sır')))
+    def test_ab_notu_yoksa_motor_calismaz(self):
+        self.claude_not('-p','k.md','---\ntype: feedback\n---\nx\n')
+        self.yaz(self.kasa/'wiki/w.md','~/.claude/projects/-p/memory/k.md\n')
+        cagrilar=[]
+        gercek=aktar.istemci.engine
+        with mock.patch.object(aktar.istemci,'engine',lambda r,a,*x,**k:cagrilar.append(a) or gercek(r,a,*x,**k)):
+            self.kuru(Sahte())
+        self.assertEqual(cagrilar,[])
+
 class Gecici(Taban):
     def _izle(self):
         yollar=[];gercek=tempfile.mkdtemp
