@@ -90,6 +90,15 @@ class Olustur(Taban):
         self.assertTrue((self.v/'notes/Aynı başlık.md').exists())
         self.assertTrue((self.v/'notes/Aynı başlık (2).md').exists())
         self.esitle()
+    def test_create_baslik_diyez_ve_kelime_sinirinda_kesilir(self):
+        self.yarat(text='## Başlıklı not\n\ngövde')
+        self.assertTrue((self.v/'notes/Başlıklı not.md').exists())
+        self.assertEqual(notlar.oku(self.v,'notes/Başlıklı not.md').baslik,'Başlıklı not')
+        uzun=' '.join(['kelime%02d'%i for i in range(30)])
+        self.yarat(text=uzun+'\n\nson')
+        beklenen=uzun[:80].rsplit(None,1)[0]
+        self.assertLessEqual(len(beklenen),80);self.assertIn(beklenen.split()[-1],uzun.split())
+        self.assertEqual(notlar.oku(self.v,'notes/%s.md'%beklenen).baslik,beklenen)
     def test_today_tercih(self):
         self.yarat(scope='today',text='Bugünlük tercih')
         n=notlar.oku(self.v,'notes/Bugünlük tercih.md')

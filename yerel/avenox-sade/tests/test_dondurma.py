@@ -1,4 +1,4 @@
-import sys, io, json, shutil, tempfile, unittest
+import importlib.util, sys, io, json, shutil, tempfile, unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -6,7 +6,12 @@ from importlib.machinery import SourceFileLoader
 BIN=Path(__file__).resolve().parents[1]/'bin'
 sys.path.insert(0,str(BIN))
 import kes, kopru
-hafiza=SourceFileLoader('hafiza_modul',str(BIN/'hafiza')).load_module()
+def _yukle(ad):
+    loader=SourceFileLoader(ad,str(BIN/'hafiza'))
+    spec=importlib.util.spec_from_loader(ad,loader)
+    m=importlib.util.module_from_spec(spec);loader.exec_module(m)
+    return m
+hafiza=_yukle('hafiza_modul')
 
 class Taban(unittest.TestCase):
     def setUp(self):

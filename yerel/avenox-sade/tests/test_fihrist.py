@@ -31,6 +31,14 @@ class Taban(unittest.TestCase):
         return fihrist.index(self.cwd,self.root,**k)
 
 class Fihrist(Taban):
+    def test_depo_tek_gecista_okunur(self):
+        self.yaz('a.md',ob(yukle='her-zaman',ozet='bir')+'g')
+        self.yaz('b.md',ob(yukle='her-zaman',durum='arsiv',ozet='iki')+'g')
+        self.yaz('c.md',ob(yukle='arandiginda')+'g')
+        with mock.patch.object(fihrist.notlar,'oku',wraps=fihrist.notlar.oku) as o:
+            t=self.indeks()
+        self.assertEqual(o.call_count,3)
+        self.assertIn('1 not arşivde',t)
     def test_yalniz_her_zaman_girer(self):
         self.yaz('a.md',ob(yukle='her-zaman',ozet='genel ozet bir')+'govde')
         self.yaz('b.md',ob(kapsam='proje',proje=str(self.cwd),yukle='arandiginda',ozet='aranan ozet')+'g')

@@ -224,7 +224,8 @@ class Review:
                 with (root/'pool.jsonl').open('a') as f:f.write(json.dumps(dict(a,project=project_key(),time=int(time.time())),ensure_ascii=False)+'\n')
             else:
                 text=a['text'].strip()
-                title=next(l.strip() for l in text.splitlines() if l.strip())[:80]
+                ilk=next(l.strip() for l in text.splitlines() if l.strip()).lstrip('#').strip() or 'adsiz'
+                title=ilk if len(ilk)<=80 else (ilk[:80].rsplit(None,1)[0] if len(ilk[:80].split())>1 else ilk[:80])
                 stem=notlar.dosya_adi(title)[:-3]
                 src,k=f'notes/{stem}.md',1
                 while (root/'vault'/src).exists():

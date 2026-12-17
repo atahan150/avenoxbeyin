@@ -41,7 +41,8 @@ def index(cwd,root,limit=16000,part='all',simdi=None):
     seviyeler=list(levels(cwd))
     gunluk=[[] for _ in range(len(seviyeler)+1)]
     sabit=[[] for _ in range(len(seviyeler)+1)]
-    for n in notlar.tara(vault):
+    etkin,arsivlik=notlar.tara_hepsi(vault)
+    for n in etkin:
         i=notlar.seviye_sirasi(n,seviyeler)
         if i is None:continue
         if n.kapsam=='gun':
@@ -51,8 +52,8 @@ def index(cwd,root,limit=16000,part='all',simdi=None):
             sabit[i].append('- '+_satir(n))
     etiketler=[str(s) for s in seviyeler]+['Genel']
     groups=[(etiketler[i],'\n'.join(gunluk[i]+sabit[i])) for i in range(len(etiketler)) if gunluk[i] or sabit[i]]
-    arsiv=sum(1 for _ in notlar.tara(vault,arsiv=True))
-    if not groups and not arsiv and not any(True for _ in notlar.tara(vault)):return ''
+    arsiv=len(arsivlik)
+    if not groups and not arsiv and not etkin:return ''
     son=f'Diğer konular için `hafiza ara <konu>`; {arsiv} not arşivde.'
     tek=len(groups)<=1
     if part=='near':groups=groups[:1]

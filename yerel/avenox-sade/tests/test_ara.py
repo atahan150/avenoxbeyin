@@ -1,4 +1,4 @@
-import sys, io, json, re, shutil, tempfile, unittest
+import importlib.util, sys, io, json, re, shutil, tempfile, unittest
 from contextlib import redirect_stdout
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -6,7 +6,12 @@ from unittest import mock
 BIN=Path(__file__).resolve().parents[1]/'bin'
 sys.path.insert(0,str(BIN))
 import araclar, ara, baglam, istemci, koru, kopru
-hafiza=SourceFileLoader('hafiza_modul_ara',str(BIN/'hafiza')).load_module()
+def _yukle(ad):
+    loader=SourceFileLoader(ad,str(BIN/'hafiza'))
+    spec=importlib.util.spec_from_loader(ad,loader)
+    m=importlib.util.module_from_spec(spec);loader.exec_module(m)
+    return m
+hafiza=_yukle('hafiza_modul_ara')
 
 def ob(**k):
     return '---\n'+json.dumps(k,ensure_ascii=False)+'\n---\n'
