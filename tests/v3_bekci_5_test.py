@@ -24,6 +24,7 @@ FAKE = r"""
 import hashlib, json, os, sys, time
 from pathlib import Path
 mode = sys.argv[1]
+flags = set(mode.split('+'))
 cwd = Path.cwd()
 profile = Path(os.environ['CODEX_HOME'])
 import tomllib
@@ -45,24 +46,39 @@ def read(method):
     return obj.get('params')
 def send(**obj):
     print(json.dumps(obj), flush=True)
+route = dict(method='account/updated',params=dict(authMode='chatgpt',planType='plus',reason='workspaceRoutingReady'))
+warning = dict(method='warning',params=dict(threadId='T',message=(
+    'Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; '
+    'enable `features.code_mode_host` and install `codex-code-mode-host`.')))
+metadata = dict(method='turn/moderationMetadata',params=dict(threadId='T',turnId='U',metadata={}))
 read('initialize')
+if mode=='route_early': send(**route)
 send(id=1,result={'userAgent':'fake'})
 read('initialized')
 assert read('account/read')=={'refreshToken':False}
+if 'route' in flags:
+    if 'api' in flags: route['params']['authMode']='apiKey'
+    if 'reason' in flags: route['params']['reason']='login'
+    if 'missing' in flags: del route['params']['planType']
+    if 'extra' in flags: route['params']['extra']=True
+    if 'request' in flags: route['id']=9
+    send(**route)
+    if 'twice' in flags: send(**route)
 if mode=='quota_rpc': send(id=2,error={'code':429,'message':'synthetic'})
 send(id=2,result={'account':{'type':'apiKey' if mode=='account' else 'chatgpt'}})
 read('model/list')
+if mode=='route_late': send(**route)
 send(method='account/rateLimits/updated',params={})
 send(id=3,result={'data':[dict(model='gpt-6.3-astra',supportedReasoningEfforts=[
     dict(reasoningEffort='low' if mode=='unsupported' else 'medium')])]})
 p = read('thread/start')
-assert p['ephemeral'] and not p['allowProviderModelFallback']
+assert p['ephemeral'] and p['allowProviderModelFallback'] is False and p['modelProvider']=='openai'
 assert p['dynamicTools'] == p['environments'] == p['selectedCapabilityRoots'] == []
 assert p['approvalPolicy']=='on-request' and p['permissions']=='bekci' and p['useSearchMcp'] is False
 assert p['model']=='gpt-6.3-astra' and p['config']['model_reasoning_effort']=='medium'
 assert p['cwd']==str(cwd) and p['baseInstructions']
 model = dict(model='gpt-6.3-astra', reasoningEffort='medium', modelProvider='openai')
-thread = dict(model,id='T',ephemeral=True,turns=[],environments=[],path=None,preview='',
+thread = dict(model,id='T',sessionId='S',ephemeral=True,turns=[],environments=[],path=None,preview='',
               parentThreadId=None,forkedFromId=None,attachedToThreadId=None,cwd=str(cwd))
 result = dict(model,thread=thread,instructionSources=[],approvalPolicy='on-request',activePermissionProfile={'id':'bekci'},
               sandbox={'type':'readOnly','networkAccess':False},cwd=str(cwd))
@@ -74,8 +90,26 @@ if mode=='fork': thread['forkedFromId']='x'
 if mode=='instructions': result['instructionSources']=['x']
 if mode=='tools': thread['environments']=[{}]
 if mode=='permissions': result['activePermissionProfile']['id']='other'
-send(method='thread/started',params={'thread':thread})
+if mode=='warning_early': send(**warning)
+notice=thread.copy()
+if 'notice_id' in flags: notice['id']='B'
+if 'notice_session' in flags: notice['sessionId']='B'
+if 'notice_provider' in flags: notice['modelProvider']='other'
+if 'notice_effort' in flags: notice['reasoningEffort']='low'
+if 'notice_model' in flags: notice['model']='other'
+if 'no_notice' not in flags and 'response_first' not in flags:
+    send(method='thread/started',params={'thread':notice})
+if 'twice_notice' in flags: send(method='thread/started',params={'thread':notice})
+if 'reply_model' in flags: result['model']='other'
+if 'reply_effort' in flags: thread['reasoningEffort']='low'
+if 'reply_provider' in flags: thread['modelProvider']='other'
 send(id=4,result=result)
+if 'response_first' in flags: send(method='thread/started',params={'thread':notice})
+if 'warning' in flags and 'active' not in flags:
+    if 'suffix' in flags: warning['params']['message']+='!'
+    if 'thread' in flags: warning['params']['threadId']='other'
+    if 'request' in flags: warning['id']=9
+    send(**warning)
 p=read('turn/start')
 assert p['threadId']=='T' and p['model']=='gpt-6.3-astra' and p['effort']=='medium'
 assert len(p['input'])==1 and p['input'][0]['type']=='text'
@@ -96,9 +130,18 @@ if mode=='quota':
     time.sleep(15)
 if mode=='duplicate': print('{"id":3,"id":3,"result":{}}',flush=True)
 turn=dict(id='U',status='inProgress',items=[],error=None,itemsView='full')
+if mode=='metadata_early': send(**metadata)
 send(method='thread/status/changed',params={'threadId':'T','status':{'type':'active'}})
 send(method='turn/started',params={'threadId':'T','turn':turn})
 send(id=5,result={'turn':turn})
+if mode=='warning+active': send(**warning)
+if 'metadata' in flags:
+    if 'thread' in flags: metadata['params']['threadId']='other'
+    if 'turn' in flags: metadata['params']['turnId']='other'
+    if 'request' in flags: metadata['id']=9
+    if 'missing' in flags: del metadata['params']['metadata']
+    if 'extra' in flags: metadata['params']['extra']=True
+    send(**metadata)
 if mode=='approve': send(id=8,method='item/commandExecution/requestApproval',params={})
 if mode=='changed': send(method='model/changed',params={})
 if mode=='tool': send(method='item/started',params={'item':{'type':'commandExecution'}})
@@ -112,6 +155,13 @@ agent=dict(type='agentMessage',id='M',text=answer,phase='final_answer')
 if mode=='memory': agent['memoryCitation']={}
 if mode=='old_input': user['content']=[{'type':'text','text':'other'}]
 items=[user,reasoning,agent]
+if 'no_reasoning' in flags: items.remove(reasoning)
+if 'no_user' in flags: items.remove(user)
+if 'wrong_user' in flags: user['content']=[dict(type='text',text='other')]
+if 'extra_input' in flags: user['content'][0]['image']='other'
+if 'extra_user' in flags: items.insert(1,dict(user,id='X2'))
+if 'tool_item' in flags: items.insert(1,dict(type='commandExecution',id='Z'))
+if 'no_final' in flags: agent['phase']='commentary'
 def notify(name, **kwargs):
     send(method=name,params=dict(threadId='T',turnId='U',**kwargs))
 for item in items:
@@ -121,19 +171,51 @@ for item in items:
     notify('item/completed',item=item)
 if mode=='extra': items.insert(0,{'type':'fileChange'})
 counts=dict(inputTokens=42,outputTokens=15,totalTokens=57)
-if mode!='unverified': notify('thread/tokenUsage/updated',tokenUsage=dict(total=counts,last=counts))
+if 'bad_total' in flags: counts['totalTokens']=56
+if 'bad_type' in flags: counts.update(inputTokens=True,totalTokens=16)
+if mode!='unverified' and 'no_counts' not in flags:
+    usage=dict(total=counts,last=counts)
+    if 'bad_last' in flags: usage['last']=dict(counts,outputTokens=-1)
+    if 'no_last' in flags: del usage['last']
+    if 'large_last' in flags: usage['last']=dict(counts,inputTokens=43,totalTokens=58)
+    send(method='thread/tokenUsage/updated',params=dict(threadId='T',turnId='V' if 'wrong_turn' in flags else 'U',
+                                                       tokenUsage=usage))
 turn.update(status='completed',items=items)
+if 'summary' in flags:
+    turn.update(items=[agent.copy()],itemsView='summary')
+    if 'mismatch' in flags: turn['items'][0]['other']=1
+    if 'full' in flags: turn['items']=items
+    if 'empty' in flags: turn['items']=[]
+    if 'wrong_view' in flags: turn['itemsView']='full'
+if 'wrong_end' in flags: turn['id']='V'
 if mode=='empty': turn.update(items=[],itemsView='notLoaded')
 if mode=='wrong': turn['id']='other'
 if mode=='quota_end': turn.update(status='failed',error={'codexErrorInfo':'rateLimitExceeded'})
 send(method='turn/completed',params={'threadId':'T','turn':turn})
+if mode=='metadata_late': send(**metadata)
 assert read('account/usage/read')=={'threadId':'T'}
 group=dict(counts,model='gpt-6.3-astra',reasoningEffort='medium')
 if mode=='usage_model': group['model']='other'
 if mode=='usage_effort': group['reasoningEffort']=None
 if mode=='usage_count': group['outputTokens']=14
 if mode=='late': send(method='model/rerouted',params={})
-send(id=6,result={'threadUsage':dict(threadId='T',groups=[group])})
+if 'null' in flags:
+    send(id=6,result={'threadUsage':None})
+    assert read('thread/read')=={'threadId':'T','includeTurns':False}
+    end=dict(thread,status={'type':'idle'})
+    if 'end_model' in flags: end['model']='other'
+    if 'end_effort' in flags: del end['reasoningEffort']
+    if 'end_provider' in flags: end['modelProvider']='other'
+    if 'end_id' in flags: end['id']='other'
+    if 'end_session' in flags: end['sessionId']='other'
+    if 'end_persist' in flags: end['ephemeral']=False
+    if 'end_failed' in flags: end['status']['type']='systemError'
+    if 'quota' in flags: send(id=7,error={'code':429})
+    send(id=7,result={'thread':end})
+    if 'reroute' in flags: send(method='model/rerouted',params={})
+    if 'changed' in flags: send(method='model/changed',params={})
+elif mode=='usage_missing': send(id=6,result={})
+else: send(id=6,result={'threadUsage':dict(threadId='T',groups=[group])})
 if mode=='after': send(method='model/rerouted',params={})
 if mode=='failed': sys.exit(2)
 """
@@ -254,6 +336,45 @@ class ReviewerTest(unittest.TestCase):
         for self.mode in ('quota_dict','quota_rpc','quota_http'):
             with self.subTest(mode=self.mode), self.assertRaises(controller.QuotaExceeded):
                 self.call()
+
+    def check_modes(self, accepted, rejected):
+        self.fake('ok')
+        for self.mode in accepted:
+            with self.subTest(mode=self.mode):
+                self.assertEqual(json.loads(self.call()), dict(decision='allow', reason='matched'))
+        for self.mode in rejected:
+            with self.subTest(mode=self.mode), self.assertRaisesRegex(ValueError, '^internal_error$'):
+                self.call()
+
+    def test_workspace_routing_only_during_account_read(self):
+        self.check_modes(['route'], ['route_early','route_late','route+twice','route+request',
+                                    'route+api','route+reason','route+missing','route+extra'])
+
+    def test_exact_disabled_code_mode_warning(self):
+        self.check_modes(['warning','warning+active'],
+                         ['warning_early','warning+thread','warning+request','warning+suffix'])
+
+    def test_moderation_only_in_current_turn(self):
+        self.check_modes(['metadata'], ['metadata_early','metadata_late','metadata+turn','metadata+thread',
+                                       'metadata+request','metadata+missing','metadata+extra'])
+
+    def test_summary_requires_complete_stream_and_exact_final(self):
+        self.check_modes(['summary','summary+no_reasoning'],
+                         ['summary+'+case for case in ('mismatch','full','empty','wrong_view','no_user',
+                                                       'extra_user','wrong_user','extra_input','tool_item','no_final')])
+
+    def test_null_usage_needs_independent_thread_and_turn_proof(self):
+        self.check_modes(['null','null+response_first','route+warning+metadata+summary+null+response_first'],
+                         ['usage_missing'] + ['null+'+case for case in (
+                             'no_notice','twice_notice','notice_id','notice_session','notice_provider',
+                             'notice_effort','notice_model','reply_model','reply_effort','reply_provider',
+                             'no_counts','bad_total','bad_type','bad_last','no_last','large_last','wrong_turn',
+                             'wrong_end','end_model','end_effort','end_provider','end_id','end_session',
+                             'end_persist','end_failed',
+                             'changed','reroute')])
+        self.mode = 'null+quota'
+        with self.assertRaises(controller.QuotaExceeded):
+            self.call()
 
     def test_private_receiver_closed_and_run_stop(self):
         events = []

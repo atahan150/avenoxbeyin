@@ -30,6 +30,8 @@ _QUOTA = {'usageLimitExceeded', 'rateLimitExceeded', 'sessionBudgetExceeded',
 
 
 _MODEL = 'gpt-6.3-astra'
+_CODE_MODE_WARNING = ('Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; '
+                      'enable `features.code_mode_host` and install `codex-code-mode-host`.')
 _NATIVE = 'node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex'
 _CONFIG = f"""
 model = "{_MODEL}"
@@ -243,19 +245,24 @@ class _Events:
     """Tek oturum ve tek tur. Bildirimler ilgili RPC yanıtından önce de gelebilir."""
     def __init__(self):
         self.thread = self.turn = self.prompt = self.usage = self.answer = None
-        self.opening = self.started = False
+        self.awaiting_account = self.opening = self.notified = self.started = False
+        self.session = None
         self.pending = {}
         self.items = []
 
-    def opened(self, thread):
-        _require(self.opening and not self.started)
+    def check_thread(self, thread):
         _selection(thread)
-        _require(thread['ephemeral'] is True and thread['turns'] == [] and thread['preview'] == ''
+        _require(thread['ephemeral'] is True and thread['turns'] == []
                  and thread['environments'] == [] and all(thread[key] is None for key in
                      ('path', 'parentThreadId', 'forkedFromId', 'attachedToThreadId')))
-        identity = thread['id']
-        _require(type(identity) is str and identity and self.thread in (None, identity))
-        self.thread = identity
+        _require(type(thread['id']) is str and thread['id'])
+        if self.thread is not None:
+            _require(thread['id'] == self.thread and thread.get('sessionId') == self.session)
+
+    def opened(self, thread):
+        _require(self.opening and not self.started and thread['preview'] == '')
+        self.check_thread(thread)
+        self.thread, self.session = thread['id'], thread.get('sessionId')
 
     def bind(self, number):
         _require(self.prompt is not None and type(number) is str and number
@@ -272,8 +279,8 @@ class _Events:
         _require(type(item['id']) is str and item['id'])
         if kind == 'userMessage':
             content, = item['content']
-            _require(content['type'] == 'text' and content['text'] == self.prompt
-                     and not content.get('text_elements'))
+            _require(content.keys() <= {'type', 'text', 'text_elements'} and content['type'] == 'text'
+                     and content['text'] == self.prompt and content.get('text_elements', []) == [])
         elif kind == 'agentMessage':
             _require(item.get('memoryCitation') is None and item.get('questions') is None)
         else:
@@ -283,7 +290,17 @@ class _Events:
     def completed(self, turn):
         _error(turn.get('error'))
         _require(self.started and turn['status'] == 'completed' and not self.pending)
-        items = turn['items'] or self.items
+        items, view = turn['items'], turn.get('itemsView', 'full')
+        _require(type(items) is list)
+        if view == 'summary':
+            # Özet yalnız son yanıtı taşır. Girdiyi ve aradaki tüm öğeleri akıştan doğrula.
+            _require(len(items) == 1 and items == self.items[-1:])
+            items = self.items
+        elif view == 'notLoaded':
+            _require(not items)
+            items = self.items
+        else:
+            _require(view == 'full')
         kinds = [self.item(item) for item in items]
         _require(kinds[0] == 'userMessage' and kinds[-1] == 'agentMessage'
                  and all(kind == 'reasoning' for kind in kinds[1:-1])
@@ -293,8 +310,6 @@ class _Events:
                      [(i['id'], i['type']) for i in self.items])
             _require(self.items[-1].get('phase') == 'final_answer'
                      and self.items[-1]['text'] == items[-1]['text'])
-        else:
-            _require(turn.get('itemsView', 'full') == 'full')
         _require(items[-1].get('phase') == 'final_answer')
         self.answer = items[-1]['text'].encode()
 
@@ -306,10 +321,18 @@ class _Events:
             _require(self.thread and self.thread == data['threadId'])
         if 'turnId' in data:
             self.bind(data['turnId'])
+        if name == 'account/updated':
+            _require(self.awaiting_account and data.keys() == {'authMode', 'planType', 'reason'}
+                     and data['authMode'] == 'chatgpt' and data['reason'] == 'workspaceRoutingReady'
+                     and (data['planType'] is None or type(data['planType']) is str))
+            self.awaiting_account = False
+            return
         if name == 'account/rateLimits/updated':
             return
         if name == 'remoteControl/status/changed':
             _require(data['status'] == 'disabled')
+        elif name == 'warning' and data['message'] == _CODE_MODE_WARNING:
+            _require(self.notified and self.answer is None and data.keys() <= {'message', 'threadId'})
         elif name in ('configWarning', 'warning'):
             # Yalnız kurulu istemcinin boş profilinde doğrulanan başlangıç uyarıları.
             message = data['summary' if name == 'configWarning' else 'message']
@@ -317,10 +340,13 @@ class _Events:
                                          'Codex could not find bubblewrap on PATH.',
                                          'Under-development features enabled: skip_host_skill_discovery.')))
         elif name == 'thread/started':
+            _require(not self.notified)
             self.opened(data['thread'])
+            self.notified = True
         elif name in ('thread/status/changed', 'thread/readState/changed', 'thread/closed'):
             _require(data['threadId'] == self.thread and (name != 'thread/closed' or self.answer))
         elif name == 'thread/settings/updated':
+            _require(self.thread and data['threadId'] == self.thread)
             settings = data['threadSettings']
             _selection(settings, 'effort')
             _permissions(settings, 'sandboxPolicy')
@@ -328,8 +354,10 @@ class _Events:
         else:
             _require(self.thread and data['threadId'] == self.thread)
             if name == 'thread/tokenUsage/updated':
-                _require(data['turnId'] == self.turn)
+                _require(self.started and data['turnId'] == self.turn)
                 self.usage = _counts(data['tokenUsage']['total'])
+                last = _counts(data['tokenUsage']['last'])
+                _require(all(n <= total for n, total in zip(last, self.usage)))
                 return
             _require(self.answer is None)
             if name == 'turn/started':
@@ -344,7 +372,9 @@ class _Events:
                 self.progress(name, data)
 
     def progress(self, name, data):
-        if name in ('item/started', 'item/completed'):
+        if name == 'turn/moderationMetadata':
+            _require(data.keys() == {'threadId', 'turnId', 'metadata'})
+        elif name in ('item/started', 'item/completed'):
             item = data['item']
             kind, key = self.item(item), item['id']
             if name == 'item/started':
@@ -367,7 +397,9 @@ def _exchange(channel, view):
     channel.rpc(1, 'initialize', clientInfo=dict(name='bekci', version='1'),
                 capabilities=dict(experimentalApi=True))
     channel.send('initialized', {})
+    events.awaiting_account = True
     account = channel.rpc(2, 'account/read', refreshToken=False)['account']
+    events.awaiting_account = False
     _require(account and account['type'] == 'chatgpt')
     del account
     models = channel.rpc(3, 'model/list', includeHidden=True, limit=100)
@@ -391,14 +423,21 @@ def _exchange(channel, view):
     while events.answer is None:
         events.accept(channel.receive())
     parse_verdict(events.answer, view['class'])
-    # Liste yalnız destek kanıtıdır. Hesap geneli yerine bu yeni tek turluk
-    # oturumun kullanım grubunu ve aynı turun sayaçlarını birlikte doğrula.
+    # Kullanım grubu varsa aynı turun sayaçlarıyla eşleşmesi zorunlu.
     usage = channel.rpc(6, 'account/usage/read', threadId=events.thread)['threadUsage']
-    _require(usage['threadId'] == events.thread)
-    group, = usage['groups']
-    _require(group['model'] == _MODEL and group['reasoningEffort'] == 'medium')
+    if usage is None:
+        # Açık null bir kullanım grubu kanıtı değildir. İki bağımsız açılış
+        # kaydına ek olarak geçmişi yüklemeden son oturum ayarlarını doğrula.
+        _require(events.notified and type(events.session) is str and events.session)
+        end = channel.rpc(7, 'thread/read', threadId=events.thread, includeTurns=False)['thread']
+        events.check_thread(end)
+        _require(end['status']['type'] == 'idle')
+    else:
+        _require(usage['threadId'] == events.thread)
+        group, = usage['groups']
+        _require(group['model'] == _MODEL and group['reasoningEffort'] == 'medium')
     channel.finish()
-    _require(events.usage == _counts(group))
+    _require(events.usage is not None and (usage is None or events.usage == _counts(group)))
     return events.answer
 
 
