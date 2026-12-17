@@ -1,0 +1,65 @@
+#!/usr/bin/python3 -IB
+"""Avenox komutları. Öneri ve gerekçe yalnız standart girdiden alınır."""
+import sys, os, json, fcntl, time
+from pathlib import Path
+from datetime import datetime
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from yonet import manage,notes,project_key,require,Sensitive,safe
+
+ROOT=Path.home()/'Genel/ikinci-beyin/bekci'
+
+def run(root,args):
+    require(root.is_dir() and root.resolve()==root and root.stat().st_uid==os.getuid() and not root.stat().st_mode&0o077)
+    cmd=args[0] if args else 'durum'
+    key=project_key()
+    if cmd=='durum':
+        print('Avenox | Opus | proje',key,'| erişilen not',sum(1 for _ in notes(root)))
+    elif cmd in ('ara','arsiv'):
+        if cmd=='arsiv':print('Arşiv · salt okunur')
+        def fold(value):
+            return value.casefold().replace('i\u0307','i')
+        terms=fold(' '.join(args[1:])).split()
+        hits=0
+        for kind,path in notes(root,inactive=cmd=='arsiv'):
+            text=path.read_text()
+            if text.startswith('---\n'):text=text.split('---',2)[-1]
+            text=text.strip().removeprefix('# Karar').strip()
+            body=fold(text)
+            if all(term in body for term in terms):
+                print(json.dumps(dict(tur=kind,not_metni=text),ensure_ascii=False))
+                hits+=1
+                if hits>=20:break
+        if not hits:print('Eşleşen not yok.')
+    elif cmd in ('kararlar','oneriler'):
+        path=root/('audit.jsonl' if cmd=='kararlar' else 'pool.jsonl')
+        rows=[json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+        for r in [r for r in rows if r['project']==key][-20:]:
+            print(datetime.fromtimestamp(r['time']).isoformat(timespec='minutes'),r.get('outcome','öneri'),r.get('text',''),r['reason'])
+    elif cmd=='durdur':
+        import baglam
+        baglam.stop()
+        print('Bu oturum için kayıt kapalı.')
+    elif cmd=='oner':
+        import baglam
+        sid,human=baglam.get()
+        require(bool(sid) and bool(human))
+        raw=sys.stdin.buffer.read(8193)
+        require(0<len(raw)<=8192)
+        proposal=json.loads(raw)
+        require(set(proposal)=={'text','rationale'} and all(isinstance(v,str) and v.strip() for v in proposal.values()))
+        with (root/'write.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            try:result=manage(root,human,proposal)
+            except Sensitive:result='private'
+            print(result)
+            if result not in ('global','today','project','edit','archive','merge','restore','reject','suggestion'):return 2
+    else:raise ValueError
+    return 0
+
+if __name__=='__main__':
+    os.umask(0o077)
+    try:sys.exit(run(ROOT,sys.argv[1:]))
+    except BlockingIOError:print('Bekçi meşgul. Kayıt yapılmadı.');sys.exit(2)
+    except Exception as e:
+        print('Hafıza işlemi doğrulanamadı. Başarılı sayma.',type(e).__name__,file=sys.stderr)
+        sys.exit(2)

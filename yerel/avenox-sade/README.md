@@ -1,0 +1,24 @@
+# Yerel sade katman (kişisel kurulum, PR kapsamı dışında)
+
+Bu klasör, bekçi çekirdeğini (`extras/bekci`) bu makinedeki Claude Code, Codex ve
+Antigravity oturumlarına bağlayan yerel katmanın kayıtlı kopyasıdır. Ana projeye gönderilecek
+PR'a girmez; kişisel yollar ve Türkçe ortak kurallar içerir.
+
+Kurulu konum: `~/.local/share/avenox-sade/bin` (+ `~/.local/bin/hafiza` bağlantısı,
+`~/.codex/kancalar/claude-hafiza.py` açılış kancası girişi). `template/` ve `scripts/beyin_v3.py`
+kurulu kopyaları bu deponun aynı yollarıyla birebirdir.
+
+| Dosya | Görev |
+|---|---|
+| `bin/hafiza` | `durum`, `ara`, `kararlar`, `oneriler`, `durdur`, `oner` komutları |
+| `bin/yonet.py` | Bekçi oturumu (Opus), araçlar, kayıt/düzenleme/arşiv/birleştir/geri getir |
+| `bin/fihrist.py` | Salt okunur açılış fihristi (yakın seviye / üst seviyeler, 9.000 birim sınırı) |
+| `bin/baglam.py` | Oturumun son kullanıcı mesajları ve kayıt yasağı kilidi |
+| `bin/istemci.py` | Yalıtılmış `claude -p` çağrısı ve sır süzgeci |
+| `bin/kopru.py` | Codex ve Gemini için avenox MCP köprüsü |
+| `bin/koru.py` | Hafıza dosyalarına doğrudan yazmayı engelleyen koruma kancası |
+| `bin/ayar.py` | İstemci ayarlarını ve ortak talimat bölümünü kurar / geri alır |
+| `kancalar/claude-hafiza.py` | Açılış kancası giriş noktası |
+
+Kurulu kopya ile bu klasör arasında fark kalmamalı. Değişiklik önce burada yapılıp
+kaydedilir, sonra kurulu konuma kopyalanır.
