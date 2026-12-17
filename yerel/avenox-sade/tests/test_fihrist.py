@@ -48,9 +48,29 @@ class Fihrist(Taban):
         self.assertLess(t.index('alt ozet'),t.index('ust ozet'))
         self.assertNotIn('yabanci ozet',t)
     def test_ozet_yoksa_govde(self):
-        self.yaz('a.md',ob(yukle='her-zaman')+'# Baslik\n\n'+'k'*150)
-        self.assertIn('- # Baslik',self.indeks())
+        self.yaz('a.md',ob(yukle='her-zaman')+'k'*150)
+        self.assertIn('- '+'k'*100+'\n',self.indeks())
         self.assertNotIn('k'*101,self.indeks())
+    def test_ozet_120_tam(self):
+        self.yaz('a.md',ob(yukle='her-zaman',ozet='z'*120)+'g')
+        self.assertIn('- '+'z'*120+'\n',self.indeks())
+    def test_bos_ozet_govde_baslik(self):
+        self.yaz('a.md',ob(yukle='her-zaman',title='Yalniz Baslik')+'')
+        t=self.indeks()
+        self.assertIn('- Yalniz Baslik\n',t)
+        self.assertNotIn('- \n',t)
+    def test_grup_yok_not_var(self):
+        self.yaz('a.md',ob(ozet='aranan')+'g')
+        self.yaz('r.md',ob(durum='arsiv')+'g')
+        for part in ('all','near'):
+            t=self.indeks(part=part)
+            self.assertTrue(t.startswith(('# Hafıza','En yakın')))
+            self.assertTrue(t.endswith(SON.format(1)))
+            self.assertNotIn('## ',t)
+        self.assertEqual(self.indeks(part='above'),'')
+    def test_yalniz_arsiv_notu(self):
+        self.yaz('r.md',ob(durum='arsiv')+'g')
+        self.assertTrue(self.indeks().endswith(SON.format(1)))
     def test_gun_notu_bugun(self):
         simdi=datetime.now(timezone.utc)
         yarin=(simdi+timedelta(days=1)).isoformat();dun=(simdi-timedelta(days=1)).isoformat()
