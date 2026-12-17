@@ -65,7 +65,9 @@ def kuru(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,calistir=None,
             o.update(karar='arsiv',gerekce='c kovası: kural niteliği yok')
         else:gonder.append(n)
         ogeler[n.goreli]=o
-    sirli_sayfa={}
+    for n in kaynaklar:
+        if n.tur=='raw' and n.sir>0:sirlar.append((n.goreli,n.sir))
+    eleme_takilan=[(n.goreli,n.eleme) for n in notlar if n.tur=='claude' and n.eleme]
     emekli_gizli=[]
     gecerli:dict[str,ae.Kaynak]={}
     for p in sayfalar:
@@ -74,10 +76,14 @@ def kuru(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,calistir=None,
             emekli_gizli.append((p.goreli,'gizli' if 'gizli' in p.eleme else str(p.on_bilgi.get('status'))))
         if not p.eleme:gecerli[p.goreli]=p
     maske={g:istemci.redact(p.govde,durum)[0] for g,p in gecerli.items()}
-    sayac={'cagri':0}
+    sayac={'cagri':0,'yakin':0,'yakin_sure':0.0}
     gercek=calistir or am.calistir_opus
     def say(sistem,girdi):
         sayac['cagri']+=1;return gercek(sistem,girdi)
+    def yakin(tk,n):
+        t=time.monotonic();sayac['yakin']+=1
+        try:return ae.en_yakin(tk,n)
+        finally:sayac['yakin_sure']+=time.monotonic()-t
     t0=time.monotonic()
     gecici=tempfile.mkdtemp(prefix='aktar-kuru-')
     try:
@@ -93,7 +99,7 @@ def kuru(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,calistir=None,
             ob=n.on_bilgi or {}
             g={'id':n.goreli,'kova':kova[n.goreli],'baslik':_baslik(n),'aciklama':str(ob.get('description') or ''),'tur':ob.get('type'),'metin':istemci.redact(n.govde,durum)[0]}
             if kova[n.goreli] in ('a','b') and gecerli:
-                g['adaylar']=[{'kimlik':y,'metin':maske[y]} for y in ae.en_yakin(tk,n) if y in maske]
+                g['adaylar']=[{'kimlik':y,'metin':maske[y]} for y in yakin(tk,n) if y in maske]
             girdi.append(g)
         sonuc=am.siniflandir_not(girdi,calistir=say,gecerli_hedefler=set(gecerli))
         for r in sonuc:
@@ -131,13 +137,13 @@ def kuru(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,calistir=None,
     ikili=[n.goreli for n in kaynaklar if n.tur=='raw' and n.ikili]
     sinifsiz=[a for a,o in ogeler.items() if o['karar']=='siniflandirilamadi']
     plan={'parti':parti,'olusturma':datetime.now().astimezone().isoformat(),'sha_envanteri':ae.sha_envanteri(kaynaklar),
-          'ogeler':ogeler,'her_zaman_onay':onay,'her_zaman_sigmadi':sigmadi,'sirlar':dict(sirlar),
+          'ogeler':ogeler,'her_zaman_onay':onay,'her_zaman_sigmadi':sigmadi,'sirlar':dict(sirlar),'eleme_takilan':dict(eleme_takilan),
           'emekli_gizli':dict(emekli_gizli),'ikili':ikili,'atlanan':[str(p) for p in atlanan],'arsiv_sayilari':arsiv}
     s=[]
     s+=['# Aktarım raporu '+parti,'','## Sayılar','']
     s+=['- Claude notu: %d (a: %d, b: %d, c: %d)'%(sum(map(len,kv.values())),len(kv['a']),len(kv['b']),len(kv['c'])),
         '- Kasa wiki sayfası: %d'%len(sayfalar),'- Ham dosya: %d (ikili: %d)'%(sum(1 for n in kaynaklar if n.tur=='raw'),len(ikili)),
-        '- Model çağrısı: %d'%sayac['cagri'],'- Süre: %.1f sn'%sure,'']
+        '- Model çağrısı: %d'%sayac['cagri'],'- Süre: %.1f sn'%sure,'- en_yakin çağrısı: %d'%sayac['yakin'],'- en_yakin süresi: %.1f sn'%sayac['yakin_sure'],'']
     def bolum(ad,satirlar,not_=None):
         s.extend(['## '+ad,''])
         if not_:s.extend([not_,''])
@@ -147,6 +153,7 @@ def kuru(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,calistir=None,
     bolum('Sır nedeniyle maskelenenler',['- [ ] %s · %d işaret'%(g,c) for g,c in sirlar],'[x] = maskeli haliyle aktarılmasını onaylıyorum. Onaysız satır varsa uygulama durur.')
     bolum('Emekli/gizli işaretli kasa sayfaları',['- [ ] %s · %s · etkin yap'%(g,d) for g,d in emekli_gizli],
           '[x] = etkin; işaretsiz = arşiv. Gizli işaretli sayfada [x] yalnız `durum: etkin` yazar, gizlilik işaretini kaldırmaz (motor aramaya yine almaz).')
+    bolum('Motor eleme koşuluna takılanlar',['- %s · %s'%(g,', '.join(e)) for g,e in eleme_takilan],'Bu notlar modele gitmeden arşive alınır.')
     bolum('Ekle / sayfaya kat',['- %s · %s · %s'%(a,o['karar'],_satir(o['baslik'] if o['karar']=='ekle' else o['hedef'])) for a,o in ogeler.items() if o['kaynak']=='claude' and o['karar'] in ('ekle','sayfaya-kat')])
     bolum('Sınıflandırılamayanlar',['- '+a for a in sinifsiz])
     bolum('İkili ham dosyalar (süzülmedi)',['- '+g for g in ikili])

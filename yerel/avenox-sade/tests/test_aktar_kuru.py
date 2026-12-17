@@ -192,7 +192,7 @@ class Rapor(Taban):
         s=Sahte(notlar=lambda g:her_zaman('B','bir ozet'))
         rapor=self.kuru(s)
         b=self.bolumler(rapor)
-        self.assertEqual(list(b),['Sayılar','Her zaman adayları','Sır nedeniyle maskelenenler','Emekli/gizli işaretli kasa sayfaları','Ekle / sayfaya kat','Sınıflandırılamayanlar','İkili ham dosyalar (süzülmedi)','Arşiv (klasör bazında sayı)','Aday ama sığmadı'])
+        self.assertEqual(list(b),['Sayılar','Her zaman adayları','Sır nedeniyle maskelenenler','Emekli/gizli işaretli kasa sayfaları','Motor eleme koşuluna takılanlar','Ekle / sayfaya kat','Sınıflandırılamayanlar','İkili ham dosyalar (süzülmedi)','Arşiv (klasör bazında sayı)','Aday ama sığmadı'])
         self.assertIn('- [ ] -p/a.md · bir ozet',b['Her zaman adayları'])
         self.assertTrue(any(re.fullmatch(r'- \[ \] -p/s\.md · \d+ işaret',x) for x in b['Sır nedeniyle maskelenenler']))
         em=[x for x in b['Emekli/gizli işaretli kasa sayfaları'] if x.startswith('- [ ]')]
@@ -211,6 +211,30 @@ class Rapor(Taban):
         self.claude_not('-p','a.md','x');self.claude_not('-p','b.md','x');self.claude_not('-q','c.md','x')
         rapor=self.kuru(Sahte())
         self.assertEqual(sorted(x for x in self.bolum(rapor,'Arşiv') if x.startswith('- ')),['- -p · 2','- -q · 1'])
+
+class Duzeltme(Taban):
+    def test_raw_sirli_dosya_sir_listesinde(self):
+        self.yaz(self.kasa/'.raw/sources/s.md','anahtar '+SAHTE_ANAHTAR+'\n')
+        self.yaz(self.kasa/'.raw/sources/t.md','temiz\n')
+        rapor=self.kuru(Sahte());b=self.bolum(rapor,'Sır')
+        self.assertTrue(any(re.fullmatch(r'- \[ \] \.raw/sources/s\.md · [1-9]\d* işaret',x) for x in b))
+        self.assertFalse(any('t.md' in x for x in b))
+        self.assertIn('.raw/sources/s.md',self.plan()['sirlar'])
+    def test_eleme_takilanlar_listelenir(self):
+        self.claude_not('-p','g.md','---\nvisibility: private\n---\nx\n')
+        self.claude_not('-p','e.md','---\nstatus: superseded\n---\nx\n')
+        self.claude_not('-p','t.md','temiz\n')
+        s=Sahte();rapor=self.kuru(s)
+        b=self.bolum(rapor,'Motor eleme')
+        self.assertIn('- -p/g.md · gizli',b);self.assertIn('- -p/e.md · emekli-status',b)
+        self.assertFalse(any('t.md' in x for x in b))
+        self.assertEqual([g['id'] for g in s.not_girdileri()],['-p/t.md'])
+    def test_en_yakin_sayisi_ve_sure(self):
+        self.yaz(self.kasa/'wiki/a.md','---\ntitle: A\n---\nbal arısı\n')
+        self.claude_not('-p','a.md','x');self.claude_not('-p','b.md','y')
+        b=self.bolum(self.kuru(Sahte()),'Sayılar')
+        self.assertIn('- en_yakin çağrısı: 2',b)
+        self.assertTrue(any(re.fullmatch(r'- en_yakin süresi: \d+\.\d sn',x) for x in b))
 
 class Gecici(Taban):
     def _izle(self):
