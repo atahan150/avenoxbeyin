@@ -50,7 +50,9 @@ for p in [h/'.codex/hooks.json',*list((h/'.config/orca/codex-accounts').glob('*/
     change(p,'codex')
 import tomllib
 server=str(bin/'kopru.py')
-tools=('ara','oner','durdur')
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+import araclar
+tools=araclar.adlar()
 block='\n[mcp_servers.avenox]\ncommand = "/usr/bin/python3"\nargs = ["-IB", '+json.dumps(server)+']\ntool_timeout_sec = 180\n'
 for name in tools:
     block+=f'tools.{name}.approval_mode = "approve"\n'

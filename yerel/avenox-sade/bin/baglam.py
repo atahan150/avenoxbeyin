@@ -10,6 +10,8 @@ import tempfile
 import time
 from collections import deque
 
+import araclar
+
 _RUN = Path('/run/user') / str(os.getuid()) / 'avenox-baglam'
 _ENV = {'claude': 'CLAUDE_CODE_SESSION_ID', 'codex': 'CODEX_THREAD_ID',
         'agy': 'ANTIGRAVITY_CONVERSATION_ID'}
@@ -104,7 +106,7 @@ def _exchange(key, record=None):
 
 def workspace_key(sid,name):
     client,start=_parent()
-    _check(client=='agy' and start and name in ('ara','oner','durdur'))
+    _check(client=='agy' and start and name in araclar.oturum_isteyenler())
     return _RUN / hashlib.sha256(f'mcp:{start}:{sid}:{name}'.encode()).hexdigest()
 
 
@@ -112,6 +114,7 @@ def bind_workspace(event):
     args=event['toolCall']['args']
     if str(args.get('ServerName','')).strip('"')!='avenox':return
     name=str(args.get('ToolName','')).strip('"')
+    if name not in araclar.oturum_isteyenler():return
     sid=event['conversationId']
     _check(sid==event.get('rootConversationId') and sid==os.getenv(_ENV['agy']))
     paths=event['workspacePaths']

@@ -4,7 +4,7 @@ import sys, os, json, fcntl, time
 from pathlib import Path
 from datetime import datetime
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import kes
+import ara,kes
 from yonet import manage,notes,project_key,require,Sensitive,safe
 
 ROOT=Path.home()/'Genel/ikinci-beyin/bekci'
@@ -16,20 +16,16 @@ def run(root,args):
     if cmd=='durum':
         print('Avenox | Opus | proje',key,'| erişilen not',sum(1 for _ in notes(root)))
     elif cmd in ('ara','arsiv'):
-        if cmd=='arsiv':print('Arşiv · salt okunur')
-        def fold(value):
-            return value.casefold().replace('i\u0307','i')
-        terms=fold(' '.join(args[1:])).split()
-        hits=0
-        for kind,path in notes(root,inactive=cmd=='arsiv'):
-            text=path.read_text()
-            if text.startswith('---\n'):text=text.split('---',2)[-1]
-            text=text.strip().removeprefix('# Karar').strip()
-            body=fold(text)
-            if all(term in body for term in terms):
-                print(json.dumps(dict(tur=kind,not_metni=text),ensure_ascii=False))
-                hits+=1
-                if hits>=20:break
+        rest=args[1:]
+        arsiv=cmd=='arsiv'
+        if cmd=='ara' and rest[:1]==['--arsiv']:arsiv,rest=True,rest[1:]
+        sorgu=' '.join(rest).strip()
+        if not sorgu:
+            print('Konu yaz.')
+            return 2
+        if arsiv:print('Arşiv · salt okunur')
+        hits=ara.ara(root,sorgu,Path.cwd(),arsiv=arsiv)
+        for h in hits:print(json.dumps(h,ensure_ascii=False))
         if not hits:print('Eşleşen not yok.')
     elif cmd in ('kararlar','oneriler'):
         path=root/('audit.jsonl' if cmd=='kararlar' else 'pool.jsonl')

@@ -13,12 +13,17 @@ import shlex
 import sys
 import warnings
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import araclar
+
 HOME = Path.home()
 BRAIN = HOME / 'Genel/ikinci-beyin'
 PROJECTS = HOME / '.claude' / 'projects'
 ROOTS = (BRAIN/'kasa', BRAIN/'avenox', BRAIN/'bekci',
          HOME/'.codex/memories', HOME/'.gemini/antigravity-cli/knowledge')
 PATCH = re.compile(r'^\*\*\* (?:Add File|Update File|Delete File|Move to):[ \t]*(.+)$', re.M)
+HAFIZA = re.compile(r'(?:^|\|)\s*(?:(?:~|\$HOME|' + re.escape(str(HOME)) + r')/\.local/bin/)?'
+                    + araclar.hafiza_deseni() + r'(?:\s|<|$)')
 REASON = 'Hafıza alanına doğrudan yazma kapalı. Kayıt için hafiza aracını kullan.'
 
 
@@ -209,7 +214,7 @@ def main():
                 for field,cmd in data.items():
                     if isinstance(cmd,list) and all(isinstance(w,str) for w in cmd):
                         cmd=cmd[-1] if len(cmd)>2 and cmd[-2].endswith('c') else ' '.join(cmd)
-                    if normalize(field) in ('command','cmd','commandline') and isinstance(cmd,str) and re.search(r'(?:^|\|)\s*(?:(?:~|\$HOME|'+re.escape(str(HOME))+r')/\.local/bin/)?hafiza\s+(?:oner|durdur)(?:\s|<|$)',cmd):
+                    if normalize(field) in ('command','cmd','commandline') and isinstance(cmd,str) and HAFIZA.search(cmd):
                         sys.path.insert(0,str(Path(__file__).resolve().parent))
                         import baglam
                         try:
