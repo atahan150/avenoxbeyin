@@ -19,7 +19,7 @@ def olc(root:Path,sorular:Path,cwd_kok:Path)->dict:
     root=Path(root)
     satirlar=[json.loads(s) for s in Path(sorular).read_text(encoding='utf-8').splitlines() if s.strip()]
     t=time.perf_counter()
-    istemci.engine(root,['sync'])
+    istemci.engine(root,['sync'],timeout=600)
     sync_ms=(time.perf_counter()-t)*1000
     bulunan={k:0 for k in TURLER};toplam={k:0 for k in TURLER}
     ihlal=0;toplam_ms=0.0

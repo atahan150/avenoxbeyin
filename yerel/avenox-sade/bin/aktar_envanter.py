@@ -56,7 +56,7 @@ def klasor_yolu(ad:str,kok:Path=Path('/'))->Path|None:
 
 def eleme_kosullari(k:Kaynak)->list[str]:
     cikti=[]
-    if k.on_bilgi and notlar.emekli_mi(k.on_bilgi.get('status')):cikti.append('emekli-status')
+    if k.on_bilgi and notlar.emekli_kaydi(k.on_bilgi):cikti.append('emekli-status')
     if k.on_bilgi:
         ob,_,celiski=normalize_privacy_metadata(k.on_bilgi)
         if celiski or ob.get('visibility')=='private':cikti.append('gizli')
@@ -135,8 +135,6 @@ def envanter(k:Kaynaklar,durum_kok:Path,kok:Path=Path('/'))->tuple[list[Kaynak],
     for n in sonuc:n.eleme=eleme_kosullari(n)
     return sonuc,atlanan
 
-_ATIF=re.compile(r'\.claude/projects/([^/\s"\'`<>()\[\]]+)/memory/([^/\s"\'`<>()\[\]|,;]+?\.md)')
-
 _AD=r'[^/\s"\'`<>()\[\]|,;]'
 _ATIF=re.compile(r'\.claude/projects/([^/\s"\'`<>()\[\]]+)/memory/('+_AD+r'+?\.md)')
 _CIPLAK=re.compile(r'`([^`/\s]+\.md)`')
@@ -144,7 +142,7 @@ _CIPLAK=re.compile(r'`([^`/\s]+\.md)`')
 def _ad_haritasi(claude_kok:Path)->dict[str,str|None]:
     h:dict[str,str|None]={}
     for f in sorted(Path(claude_kok).glob('*/memory/*.md')):
-        if f.is_symlink() or f.parent.parent.is_symlink() or f.parent.is_symlink():continue
+        if f.name=='MEMORY.md' or f.is_symlink() or f.parent.parent.is_symlink() or f.parent.is_symlink():continue
         h[f.name]=None if f.name in h else f.parent.parent.name+'/'+f.name
     return h
 

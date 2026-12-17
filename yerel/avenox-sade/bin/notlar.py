@@ -8,7 +8,7 @@ import istemci
 _MOTOR=str(istemci.D/'template/.claude/scripts')
 if _MOTOR not in sys.path:sys.path.insert(0,_MOTOR)
 from beyin_v3_sync import parse
-from beyin_v3 import RETIRED_STATUSES,_status_word
+from beyin_v3 import RETIRED_STATUSES,_status_word,_status_value
 
 KOKLER=('notes','wiki','arsiv')
 
@@ -54,10 +54,18 @@ def oku(vault:Path,yol:Path)->Not:
 def arsivde(n:Not)->bool:
     return n.durum=='arsiv' or _status_word(n.on_bilgi) in RETIRED_STATUSES
 
+def emekli_kaydi(ob:dict)->bool:
+    """Motorun okuduğu kuralla (status, boşsa durum) kayıt emekli mi."""
+    return _status_word(ob) in RETIRED_STATUSES
+
+def durum_degeri(ob:dict):
+    """Motorun okuduğu ham durum değeri (status, boşsa durum)."""
+    return _status_value(ob)
+
 def emekli_mi(deger)->bool:
     return _status_word({'status':deger}) in RETIRED_STATUSES
 
-def tara(vault:Path,*,arsiv:bool=False)->Iterator[Not]:
+def _gez(vault:Path)->Iterator[Not]:
     kok=Path(vault)
     for ust in KOKLER:
         taban=kok/ust
@@ -66,9 +74,18 @@ def tara(vault:Path,*,arsiv:bool=False)->Iterator[Not]:
             altlar[:]=sorted(a for a in altlar if not a.startswith('.'))
             for ad in sorted(dosyalar):
                 if ad.startswith('.') or not ad.endswith('.md'):continue
-                try:n=oku(kok,Path(dizin)/ad)
+                try:yield oku(kok,Path(dizin)/ad)
                 except (ValueError,OSError):continue
-                if arsivde(n)==arsiv:yield n
+
+def tara(vault:Path,*,arsiv:bool=False)->Iterator[Not]:
+    for n in _gez(vault):
+        if arsivde(n)==arsiv:yield n
+
+def tara_hepsi(vault:Path)->tuple[list[Not],list[Not]]:
+    """Tek geçişte (etkin notlar, arşiv notları)."""
+    etkin,arsiv=[],[]
+    for n in _gez(vault):(arsiv if arsivde(n) else etkin).append(n)
+    return etkin,arsiv
 
 def bugun_gecerli(n:Not,simdi:datetime)->bool:
     if n.kapsam!='gun' or not n.bitis:return False

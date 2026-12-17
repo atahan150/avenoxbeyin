@@ -81,6 +81,9 @@ class Paket(unittest.TestCase):
             for o in x:
                 self.assertEqual(len(o['metin']),3000)
                 self.assertEqual(len(o['adaylar'][0]['metin']),3000)
+    def test_ic_cit_iceren_cit_paketi_dusmez(self):
+        yanit='```json\n[{"id":"a","karar":"ekle","ekle_metni":"ornek:\\n```\\nx\\n```"}]\n```'
+        self.assertEqual(am._dizi(yanit)[0]['id'],'a')
     def test_en_cok(self):
         og=[{'id':str(i),'metin':'a'} for i in range(7)]
         self.assertEqual([len(x) for x in am.paketler(og,en_cok=3)],[3,3,1])
@@ -176,6 +179,15 @@ class Rapor(Taban):
         self.assertEqual((len(onay),len(sigmadi)),(30,5))
         pl=self.plan()
         self.assertEqual((len(pl['her_zaman_onay']),len(pl['her_zaman_sigmadi'])),(30,5))
+    def test_sigmayanlar_isaretlenebilir_satir(self):
+        for i in range(35):self.claude_not('-p','n%02d.md'%i,'x')
+        rapor=self.kuru(Sahte(notlar=lambda g:her_zaman('B'+g['id'],'özet '+g['id'])))
+        b=self.bolum(rapor,'Aday ama')
+        self.assertEqual(len([x for x in b if x.startswith('- [ ] ')]),5)
+    def test_wiki_hassas_klasor_elemede_listelenir(self):
+        self.yaz(self.kasa/'wiki/password-vault/x.md','---\ntitle: X\n---\ngovde\n')
+        rapor=self.kuru(Sahte())
+        self.assertTrue(any(x.startswith('- wiki/password-vault/x.md · hassas-klasor') for x in self.bolum(rapor,'Motor eleme')))
     def test_siralama_claude_once_sonra_yeni(self):
         self.claude_not('-p','eski.md','x');self.yaz(self.kasa/'wiki/w.md','govde\n')
         f=self.claude_not('-p','yeni.md','x');os.utime(f,(ESKI+500,ESKI+500))

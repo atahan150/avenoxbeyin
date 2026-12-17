@@ -20,6 +20,10 @@ class RaporVarHatasi(Exception):pass
 class KilitHatasi(Exception):pass
 class ManifestVarHatasi(Exception):pass
 class SyncHatasi(Exception):pass
+class OnayFazlaHatasi(Exception):
+    def __init__(self,n):
+        self.n=n
+        super().__init__('İşaretli her-zaman satırı %d; üst sınır %d. Fazlasının işaretini kaldır.'%(n,SINIR))
 class KaynakDegistiHatasi(Exception):
     def __init__(self,liste):
         self.liste=liste
@@ -36,9 +40,9 @@ def _hedef_dolu(hedef:Path)->list[Path]:
         if taban.is_dir():bulunan+=sorted(taban.rglob('*.md'))
     return bulunan
 
-def _yaz(yol:Path,veri,*,ustune=False):
-    """str ya da bytes yazar. Yarım kalan dosya (bu çağrının yarattığı) silinir; fsync yapılır."""
-    bayrak=os.O_WRONLY|os.O_CREAT|(os.O_TRUNC if ustune else os.O_EXCL)
+def _yaz(yol:Path,veri):
+    """str ya da bytes yazar (yeni dosya, O_EXCL). Yarım kalan dosya (bu çağrının yarattığı) silinir; fsync yapılır."""
+    bayrak=os.O_WRONLY|os.O_CREAT|os.O_EXCL
     fd=os.open(yol,bayrak,0o600)
     try:
         with os.fdopen(fd,'wb') as f:
@@ -46,10 +50,27 @@ def _yaz(yol:Path,veri,*,ustune=False):
             f.write(veri if isinstance(veri,bytes) else veri.encode('utf-8'))
             f.flush();os.fsync(f.fileno())
     except BaseException:
-        if not ustune:
-            try:os.unlink(yol)
-            except OSError:pass
+        try:os.unlink(yol)
+        except OSError:pass
         raise
+
+def _yerinde_yaz(yol:Path,veri:str):
+    """Var olan dosyayı atomik değiştirir: aynı klasörde 0600 geçici dosya, fsync, os.replace."""
+    yol=Path(yol)
+    fd,gecici=tempfile.mkstemp(dir=yol.parent,prefix='.'+yol.name+'.',suffix='.tmp')
+    try:
+        with os.fdopen(fd,'wb') as f:
+            os.fchmod(f.fileno(),0o600)
+            f.write(veri.encode('utf-8'))
+            f.flush();os.fsync(f.fileno())
+        os.replace(gecici,yol)
+    except BaseException:
+        try:os.unlink(gecici)
+        except OSError:pass
+        raise
+    dfd=os.open(yol.parent,os.O_RDONLY)
+    try:os.fsync(dfd)
+    finally:os.close(dfd)
 
 def _satir(s):return ' '.join(str(s).split())
 
@@ -70,12 +91,12 @@ def kuru(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,calistir=None,
     atiflar=ae.kasa_atiflari(k.kasa,claude_kok=k.claude_kok)
     kv=ae.kovalar(kaynaklar,ae.ESIK,atiflar)
     kova={n.goreli:ad for ad,l in kv.items() for n in l}
-    notlar=[n for n in kaynaklar if n.tur in ('claude','memory-fihrist')]
+    claude_notlari=[n for n in kaynaklar if n.tur in ('claude','memory-fihrist')]
     sayfalar=[n for n in kaynaklar if n.tur=='wiki']
     ogeler:dict[str,dict]={}
     gonder:list[ae.Kaynak]=[]
     sirlar=[]
-    for n in notlar:
+    for n in claude_notlari:
         o={'kaynak':n.tur,'klasor':n.klasor,'kova':kova.get(n.goreli),'mtime':n.mtime,'proje_yolu':n.proje}
         if n.sir>0:
             sirlar.append((n.goreli,n.sir));o.update(karar='arsiv-maskeli',sir=n.sir)
@@ -87,13 +108,14 @@ def kuru(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,calistir=None,
         ogeler[n.goreli]=o
     for n in kaynaklar:
         if n.tur=='raw' and n.sir>0:sirlar.append((n.goreli,n.sir))
-    eleme_takilan=[(n.goreli,n.eleme) for n in notlar if n.tur=='claude' and n.eleme]
+    eleme_takilan=[(n.goreli,n.eleme) for n in claude_notlari if n.tur=='claude' and n.eleme]
+    eleme_takilan+=[(p.goreli,['hassas-klasor']) for p in sayfalar if 'hassas-klasor' in p.eleme]
     emekli_gizli=[]
     gecerli:dict[str,ae.Kaynak]={}
     for p in sayfalar:
         if p.sir>0:sirlar.append((p.goreli,p.sir))
         if 'gizli' in p.eleme or 'emekli-status' in p.eleme:
-            emekli_gizli.append((p.goreli,'gizli' if 'gizli' in p.eleme else str(p.on_bilgi.get('status'))))
+            emekli_gizli.append((p.goreli,'gizli' if 'gizli' in p.eleme else str(notlar.durum_degeri(p.on_bilgi))))
         if not p.eleme:gecerli[p.goreli]=p
     maske={g:istemci.redact(p.govde,durum)[0] for g,p in gecerli.items()}
     sayac={'cagri':0,'yakin':0,'yakin_sure':0.0}
@@ -108,11 +130,11 @@ def kuru(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,calistir=None,
     gecici=tempfile.mkdtemp(prefix='aktar-kuru-')
     try:
         tk=Path(gecici)
-        for g,p in gecerli.items():
-            h=tk/'vault'/g;h.parent.mkdir(parents=True,exist_ok=True)
-            h.write_text(istemci.redact(p.yol.read_text(encoding='utf-8'),durum)[0],encoding='utf-8')
         ab=any(kova[n.goreli] in ('a','b') for n in gonder)
         if gecerli and ab:
+            for g,p in gecerli.items():
+                h=tk/'vault'/g;h.parent.mkdir(parents=True,exist_ok=True)
+                h.write_text(istemci.redact(p.yol.read_text(encoding='utf-8'),durum)[0],encoding='utf-8')
             istemci.engine(tk,['init'],timeout=120)
             istemci.engine(tk,['sync'],timeout=600)
         girdi=[]
@@ -175,12 +197,13 @@ def kuru(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,calistir=None,
     bolum('Sır nedeniyle maskelenenler',['- [ ] %s · %d işaret'%(g,c) for g,c in sirlar],'[x] = maskeli haliyle aktarılmasını onaylıyorum. Onaysız satır varsa uygulama durur.')
     bolum('Emekli/gizli işaretli kasa sayfaları',['- [ ] %s · %s · etkin yap'%(g,d) for g,d in emekli_gizli],
           '[x] = etkin; işaretsiz = arşiv. Gizli işaretli sayfada [x] yalnız `durum: etkin` yazar, gizlilik işaretini kaldırmaz (motor aramaya yine almaz).')
-    bolum('Motor eleme koşuluna takılanlar',['- %s · %s'%(g,', '.join(e)) for g,e in eleme_takilan],'Bu notlar modele gitmeden arşive alınır.')
+    bolum('Motor eleme koşuluna takılanlar',['- %s · %s'%(g,', '.join(e)) for g,e in eleme_takilan],'Claude notları modele gitmeden arşive alınır; kasa sayfaları (hassas klasör) aktarılır ama kural çıkarımına girmez.')
     bolum('Ekle / sayfaya kat',['- %s · %s · %s'%(a,o['karar'],_satir(o['baslik'] if o['karar']=='ekle' else o['hedef'])) for a,o in ogeler.items() if o['kaynak']=='claude' and o['karar'] in ('ekle','sayfaya-kat')])
     bolum('Sınıflandırılamayanlar',['- '+a for a in sinifsiz])
     bolum('İkili ham dosyalar (süzülmedi)',['- '+g for g in ikili])
     bolum('Arşiv (klasör bazında sayı)',['- %s · %d'%(d,c) for d,c in sorted(arsiv.items())])
-    bolum('Aday ama sığmadı',['- %s · %s'%(a,_satir(ogeler[a]['ozet'])) for a in sigmadi])
+    bolum('Aday ama sığmadı',['- [ ] %s · %s'%(a,_satir(ogeler[a]['ozet'])) for a in sigmadi],
+          'Sahip seçer: [x] koyduğun satır da her-zaman olur. İşaretli toplam (yukarıdakilerle) en çok %d olabilir.'%SINIR)
     durum.mkdir(mode=0o700,exist_ok=True)
     rapor_dizini.mkdir(mode=0o700,parents=True,exist_ok=True)
     _yaz(plan_yolu,json.dumps(plan,ensure_ascii=False,indent=1))
@@ -203,8 +226,8 @@ _KUTU=re.compile(r'^- \[([ xX])\] (.*)$')
 
 def _onaylar(rapor:Path,plan:dict)->dict[str,dict[str,tuple[bool,str]]]:
     """Rapordaki onay satırları: bölüm -> {anahtar: (işaretli, anahtardan sonraki metin)}."""
-    anahtarlar={'her':list(plan['her_zaman_onay']),'sir':list(plan['sirlar']),'emekli':list(plan['emekli_gizli'])}
-    onek={'Her zaman adayları':'her','Sır nedeniyle maskelenenler':'sir','Emekli/gizli işaretli kasa sayfaları':'emekli'}
+    anahtarlar={'her':list(plan['her_zaman_onay'])+list(plan.get('her_zaman_sigmadi') or []),'sir':list(plan['sirlar']),'emekli':list(plan['emekli_gizli'])}
+    onek={'Her zaman adayları':'her','Aday ama sığmadı':'her','Sır nedeniyle maskelenenler':'sir','Emekli/gizli işaretli kasa sayfaları':'emekli'}
     sonuc={'her':{},'sir':{},'emekli':{}};kimlik=None
     for satir in Path(rapor).read_text(encoding='utf-8').splitlines():
         if satir.startswith('## '):kimlik=onek.get(satir[3:].strip());continue
@@ -233,7 +256,7 @@ def _uyari_yaz(rapor:Path,uyarilar:list[str]):
     i=m.find('\n## Uygulama uyarıları')
     if i>=0:m=m[:i]
     m=m.rstrip('\n')+'\n\n## Uygulama uyarıları\n\n'+'\n'.join(uyarilar or ['(yok)'])+'\n'
-    _yaz(rapor,m,ustune=True)
+    _yerinde_yaz(rapor,m)
 
 def _sync(hedef:Path,uyarilar:list[str])->bool:
     try:cikti=istemci.engine(Path(hedef),['sync'],timeout=600)
@@ -250,7 +273,8 @@ def _taze(metin:str,alanlar:dict)->str:
     """Metni ayrıştırmadan başına yeni JSON ön bilgi bloğu koyar."""
     return notlar._json_blok({a:v for a,v in alanlar.items() if v is not None},'\n')+metin
 
-def uygula(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,kok:Path=Path('/'))->Path:
+def uygula(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,kok:Path=Path('/'),sonuc:dict|None=None)->Path:
+    """`sonuc` verilirse `sync_temiz` (motor sync başarılı ve uyarısız mı) yazılır."""
     hedef_kok=Path(hedef_kok);rapor_dizini=Path(rapor_dizini)
     durum=hedef_kok/'state'
     vault=hedef_kok/'vault'
@@ -269,6 +293,8 @@ def uygula(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,kok:Path=Pat
         onay=_onaylar(rapor_yolu,plan)
         eksik=[a for a in plan['sirlar'] if not onay['sir'].get(a,(False,))[0]]
         if eksik:raise OnayEksikHatasi(eksik)
+        isaretli_her=sum(1 for v in onay['her'].values() if v[0])
+        if isaretli_her>SINIR:raise OnayFazlaHatasi(isaretli_her)
         uyarilar:list[str]=[]
         atiflar=ae.kasa_atiflari(k.kasa,claude_kok=k.claude_kok)
         sha_kaynak={n.goreli:n.sha256 for n in kaynaklar}
@@ -294,10 +320,10 @@ def uygula(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,kok:Path=Pat
             kap,proje=ae.kasa_kapsami(n,atiflar,kok)
             al={'kapsam':kap,'proje':proje,'yukle':'arandiginda','aktarim':parti}
             if n.goreli in plan['emekli_gizli']:
-                st=n.on_bilgi.get('status')
+                st=notlar.durum_degeri(n.on_bilgi)
                 if isaretli('emekli',n.goreli):
                     al['durum']='etkin'
-                    if notlar.emekli_mi(st):al['onceki_status']=str(st);al['status']=None
+                    if notlar.emekli_kaydi(n.on_bilgi):al['onceki_status']=str(st);al['status']=None
                 else:
                     al.update(durum='arsiv',status='arsiv',onceki_status=None if st is None else str(st))
             else:al['durum']='etkin'
@@ -353,7 +379,7 @@ def uygula(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,kok:Path=Pat
                     u='- Hassas klasör adı değişti: %s -> arsiv/claude/%s/'%(n.klasor,klasor)
                     if u not in uyarilar:uyarilar.append(u)
                 def arsiv_metni(n=n,hassas=hassas):
-                    st=n.on_bilgi.get('status')
+                    st=notlar.durum_degeri(n.on_bilgi)
                     al={'kapsam':'proje' if n.proje and not hassas else 'genel','proje':None if hassas else n.proje,'durum':'arsiv','status':'arsiv',
                         'onceki_status':None if st is None else str(st),'kaynak':[n.goreli],'aktarim':parti}
                     metin=maske(bayt(n))
@@ -362,10 +388,11 @@ def uygula(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,kok:Path=Pat
                         uyarilar.append('- bozuk ön bilgi, yeni blok eklendi: '+n.goreli);return _taze(metin,al)
                 yield 'vault/arsiv/claude/%s/%s'%(klasor,n.yol.name),arsiv_metni,n.goreli
         # 1. geçiş: bütün yollar ve son baytlar bellekte hazırlanır; hata olursa hiçbir şey yazılmaz
-        hazir=[]
+        hazir=[];gorulen:set[str]=set()
         for goreli_hedef,uret,kaynak in isler():
             yol=_hedef_yol(hedef_kok,goreli_hedef)
-            if yol.exists() or yol.is_symlink():raise FileExistsError(str(yol))
+            if yol.exists() or yol.is_symlink() or str(yol) in gorulen:raise FileExistsError(str(yol))
+            gorulen.add(str(yol))
             veri=uret()
             veri=veri if isinstance(veri,bytes) else veri.encode('utf-8')
             hazir.append((goreli_hedef,yol,veri,hashlib.sha256(veri).hexdigest(),kaynak))
@@ -378,7 +405,9 @@ def uygula(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,kok:Path=Pat
                 mf.flush();os.fsync(mf.fileno())
                 _dizinler(vault,yol)
                 _yaz(yol,veri)
-        _sync(hedef_kok,uyarilar)
+        n0=len(uyarilar)
+        temiz=_sync(hedef_kok,uyarilar) and len(uyarilar)==n0
+        if sonuc is not None:sonuc['sync_temiz']=temiz
         _uyari_yaz(rapor_yolu,uyarilar)
     return manifest_yolu
 
@@ -427,10 +456,19 @@ def main(argv=None)->int:
                 print('Değişen dosya var, hiçbir şey silinmedi:');[print(x) for x in d];return 2
             print('Geri alındı: '+n.parti);return 0
         k=Kaynaklar(n.claude_kok,n.kasa)
-        print((kuru if n.komut=='kuru' else uygula)(k,n.hedef,rapor,n.parti))
+        if n.komut=='kuru':
+            print(kuru(k,n.hedef,rapor,n.parti));return 0
+        sonuc={}
+        print(uygula(k,n.hedef,rapor,n.parti,sonuc=sonuc))
+        if not sonuc.get('sync_temiz'):
+            print('UYARI: dosyalar yazıldı ama motor sync başarısız ya da uyarılı; ayrıntı raporun "Uygulama uyarıları" bölümünde. '
+                  'Dosyalar geri alınmadı; istersen `aktar.py geri %s` çalıştır.'%n.parti,file=sys.stderr)
+            return 1
         return 0
-    except (HedefDoluHatasi,DondurmaYokHatasi,RaporVarHatasi,KilitHatasi,ManifestVarHatasi,KaynakDegistiHatasi,OnayEksikHatasi,SyncHatasi) as e:
+    except (HedefDoluHatasi,DondurmaYokHatasi,RaporVarHatasi,KilitHatasi,ManifestVarHatasi,KaynakDegistiHatasi,OnayEksikHatasi,OnayFazlaHatasi,SyncHatasi) as e:
         print(str(e),file=sys.stderr);return 1
+    except am.KotaHatasi as e:
+        print('Model kotası ya da sınırı doldu (%s); sonra yeniden dene. Hiçbir şey yazılmadı.'%e,file=sys.stderr);return 2
     except FileNotFoundError as e:
         print('Dosya bulunamadı: %s'%e.filename,file=sys.stderr);return 1
 

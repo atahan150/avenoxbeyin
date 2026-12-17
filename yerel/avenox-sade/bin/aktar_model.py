@@ -85,7 +85,12 @@ def _dizi(metin:str):
     ok,v=_json_dizi(aday.strip())
     if ok:return v
     i,j=aday.find('['),aday.rfind(']')
-    if 0<=i<j:return _json_dizi(aday[i:j+1])[1]
+    if 0<=i<j:
+        v=_json_dizi(aday[i:j+1])[1]
+        if v is not None:return v
+    if m:  # çit içi ayrıştırılamadı (öğe metninde iç çit olabilir): tam metinde dene
+        i,j=metin.find('['),metin.rfind(']')
+        if 0<=i<j:return _json_dizi(metin[i:j+1])[1]
     return None
 
 def _cagir(sistem,paket,calistir):

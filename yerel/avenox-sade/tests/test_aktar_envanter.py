@@ -45,6 +45,16 @@ class Envanter(Taban):
         self.assertEqual(self.bul('-p/b.md').eleme,['gizli'])
         self.assertEqual(self.bul('-p/c.md').eleme,[])
         self.assertEqual(self.bul('-home-u-kasa-x/d.md').eleme,['hassas-klasor'])
+    def test_eleme_durum_alani_motor_kuraliyla(self):
+        self.claude_not('-p','a.md','---\ndurum: eski\n---\nx\n')
+        self.claude_not('-p','b.md','---\nstatus: active\ndurum: eski\n---\nx\n')
+        self.claude_not('-p','c.md','---\ndurum: etkin\n---\nx\n')
+        self.assertEqual(self.bul('-p/a.md').eleme,['emekli-status'])
+        self.assertEqual(self.bul('-p/b.md').eleme,[])
+        self.assertEqual(self.bul('-p/c.md').eleme,[])
+    def test_memory_md_ad_haritasinda_yok(self):
+        self.claude_not('-p','MEMORY.md','x');self.claude_not('-p','a.md','x')
+        self.assertEqual(ae._ad_haritasi(self.claude),{'a.md':'-p/a.md'})
     def test_kovalar(self):
         esik=datetime(2026,12,12,12,tzinfo=timezone.utc).astimezone()
         yeni=self.claude_not('-p','yeni.md','x');os.utime(yeni,(esik.timestamp()+100,esik.timestamp()+100))

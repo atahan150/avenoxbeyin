@@ -292,6 +292,86 @@ class YamlZor(Uyg):
         with mock.patch.object(aktar.istemci,'engine',return_value={'conflicts':[],'status':'degraded','warnings':['w']}):
             with self.assertRaises(aktar.SyncHatasi):aktar.geri(self.hedef,'t1')
 
+class Onay(Uyg):
+    def _otuz_bes(self):
+        for i in range(35):self.claude_not(PROJE,'n%02d.md'%i,'---\nname: N%02d\ntype: feedback\n---\ngovde %02d\n'%(i,i))
+        return Sahte(notlar=lambda g:her_zaman('B'+g['id'],'özet '+g['id']))
+    def test_sigmayan_satir_isaretlenirse_her_zaman_olur(self):
+        r=self.kuru(self._otuz_bes())
+        sigmadi=self.plan()['her_zaman_sigmadi'][0]
+        self.isaretle(r,sigmadi)
+        self.uygula()
+        n=self.oku('notes/'+notlar.dosya_adi(self.plan()['ogeler'][sigmadi]['baslik']))
+        self.assertEqual(n.yukle,'her-zaman');self.assertEqual(n.ozet,'özet '+sigmadi)
+    def test_isaretli_30u_asarsa_durur(self):
+        r=self.kuru(self._otuz_bes())
+        pl=self.plan()
+        self.isaretle(r,*(pl['her_zaman_onay']+pl['her_zaman_sigmadi'][:1]))
+        with self.assertRaises(aktar.OnayFazlaHatasi):self.uygula()
+        self.assertEqual(agac(self.vault()),{})
+        self.assertFalse((self.hedef/'state/aktarim-t1.jsonl').exists())
+
+class Rapor(Uyg):
+    def test_rapor_atomik_degisir_ve_hata_eskiyi_korur(self):
+        r=self.hazir()
+        once=r.read_text(encoding='utf-8');ino=r.stat().st_ino
+        with mock.patch.object(aktar.os,'replace',side_effect=OSError('disk')):
+            with self.assertRaises(OSError):aktar._uyari_yaz(r,['- x'])
+        self.assertEqual(r.read_text(encoding='utf-8'),once)
+        self.assertEqual([p.name for p in r.parent.iterdir()],[r.name])
+        aktar._uyari_yaz(r,['- x'])
+        self.assertIn('- x',r.read_text(encoding='utf-8'))
+        self.assertNotEqual(r.stat().st_ino,ino)
+        self.assertEqual(r.stat().st_mode&0o777,0o600)
+
+class EmekliDurum(Uyg):
+    def test_durum_eski_sayfa_dirilmez(self):
+        self.yaz(self.kasa/'wiki/concepts/d.md','---\ntitle: D\ndurum: eski\n---\neski gövde\n')
+        self.kaynak();r=self.kuru(self.modelle())
+        self.assertTrue(any(x.startswith('- [ ] wiki/concepts/d.md · eski') for x in Path(r).read_text(encoding='utf-8').splitlines()))
+        self.uygula()
+        d=self.oku('wiki/concepts/d.md')
+        self.assertEqual(d.durum,'arsiv');self.assertEqual(d.on_bilgi['onceki_status'],'eski')
+        self.assertTrue(notlar.arsivde(d))
+    def test_durum_eski_sayfa_onayli_etkin(self):
+        self.yaz(self.kasa/'wiki/concepts/d.md','---\ntitle: D\ndurum: eski\n---\neski gövde\n')
+        self.kaynak();r=self.kuru(self.modelle());self.isaretle(r,'wiki/concepts/d.md')
+        self.uygula()
+        d=self.oku('wiki/concepts/d.md')
+        self.assertFalse(notlar.arsivde(d));self.assertEqual(d.on_bilgi['onceki_status'],'eski')
+
+class Cikis(Uyg):
+    def cli(self,*a):
+        import io,contextlib
+        o,e=io.StringIO(),io.StringIO()
+        with contextlib.redirect_stdout(o),contextlib.redirect_stderr(e):
+            kod=aktar.main(list(a)+['--hedef',str(self.hedef),'--claude-kok',str(self.claude),'--kasa',str(self.kasa),'--rapor-dizini',str(self.rapor)])
+        return kod,o.getvalue(),e.getvalue()
+    def test_sync_uyarili_cikis_1_manifest_basilir(self):
+        self.hazir()
+        with mock.patch.object(aktar.istemci,'engine',return_value={'conflicts':[],'status':'degraded','warnings':['w']}):
+            kod,o,e=self.cli('uygula','t1')
+        self.assertEqual(kod,1)
+        self.assertIn('aktarim-t1.jsonl',o);self.assertIn('UYARI',e);self.assertIn('geri',e)
+        self.assertTrue((self.hedef/'state/aktarim-t1.jsonl').is_file())
+    def test_sync_temizse_cikis_0(self):
+        self.hazir()
+        kod,o,e=self.cli('uygula','t1')
+        self.assertEqual((kod,e),(0,''))
+    def test_kota_cikis_2(self):
+        self.kaynak()
+        with mock.patch.object(aktar,'kuru',side_effect=aktar.am.KotaHatasi('kota')):
+            kod,o,e=self.cli('kuru','t1')
+        self.assertEqual(kod,2);self.assertIn('kota',e.lower());self.assertNotIn('Traceback',e)
+
+class Cakisma(Uyg):
+    def test_hedef_yollari_cakisirsa_yazmadan_durur(self):
+        self.hazir()
+        ortak=self.hedef/'vault/notes/ortak.md'
+        with mock.patch.object(aktar,'_hedef_yol',return_value=ortak):
+            with self.assertRaises(FileExistsError):self.uygula()
+        self.assertEqual(agac(self.vault()),{})
+
 class Motor(Uyg):
     def test_uygula_motor_sync(self):
         self.hazir(None,'%s/a.md'%PROJE)
