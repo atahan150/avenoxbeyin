@@ -1,0 +1,197 @@
+import sys, json, shutil, tempfile, unittest
+from pathlib import Path
+from unittest import mock
+BIN=Path(__file__).resolve().parents[1]/'bin'
+sys.path.insert(0,str(BIN))
+import istemci, notlar, yonet
+from extras.bekci import portal
+
+CUMLE="create'te load alanını yalnız kullanıcı açıkça her zaman hatırlanmasını ya da kural olarak tutulmasını istediyse her-zaman yap ve kısa ozet yaz; aksi halde arandiginda."
+
+def ob(**k):
+    return '---\n'+json.dumps(k,ensure_ascii=False)+'\n---\n'
+
+class Taban(unittest.TestCase):
+    def setUp(self):
+        self.tmp=Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree,self.tmp,True)
+        self.root=self.tmp/'bekci'
+        self.root.mkdir(mode=0o700)
+        self.home=self.tmp/'home'
+        self.cwd=self.home/'is'/'proje'
+        self.cwd.mkdir(parents=True)
+        for p in (mock.patch.object(Path,'home',return_value=self.home),mock.patch.object(Path,'cwd',return_value=self.cwd)):
+            p.start();self.addCleanup(p.stop)
+        istemci.engine(self.root,['init'])
+        self.v=self.root/'vault'
+    def yaz(self,yol,metin):
+        p=self.v/yol
+        p.parent.mkdir(parents=True,exist_ok=True)
+        p.write_text(metin,encoding='utf-8')
+    def okuma(self,yol):
+        return (self.v/yol).read_text(encoding='utf-8')
+    def esitle(self):
+        r=istemci.engine(self.root,['sync'])
+        self.assertEqual(r['conflicts'],[])
+        self.assertEqual(r['status'],'succeeded')
+    def dizinde(self,kimlik,sorgu):
+        r=istemci.engine(self.root,['context','--list','--limit','32','--',sorgu])
+        return kimlik in [x['source'] for x in r['records']]
+    def review(self):
+        r=yonet.Review(self.root,('bir kullanıcı mesajı',))
+        r.call('history',dict(query='',page='1'))
+        return r
+    def karar(self,r,ad,a):
+        self.assertEqual(r.call(ad,a)['status'],'staged')
+        return r.commit()
+    def kimlik_ref(self,r,kimlik,arsiv=False):
+        r.call('archived' if arsiv else 'search',dict(query='',page='1'))
+        for k,(s,n) in r.refs.items():
+            if n.kimlik==kimlik:return k
+        raise AssertionError(kimlik)
+    def oku_hepsi(self,r,ref):
+        i=1
+        while r.call('read',dict(id=ref,page=str(i)))['more']:i+=1
+    def yarat(self,**k):
+        a=dict(scope='project',text='Kısa karar metni',reason='r',load='arandiginda',ozet='-')
+        a.update(k)
+        r=self.review();r.call('search',dict(query='',page='1'))
+        return self.karar(r,'create',a)
+
+class Olustur(Taban):
+    def test_create_notes_yolu_ve_on_bilgi(self):
+        self.yarat(text='Mavi tema tercih edilir\n\nayrıntı')
+        n=notlar.oku(self.v,'notes/Mavi tema tercih edilir.md')
+        self.assertEqual(n.kapsam,'proje')
+        self.assertEqual(n.proje,str(self.cwd))
+        self.assertEqual(n.yukle,'arandiginda')
+        self.assertEqual(n.durum,'etkin')
+        self.assertEqual(n.govde.count('ayrıntı'),1)
+        self.assertIn('# Mavi tema tercih edilir\n\n',n.govde)
+        self.esitle()
+        satir=json.loads((self.root/'audit.jsonl').read_text().splitlines()[-1])
+        self.assertEqual(satir['ref'],'notes/Mavi tema tercih edilir.md')
+        self.assertTrue(self.dizinde('notes/Mavi tema tercih edilir.md','mavi'))
+    def test_create_global_ve_her_zaman(self):
+        self.yarat(scope='global',text='Genel kural',load='her-zaman',ozet='Kısa özet')
+        n=notlar.oku(self.v,'notes/Genel kural.md')
+        self.assertEqual((n.kapsam,n.proje,n.yukle,n.ozet),('genel',None,'her-zaman','Kısa özet'))
+    def test_create_her_zaman_ozetsiz_reddedilir(self):
+        r=self.review();r.call('search',dict(query='',page='1'))
+        for load,ozet in (('her-zaman','-'),('her-zaman','a'*121),('arandiginda','gereksiz')):
+            with self.assertRaises(ValueError):
+                r.call('create',dict(scope='project',text='x',reason='r',load=load,ozet=ozet))
+    def test_create_portal_yolu(self):
+        a=dict(scope='project',text='x',reason='y',load='arandiginda',ozet='-')
+        self.assertEqual(portal.tool(dict(name='create',arguments=a))[0],'create')
+    def test_create_baslik_cakismasi(self):
+        self.yarat(text='Aynı başlık')
+        self.yarat(text='Aynı başlık')
+        self.assertTrue((self.v/'notes/Aynı başlık.md').exists())
+        self.assertTrue((self.v/'notes/Aynı başlık (2).md').exists())
+        self.esitle()
+    def test_today_tercih(self):
+        self.yarat(scope='today',text='Bugünlük tercih')
+        n=notlar.oku(self.v,'notes/Bugünlük tercih.md')
+        self.assertEqual(n.kapsam,'gun')
+        self.assertEqual(n.on_bilgi['kind'],'preference')
+        self.assertTrue(n.bitis)
+        self.esitle()
+    def test_policy_cumlesi(self):
+        self.assertTrue(yonet.POLICY.endswith(CUMLE))
+
+class Temizlik(Taban):
+    def arsivle(self,kimlik):
+        r=self.review();r.call('search',dict(query='',page='1'))
+        ref=self.kimlik_ref(r,kimlik);self.oku_hepsi(r,ref)
+        return self.karar(r,'archive',dict(ids=ref,reason='r'))
+    def geri(self,kimlik):
+        r=self.review();r.call('search',dict(query='',page='1'))
+        ref=self.kimlik_ref(r,kimlik,True);self.oku_hepsi(r,ref)
+        return self.karar(r,'restore',dict(ids=ref,reason='r'))
+    def test_arsivle_on_bilgisiz_not(self):
+        self.yaz('notes/elle.md','# Elle\n\ngövde metni\n')
+        self.esitle()
+        self.arsivle('notes/elle.md')
+        m=self.okuma('notes/elle.md')
+        self.assertEqual(m.count('gövde metni'),1)
+        self.assertTrue(m.endswith('# Elle\n\ngövde metni\n'))
+        self.assertTrue(notlar.arsivde(notlar.oku(self.v,'notes/elle.md')))
+        self.esitle()
+    def gidis_donus(self,kimlik,status,sorgu):
+        self.arsivle(kimlik)
+        n=notlar.oku(self.v,kimlik)
+        self.assertEqual((n.on_bilgi['durum'],n.on_bilgi['status'],n.on_bilgi['onceki_status']),('arsiv','arsiv',status))
+        self.esitle()
+        self.assertEqual(self.geri(kimlik),'restore')
+        n=notlar.oku(self.v,kimlik)
+        self.assertEqual((n.on_bilgi.get('status'),n.on_bilgi['durum']),(status,'etkin'))
+        self.assertNotIn('onceki_status',n.on_bilgi)
+        self.assertFalse(notlar.arsivde(n))
+        self.esitle()
+        self.assertTrue(self.dizinde(kimlik,sorgu))
+    def test_archive_restore_json_on_bilgi(self):
+        self.yaz('notes/j.md',ob(title='Jota',kapsam='genel',status='developing')+'# Jota\n\ngövdecik\n')
+        self.esitle()
+        self.gidis_donus('notes/j.md','developing','gövdecik')
+    def test_archive_restore_yaml_on_bilgi(self):
+        self.yaz('notes/y.md','---\ntitle: Yota\nkapsam: genel\nstatus: developing\n---\n# Yota\n\ngövdecik\n')
+        self.esitle()
+        self.gidis_donus('notes/y.md','developing','gövdecik')
+    def test_archive_restore_motorla_yaratilan(self):
+        self.yarat(text='Motor notu')
+        self.arsivle('notes/Motor notu.md')
+        self.esitle()
+        self.assertEqual(self.geri('notes/Motor notu.md'),'restore')
+        self.esitle()
+        self.assertTrue(self.dizinde('notes/Motor notu.md','motor'))
+    def test_restore_emekli_onceki_status(self):
+        self.yaz('arsiv/claude/e/MEMORY.md',ob(title='Emekli',kapsam='genel',durum='arsiv',status='arsiv',onceki_status='superseded')+'# Emekli\n\nzürafa metni\n')
+        self.esitle()
+        self.geri('arsiv/claude/e/MEMORY.md')
+        n=notlar.oku(self.v,'arsiv/claude/e/MEMORY.md')
+        self.assertNotIn('status',n.on_bilgi)
+        self.assertEqual(n.durum,'etkin')
+        self.assertFalse(notlar.arsivde(n))
+        self.esitle()
+        rows=self.review().call('search',dict(query='zürafa',page='1'))['rows']
+        self.assertEqual(len(rows),1)
+    def test_restore_aktarimla_arsivlenen(self):
+        for k in 'ab':
+            self.yaz(f'arsiv/claude/{k}/MEMORY.md',ob(title='Eski '+k,kapsam='genel',durum='arsiv',status='arsiv')+f'# Eski {k}\n\nmetin {k}\n')
+        self.esitle()
+        self.assertEqual(self.geri('arsiv/claude/a/MEMORY.md'),'restore')
+        self.assertFalse(notlar.arsivde(notlar.oku(self.v,'arsiv/claude/a/MEMORY.md')))
+        self.assertTrue(notlar.arsivde(notlar.oku(self.v,'arsiv/claude/b/MEMORY.md')))
+    def test_merge_fazlalik_arsivlenir(self):
+        self.yaz('notes/k.md',ob(title='Korunan',kapsam='genel')+'# Korunan\n\nA B\n')
+        self.yaz('notes/f.md',ob(title='Fazla',kapsam='genel')+'# Fazla\n\nA\n')
+        self.esitle()
+        r=self.review()
+        k=self.kimlik_ref(r,'notes/k.md');f=self.kimlik_ref(r,'notes/f.md')
+        self.oku_hepsi(r,k);self.oku_hepsi(r,f)
+        self.karar(r,'merge',dict(ids=f,keep=k,reason='r'))
+        self.assertTrue(notlar.arsivde(notlar.oku(self.v,'notes/f.md')))
+        self.assertFalse(notlar.arsivde(notlar.oku(self.v,'notes/k.md')))
+        self.esitle()
+
+class Arama(Taban):
+    def test_search_bos_sorgu(self):
+        self.yaz('notes/a.md',ob(title='A',kapsam='proje',proje=str(self.cwd))+'alfa\n')
+        self.yaz('notes/b.md',ob(title='B',kapsam='genel')+'beta\n')
+        self.yaz('notes/c.md',ob(title='C',kapsam='proje',proje=str(self.home/'baska'))+'gama\n')
+        r=self.review()
+        with mock.patch.object(yonet.ara,'ara',side_effect=AssertionError) as m:
+            for q in ('','*'):
+                rows=r.call('search',dict(query=q,page='1'))['rows']
+                self.assertEqual(sorted(x['scope'] for x in rows),['global','project'])
+        m.assert_not_called()
+    def test_search_motorla(self):
+        self.yaz('notes/a.md',ob(title='Parfüm',kapsam='proje',proje=str(self.cwd))+'Parfümler hakkında kural\n')
+        self.yaz('notes/c.md',ob(title='Diğer',kapsam='proje',proje=str(self.home/'baska'))+'Parfümler hakkında başka kural\n')
+        self.esitle()
+        rows=self.review().call('search',dict(query='parfümün',page='1'))['rows']
+        self.assertEqual([x['scope'] for x in rows],['project'])
+        self.assertTrue(rows[0]['match'])
+
+if __name__=='__main__':unittest.main()
