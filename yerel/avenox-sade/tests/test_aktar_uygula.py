@@ -133,6 +133,13 @@ class Yazim(Uyg):
         with self.assertRaises(aktar.KaynakDegistiHatasi) as c:self.uygula()
         self.assertIn('%s/b.md'%PROJE,c.exception.liste)
         self.assertEqual(agac(self.vault()),{})
+    def test_dondurma_yoksa_uygula_durur(self):
+        self.hazir()
+        aktar.kes.coz(self.hedef)
+        with self.assertRaises(aktar.DondurmaYokHatasi):self.uygula()
+        self.assertEqual(agac(self.vault()),{})
+        self.assertFalse((self.hedef/'state/aktarim-t1.jsonl').exists())
+        self.assertFalse((self.hedef/'write.lock').exists())
     def test_hedef_doluysa_durur(self):
         self.hazir()
         self.yaz(self.vault()/'notes/x.md','x')

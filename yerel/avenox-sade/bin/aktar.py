@@ -245,6 +245,7 @@ def uygula(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,kok:Path=Pat
     durum=hedef_kok/'state'
     vault=hedef_kok/'vault'
     manifest_yolu=durum/('aktarim-%s.jsonl'%parti)
+    if not kes.donuk(hedef_kok):raise DondurmaYokHatasi('Yazma dondurulmadan uygulama yapılmaz.')
     with _kilitler(hedef_kok):
         dolu=_hedef_dolu(hedef_kok)
         if dolu:raise HedefDoluHatasi(dolu)
