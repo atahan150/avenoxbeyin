@@ -54,6 +54,9 @@ def oku(vault:Path,yol:Path)->Not:
 def arsivde(n:Not)->bool:
     return n.durum=='arsiv' or _status_word(n.on_bilgi) in RETIRED_STATUSES
 
+def emekli_mi(deger)->bool:
+    return _status_word({'status':deger}) in RETIRED_STATUSES
+
 def tara(vault:Path,*,arsiv:bool=False)->Iterator[Not]:
     kok=Path(vault)
     for ust in KOKLER:

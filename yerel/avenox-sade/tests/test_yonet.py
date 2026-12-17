@@ -78,7 +78,7 @@ class Olustur(Taban):
         self.assertEqual((n.kapsam,n.proje,n.yukle,n.ozet),('genel',None,'her-zaman','Kısa özet'))
     def test_create_her_zaman_ozetsiz_reddedilir(self):
         r=self.review();r.call('search',dict(query='',page='1'))
-        for load,ozet in (('her-zaman','-'),('her-zaman','a'*121),('arandiginda','gereksiz')):
+        for load,ozet in (('her-zaman','-'),('her-zaman','   '),('her-zaman','a'*121),('arandiginda','gereksiz')):
             with self.assertRaises(ValueError):
                 r.call('create',dict(scope='project',text='x',reason='r',load=load,ozet=ozet))
     def test_create_portal_yolu(self):
@@ -176,6 +176,12 @@ class Temizlik(Taban):
         self.esitle()
 
 class Arama(Taban):
+    def test_tuhaf_kapsam_global(self):
+        self.yaz('notes/t.md',ob(title='Tuhaf',kapsam='garip',proje=str(self.home/'baska'))+'x\n')
+        self.yaz('notes/u.md',ob(title='Projesiz',kapsam='proje')+'y\n')
+        got=dict((n.kimlik,s) for s,n in yonet.notes(self.root))
+        self.assertEqual(got,{'notes/t.md':'global','notes/u.md':'global'})
+
     def test_search_bos_sorgu(self):
         self.yaz('notes/a.md',ob(title='A',kapsam='proje',proje=str(self.cwd))+'alfa\n')
         self.yaz('notes/b.md',ob(title='B',kapsam='genel')+'beta\n')

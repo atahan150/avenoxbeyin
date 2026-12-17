@@ -74,8 +74,7 @@ def notes(root,inactive=False):
     for n in notlar.tara(Path(root)/'vault',arsiv=inactive):
         i=notlar.seviye_sirasi(n,levels)
         if i is None:continue
-        if n.kapsam=='genel' or not n.proje:
-            if n.kapsam in ('proje','gun'):continue
+        if n.kapsam not in ('proje','gun') or not n.proje:
             yield 'global',n;continue
         local=Path(n.proje)==current
         if inactive and not local:continue
@@ -166,7 +165,7 @@ class Review:
             require(a['load'] in ('her-zaman','arandiginda'))
             if a['scope']!='suggestion':
                 ozet=a['ozet'].strip()
-                require(ozet=='-' if a['load']=='arandiginda' else ozet!='-' and len(ozet)<=120)
+                require(ozet=='-' if a['load']=='arandiginda' else bool(ozet) and ozet!='-' and len(ozet)<=120)
         else:require(name=='reject')
         self.decision=(name,a)
         return dict(status='staged')
@@ -265,16 +264,15 @@ class Review:
             status=ob.get('status')
             if name=='restore':
                 onceki=ob.get('onceki_status')
-                keep=notlar._status_word({'status':onceki}) if onceki not in (None,'') else None
                 alanlar=dict(durum='etkin',onceki_status=None,
-                             status=onceki if keep and keep not in notlar.RETIRED_STATUSES else None)
+                             status=onceki if onceki not in (None,'') and not notlar.emekli_mi(onceki) else None)
             else:
                 alanlar=dict(durum='arsiv',status='arsiv',onceki_status=None if status in (None,'') else status)
             old,new=notlar.on_bilgi_farki(raw.decode(),alanlar)
             plan.append((kimlik,digest,old,new))
         for kimlik,digest,old,new in plan:
             res=engine(self.root,['note-edit','--file','-'],dict(source=kimlik,expected_sha256=digest,edits=[dict(old=old,new=new)]))
-            require(res['status']=='written')
+            require(res['status']=='written' and res['sha256']==hashlib.sha256((vault/kimlik).read_bytes()).hexdigest())
         synced=engine(self.root,['sync'])
         require(synced['status']=='succeeded' and not synced['conflicts'])
 
