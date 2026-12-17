@@ -19,6 +19,7 @@ class DondurmaYokHatasi(Exception):pass
 class RaporVarHatasi(Exception):pass
 class KilitHatasi(Exception):pass
 class ManifestVarHatasi(Exception):pass
+class SyncHatasi(Exception):pass
 class KaynakDegistiHatasi(Exception):
     def __init__(self,liste):
         self.liste=liste
@@ -234,11 +235,16 @@ def _uyari_yaz(rapor:Path,uyarilar:list[str]):
     m=m.rstrip('\n')+'\n\n## Uygulama uyarıları\n\n'+'\n'.join(uyarilar or ['(yok)'])+'\n'
     _yaz(rapor,m,ustune=True)
 
-def _sync(hedef:Path,uyarilar:list[str]):
+def _sync(hedef:Path,uyarilar:list[str])->bool:
     try:cikti=istemci.engine(Path(hedef),['sync'],timeout=600)
     except (RuntimeError,subprocess.TimeoutExpired) as e:
-        uyarilar.append('- Motor sync başarısız: %s'%type(e).__name__);return
+        uyarilar.append('- Motor sync başarısız: %s'%type(e).__name__);return False
     for c in cikti.get('conflicts') or []:uyarilar.append('- sync çakışması: '+_satir(json.dumps(c,ensure_ascii=False)))
+    return True
+
+def _taze(metin:str,alanlar:dict)->str:
+    """Metni ayrıştırmadan başına yeni JSON ön bilgi bloğu koyar."""
+    return notlar._json_blok({a:v for a,v in alanlar.items() if v is not None},'\n')+metin
 
 def uygula(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,kok:Path=Path('/'))->Path:
     hedef_kok=Path(hedef_kok);rapor_dizini=Path(rapor_dizini)
@@ -292,7 +298,8 @@ def uygula(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,kok:Path=Pat
                     al.update(durum='arsiv',status='arsiv',onceki_status=None if st is None else str(st))
             else:al['durum']='etkin'
             try:metin=notlar.on_bilgi_yaz(metin,al)
-            except ValueError:uyarilar.append('- ön bilgi yazılamadı, sayfa olduğu gibi: '+n.goreli)
+            except ValueError:
+                uyarilar.append('- bozuk ön bilgi, yeni blok eklendi: '+n.goreli);metin=_taze(metin,al)
             if n.goreli in ekler:metin=metin.rstrip('\n')+'\n\n## Aktarımda eklenenler\n\n'+'\n'.join(ekler[n.goreli])+'\n'
             return metin
         def ham(n:ae.Kaynak)->bytes:
@@ -303,10 +310,15 @@ def uygula(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,kok:Path=Pat
             a=notlar.dosya_adi(baslik);govde=a[:-3];c=a;i=1
             while c.lower() in kullanilan:i+=1;c='%s (%d).md'%(govde,i)
             kullanilan.add(c.lower());return c
+        def govde_al(n:ae.Kaynak)->str:
+            m=maske(bayt(n))
+            try:ob,g=notlar.parse(m)
+            except ValueError:return m
+            return g if isinstance(ob,dict) else m
         def not_metni(baslik,govde,yukle,ozet,kapsam,proje,kaynak)->str:
             al={'title':baslik,'kapsam':kapsam,'proje':proje if kapsam=='proje' else None,'yukle':yukle,'ozet':ozet if yukle=='her-zaman' else None,
                 'durum':'etkin','kaynak':[kaynak],'aktarim':parti}
-            return notlar.on_bilgi_yaz(istemci.redact(govde,durum)[0],al)
+            return _taze(istemci.redact(govde,durum)[0],al)
         def ozet_sec(a,o)->str:
             _,yaz=onay['her'].get(a,(False,''))
             if yaz and len(yaz)<=120:return yaz
@@ -327,7 +339,7 @@ def uygula(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,kok:Path=Pat
                     if o['yukle']=='her-zaman' and isaretli('her',a):yukle,ozet='her-zaman',ozet_sec(a,o)
                     elif o['kova'] in ('a','b'):yukle,ozet='arandiginda',None
                     else:continue
-                    yield 'vault/notes/'+dosya_adi(o['baslik']),(lambda a=a,o=o,y=yukle,oz=ozet:not_metni(o['baslik'],gov[a].govde,y,oz,o['kapsam'],o.get('proje'),a)),a
+                    yield 'vault/notes/'+dosya_adi(o['baslik']),(lambda a=a,o=o,y=yukle,oz=ozet:not_metni(o['baslik'],govde_al(gov[a]),y,oz,o['kapsam'],o.get('proje'),a)),a
             for n in kaynaklar:
                 if n.tur not in ('claude','memory-fihrist'):continue
                 klasor=n.klasor
@@ -340,17 +352,25 @@ def uygula(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,kok:Path=Pat
                     st=n.on_bilgi.get('status')
                     al={'kapsam':'proje' if n.proje and not hassas else 'genel','proje':None if hassas else n.proje,'durum':'arsiv','status':'arsiv',
                         'onceki_status':None if st is None else str(st),'kaynak':[n.goreli],'aktarim':parti}
-                    return notlar.on_bilgi_yaz(maske(bayt(n)),al)
+                    metin=maske(bayt(n))
+                    try:return notlar.on_bilgi_yaz(metin,al)
+                    except ValueError:
+                        uyarilar.append('- bozuk ön bilgi, yeni blok eklendi: '+n.goreli);return _taze(metin,al)
                 yield 'vault/arsiv/claude/%s/%s'%(klasor,n.yol.name),arsiv_metni,n.goreli
+        # 1. geçiş: bütün yollar ve son baytlar bellekte hazırlanır; hata olursa hiçbir şey yazılmaz
+        hazir=[]
+        for goreli_hedef,uret,kaynak in isler():
+            yol=_hedef_yol(hedef_kok,goreli_hedef)
+            if yol.exists() or yol.is_symlink():raise FileExistsError(str(yol))
+            veri=uret()
+            veri=veri if isinstance(veri,bytes) else veri.encode('utf-8')
+            hazir.append((goreli_hedef,yol,veri,hashlib.sha256(veri).hexdigest(),kaynak))
+        # 2. geçiş: yalnız yazar (önce manifest satırı, fsync, sonra dosya)
         durum.mkdir(mode=0o700,exist_ok=True)
         mfd=os.open(manifest_yolu,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_APPEND,0o600)
         with os.fdopen(mfd,'a',encoding='utf-8') as mf:
-            for goreli_hedef,uret,kaynak in isler():
-                yol=_hedef_yol(hedef_kok,goreli_hedef)
-                if yol.exists() or yol.is_symlink():raise FileExistsError(str(yol))
-                veri=uret()
-                veri=veri if isinstance(veri,bytes) else veri.encode('utf-8')
-                mf.write(json.dumps({'yol':goreli_hedef,'sha256':hashlib.sha256(veri).hexdigest(),'kaynak':kaynak},ensure_ascii=False)+'\n')
+            for goreli_hedef,yol,veri,sha,kaynak in hazir:
+                mf.write(json.dumps({'yol':goreli_hedef,'sha256':sha,'kaynak':kaynak},ensure_ascii=False)+'\n')
                 mf.flush();os.fsync(mf.fileno())
                 _dizinler(vault,yol)
                 _yaz(yol,veri)
@@ -375,7 +395,8 @@ def geri(hedef_kok:Path,parti:str)->list[str]:
         for d in sorted(dizinler,key=lambda p:-len(p.parts)):
             try:d.rmdir()
             except OSError:pass
-        _sync(hedef_kok,[])
+        if not _sync(hedef_kok,[]):
+            raise SyncHatasi('Dosyalar silindi ama dizin eşitlemesi (sync) başarısız; sync yeniden çalıştırılmalı: aktar.py geri '+parti)
         hedef=durum/('aktarim-%s.geri-alindi.jsonl'%parti);i=1
         while hedef.exists():i+=1;hedef=durum/('aktarim-%s.geri-alindi-%d.jsonl'%(parti,i))
         os.replace(manifest,hedef)
@@ -404,7 +425,9 @@ def main(argv=None)->int:
         k=Kaynaklar(n.claude_kok,n.kasa)
         print((kuru if n.komut=='kuru' else uygula)(k,n.hedef,rapor,n.parti))
         return 0
-    except (HedefDoluHatasi,DondurmaYokHatasi,RaporVarHatasi,KilitHatasi,ManifestVarHatasi,KaynakDegistiHatasi,OnayEksikHatasi) as e:
+    except (HedefDoluHatasi,DondurmaYokHatasi,RaporVarHatasi,KilitHatasi,ManifestVarHatasi,KaynakDegistiHatasi,OnayEksikHatasi,SyncHatasi) as e:
         print(str(e),file=sys.stderr);return 1
+    except FileNotFoundError as e:
+        print('Dosya bulunamadı: %s'%e.filename,file=sys.stderr);return 1
 
 if __name__=='__main__':sys.exit(main())

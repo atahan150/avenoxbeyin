@@ -76,7 +76,7 @@ class Yazim(Uyg):
         self.assertFalse((self.vault()/'.beyin-workspaces.json').exists())
         self.assertEqual((self.vault()/'notes/Ayar A.md').stat().st_mode&0o777,0o600)
         self.assertEqual((self.vault()/'notes').stat().st_mode&0o777,0o700)
-        self.assertNotIn(PROJE+'/a.md',[n.kimlik for n in notlar.tara(self.vault())])
+        self.assertNotIn('arsiv/claude/%s/a.md'%PROJE,[n.kimlik for n in notlar.tara(self.vault())])
         arsiv={n.kimlik:n for n in notlar.tara(self.vault(),arsiv=True)}
         a=arsiv['arsiv/claude/%s/a.md'%PROJE]
         self.assertEqual(a.kapsam,'proje');self.assertEqual(a.proje,self.proje_yolu)
@@ -95,12 +95,15 @@ class Yazim(Uyg):
         self.assertTrue((self.vault()/'arsiv/claude/-k2/MEMORY.md').is_file())
     def test_hassas_klasor_sha8(self):
         ad='-home-u-password-vault'
+        (self.root/'fs/home/u/password-vault').mkdir(parents=True)
         self.claude_not(ad,'a.md','x\n')
         r=self.kuru(Sahte());self.uygula()
         sha8=hashlib.sha256(ad.encode()).hexdigest()[:8]
         self.assertTrue((self.vault()/('arsiv/claude/%s/a.md'%sha8)).is_file())
         self.assertFalse((self.vault()/'arsiv/claude'/ad).exists())
         self.assertTrue(any(sha8 in s and ad in s for s in self.uyarilar(r)))
+        a=self.oku('arsiv/claude/%s/a.md'%sha8)
+        self.assertEqual((a.kapsam,a.proje,a.durum),('genel',None,'arsiv'))
     def uyarilar(self,rapor):
         m=Path(rapor).read_text(encoding='utf-8')
         self.assertIn('## Uygulama uyarıları',m)
@@ -144,6 +147,34 @@ class Yazim(Uyg):
         self.hazir()
         self.yaz(self.vault()/'notes/x.md','x')
         with self.assertRaises(aktar.HedefDoluHatasi):self.uygula()
+
+class Saglamlik(Uyg):
+    def test_govde_tire_ile_baslayan_not(self):
+        self.claude_not(PROJE,'b.md','---\nname: Ayar B\n---\n---\nsatır\n')
+        self.kuru(self.modelle(notlar=lambda g:ekle('Ayar B') if g['id'].endswith('b.md') else {'karar':'arsiv'}))
+        self.uygula()
+        b=self.oku('notes/Ayar B.md')
+        self.assertEqual(b.baslik,'Ayar B');self.assertIn('satır',b.govde)
+    def test_bozuk_on_bilgi_arsivlenir(self):
+        self.claude_not(PROJE,'k.md','---\nname: k\nkapanmiyor\n')
+        self.yaz(self.kasa/'wiki/concepts/bz.md','---\ntitle: Bz\nkapanmiyor\n')
+        r=self.kuru(Sahte());self.uygula()
+        a=self.oku('arsiv/claude/%s/k.md'%PROJE)
+        self.assertEqual((a.durum,a.on_bilgi['status']),('arsiv','arsiv'))
+        self.assertTrue(notlar.arsivde(a))
+        w=self.oku('wiki/concepts/bz.md');self.assertEqual(w.on_bilgi['aktarim'],'t1')
+        self.assertTrue(any('wiki/concepts/bz.md' in s for s in Yazim.uyarilar(self,r)))
+    def test_donusum_hatasinda_hicbir_sey_yazilmaz(self):
+        self.hazir()
+        gercek=notlar.on_bilgi_yaz;sayac={'n':0}
+        def f(*a,**k):
+            sayac['n']+=1
+            if sayac['n']==4:raise RuntimeError('bozuk')
+            return gercek(*a,**k)
+        with mock.patch.object(notlar,'on_bilgi_yaz',f):
+            with self.assertRaises(RuntimeError):self.uygula()
+        self.assertEqual(agac(self.vault()),{})
+        self.assertFalse((self.hedef/'state/aktarim-t1.jsonl').exists())
 
 class Notlar(Uyg):
     def test_onaysiz_her_zaman_arandiginda(self):
@@ -279,6 +310,27 @@ class Geri(Uyg):
         self.assertEqual(aktar.geri(self.hedef,'t1'),['vault/notes/Ayar B.md'])
         self.assertEqual(agac(self.hedef),sonra)
         self.assertTrue((self.hedef/'state/aktarim-t1.jsonl').is_file())
+    def test_geri_sync_basarisizsa_temiz_sayilmaz(self):
+        self.hazir();self.uygula()
+        with mock.patch.object(aktar.istemci,'engine',side_effect=RuntimeError('Avenox')):
+            with self.assertRaises(aktar.SyncHatasi):aktar.geri(self.hedef,'t1')
+        self.assertEqual([p for p in self.vault().rglob('*') if p.is_file()],[])
+        self.assertTrue((self.hedef/'state/aktarim-t1.jsonl').is_file())
+        self.assertFalse((self.hedef/'state/aktarim-t1.geri-alindi.jsonl').exists())
+        self.assertEqual(aktar.geri(self.hedef,'t1'),[])
+        self.assertTrue((self.hedef/'state/aktarim-t1.geri-alindi.jsonl').is_file())
+    def cli(self,*a):
+        import io,contextlib
+        o,e=io.StringIO(),io.StringIO()
+        with contextlib.redirect_stdout(o),contextlib.redirect_stderr(e):
+            kod=aktar.main(list(a)+['--hedef',str(self.hedef)])
+        return kod,o.getvalue(),e.getvalue()
+    def test_cli_geri_cikis_kodlari(self):
+        self.hazir();self.uygula()
+        n=self.vault()/'notes/Ayar B.md'
+        n.write_text(n.read_text(encoding='utf-8')+'x\n',encoding='utf-8')
+        kod,out,_=self.cli('geri','t1');self.assertEqual(kod,2);self.assertIn('vault/notes/Ayar B.md',out)
+        kod,_,err=self.cli('geri','yok');self.assertEqual(kod,1);self.assertTrue(err.strip())
     def test_geri_kilit_doluyken_durur(self):
         self.hazir();self.uygula()
         with (self.hedef/'write.lock').open('a') as f:
