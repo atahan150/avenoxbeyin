@@ -88,6 +88,10 @@ def mcp(path):
             result = dict(tools=TOOLS)
         elif method == 'tools/call' and ready:
             params = packet['params']
+            # İstemci üstverisi yalnız stdio zarfına aittir.
+            if type(params) is dict and '_meta' in params:
+                if type(params.pop('_meta')) is not dict:
+                    raise ValueError
             _, args = tool(params)
             reply = candidate_error(args) or relay(path, params)
             result = dict(content=[dict(type='text', text=json.dumps(reply))])

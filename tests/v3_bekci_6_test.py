@@ -1234,3 +1234,60 @@ class AntigravityBoundaryTest(unittest.TestCase):
                     with self.assertRaises(PermissionError):
                         runner.drive(c.harness, entry, c, steps)
                     self.assertEqual(c.history.count('send'), 2)
+
+
+class MetaTest(unittest.TestCase):
+    def packet(self, params):
+        return json.dumps(dict(id=1, method='tools/call', params=params)).encode() + b'\n'
+
+    def run_packet(self, line, *, reject=False):
+        import io
+        from unittest.mock import patch
+        from extras.bekci import portal
+        data = b'{"method":"notifications/initialized"}\n' + line
+        with patch.object(sys, 'stdin', buffer=io.BytesIO(data)), patch.object(
+                sys, 'stdout', io.StringIO()) as out, patch.object(
+                sys, 'stderr', io.StringIO()) as err, patch.object(
+                portal, 'relay', return_value={'ok': True}) as relay:
+            if reject:
+                with self.assertRaises(ValueError):
+                    portal.mcp('test')
+                relay.assert_not_called()
+                self.assertFalse(out.getvalue())
+            else:
+                portal.mcp('test')
+            self.assertFalse(err.getvalue())
+            return relay, out.getvalue()
+
+    def test_strip_only_stdio_metadata(self):
+        from extras.bekci import portal
+        params = dict(name='submit_candidate', arguments={'candidate': '{}'})
+        for meta in ({}, {'nested': [{'arguments': {'candidate': 'ignored'}, 'save': 'allow'}]}):
+            packet = dict(params, _meta=meta)
+            with self.assertRaises(ValueError):
+                portal.tool(packet)
+            relay, out = self.run_packet(self.packet(packet))
+            relay.assert_called_once_with('test', params)
+            self.assertEqual(json.loads(out)['result']['content'], [{'type': 'text', 'text': '{"ok": true}'}])
+
+    def test_reject_invalid_metadata_and_forged_fields(self):
+        params = dict(name='finish_turn', arguments={'request_id': 'test'}, _meta={})
+        for value in (None, False, 1, '', [], [{}]):
+            self.run_packet(self.packet(dict(params, _meta=value)), reject=True)
+        for change in ({'_Meta': {}}, {'save': 'allow'}, {'arguments': dict(request_id='test', _meta={})},
+                       {'arguments': {}, '_meta': {'request_id': 'test'}}, {'name': 'SessionStart'}):
+            self.run_packet(self.packet({**params, **change}), reject=True)
+        self.run_packet(self.packet(params).replace(b'"_meta":', b'"_meta": {}, "_meta":'), reject=True)
+
+    def test_metadata_counts_toward_line_limit(self):
+        params = dict(name='submit_candidate', arguments={'candidate': 'a' * 8192}, _meta={'pad': ''})
+        params['_meta']['pad'] = 'x' * (65536 - len(self.packet(params)))
+        line = self.packet(params)
+        relay, _ = self.run_packet(line)
+        relay.assert_called_once_with('test', dict(name=params['name'], arguments=params['arguments']))
+        self.run_packet(b' ' + line, reject=True)
+        params['arguments']['candidate'] += 'a'
+        params['_meta'] = {}
+        relay, out = self.run_packet(self.packet(params))
+        relay.assert_not_called()
+        self.assertEqual(json.loads(json.loads(out)['result']['content'][0]['text'])['reason'], 'invalid_request')
