@@ -8,7 +8,7 @@ python3 -B -m extras.bekci.runner --synthetic --offline claude
 python3 -B -m extras.bekci.runner --synthetic --offline antigravity
 ```
 
-Varsayılan sentetik istemci biçimi `codex`. Komut yalnız bu üç biçimi kabul eder. Kasa, hesap, profil, kullanıcı metni veya olay dosyası almaz. Normal kurulum değişmez. Her koşunun geçici kurulumu kendi sürecinde kapanır.
+Varsayılan sentetik istemci biçimi `codex`. Sabit karşılaştırma yalnız bu üç biçimi kabul eder. Kasa, hesap, profil, kullanıcı metni veya olay dosyası almaz. Normal kurulum değişmez. Her koşunun geçici kurulumu kendi sürecinde kapanır.
 
 ## Sabit karşılaştırma
 
@@ -29,6 +29,25 @@ Antigravity için yerel proje kancası ve geçici profildeki köprü kancası ay
 **Antigravity'nin iki gerçek girişi, özeti ve devamı kapalıdır.** Kurulu istemci yerleşik bileşenleri dışlayan özel ajanı ve tek bekçi sunucusunu tanır. Geçici ayar yalnız dört aracı seçer ve her birinin baştan yüklenmesini ister. Ön denetim ajan, kanca ve sunucu dosyalarının kimliğini, içeriğini ve salt okunur bağlarını karşılaştırır. Bunlar yapılandırma denetimidir. İstemcinin başlangıçta duyurduğu `init.tools` listesi de o oturumun etkin araçlarını kanıtlamaz. Aynı dört ad gelse bile bağlantı açılmaz.
 
 Antigravity'nin oturum protokolünde (ACP) `_meta.disableBuiltInTools` alanı vardır. Ağsız sınamada kurulu istemci `session/new`, `session/load` ve `session/resume` işlemlerinde yanlış alan türünü reddetti. Değer `true` olduğunda üçü de kimlik doğrulaması istedi. Sınama insan mesajı göndermez. İstemcinin seçeneği gerçekten uyguladığını veya kancaların aynı oturumda çalıştığını göstermez.
+
+### Antigravity bağlantı ön kontrolü
+
+```sh
+python3 -B -m extras.bekci.runner --synthetic --offline --acp-preflight
+```
+
+Bu komut sabit karşılaştırmayı çalıştırmaz. Yerel ve köprü girişlerini sırayla, ayrı boş projelerle ve ağsız geçici profillerle dener. Kurulu istemcinin ajan ve sunucu tanımını okuduğunu kontrol eder. Kanca ve aday uçlarını dinlemeye açmaz. Kasa, yazıcı ve bekçi başlatmaz. Her girişte tek bir `agy acp` sürecine önce `initialize`, ardından yalnız geçerli yanıtta `session/new` gönderir. Dosya okuma, yazma ve terminal yetenekleri kapalıdır. Oturum isteği yerleşik araçların kapatılmasını ister. Ek sunucu vermez. İnsan iletisi, kontrol komutu, hesap veya model seçimi göndermez.
+
+Çıktı yalnız sabit durumları içerir. Çıkış kodu 1 ve `live=false` kalır. Kotada sonraki giriş denenmez.
+
+| Alan | Anlamı |
+| --- | --- |
+| `stage` | `profile` geçici tanım denetimi, `launch` süreç başlatma, `initialize` protokol açılışı, `session_new` oturum isteği, `session_metadata` kimliği alınmış oturumun bildirim denetimi |
+| `reason` | `auth_required` kimlik engeli, `rpc_error` diğer işlem hatası, `quota` kota, `unverified` eksik veya geçersiz kanıt, `tools_unverified` oturum yanıtına rağmen etkin araçların doğrulanamaması |
+| `load`, `resume`, `compact` | `advertised` destek duyuruldu, `not_advertised` ilgili listede görülmedi, `unobserved` liste gözlenemedi. Hiçbiri işlem başarısı sayılmaz. |
+| `extensions`, `options` | Oturum yanıtı denetlenebildiyse ek bilgilerin ve ayar seçeneklerinin doluluk durumu. Değerler ve oturum kimliği dışarı verilmez. |
+
+Kurulu sürümde `session/resume` geçmişi yeniden iletmez. Geçmişi aktaran `session/load` ayrı bir işlemdir. İkisinin de açılışta duyurulması, son tamamlanmış turun ve yasağın geri geldiğini kanıtlamaz. `/compact` bir iletiyle çalışır. Ön kontrol yalnız aynı oturumun `available_commands_update` listesinde komutun duyurulup duyurulmadığına bakar. Yanıttan önce gelen bildirimleri de kimlikle eşleştirir ve yanıttan sonra bir saniye daha dinler. Geciken duyuru ölçülemeyebilir. Kurulu oturum yanıtında ve tanımlı bildirimlerde eksiksiz etkin araç listesi veya özetin tamamlandığını gösteren ayrı bir kanıt bulunamadı. Serbest ek alanlar ve araç çağrıları bu eksikliği gidermez. `tools=unverified` kalır.
 
 Özet ve devam için sürücünün onayı tek başına yetmez. Deneyde beklenen işlemle uyuşmayan olay ve farklı konuşma kimliği reddedilir. Deneme olaylarındaki `source` alanını kurulu Antigravity açılış kancası sağlamıyor. Bu alan eklenmez. Tek başına `checkpoint`, saklanan konuşmayı diskte küçültme veya aynı kimlikle açılış yeterli kanıt sayılmaz. Kayıt yasağı iki işlemde de korunmalıdır.
 

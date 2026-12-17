@@ -87,6 +87,140 @@ def _stop(proc):
         proc.stdout.close()
 
 
+def _acp_read(proc, buffer, deadline):
+    """Tek sınırlı satır. Yarım paket sessiz bekleme sayılmaz."""
+    while b'\n' not in buffer:
+        remaining = deadline - monotonic()
+        if remaining <= 0 or not select.select([proc.stdout], [], [], remaining)[0]:
+            _check(not buffer)
+            return None
+        data = os.read(proc.stdout.fileno(), 65536)
+        _check(data and len(buffer) + len(data) <= 1048576)
+        buffer.extend(data)
+    line, _, rest = buffer.partition(b'\n')
+    buffer[:] = rest
+    return portal.read(line)
+
+
+def _acp_session(result, updates):
+    """Kurulu NewSessionResult ve aynı oturumun bildirimleri. Yalnız tanı."""
+    identity = result.get('sessionId')
+    _check(type(identity) is str and identity.strip())
+    meta, options = result.get('_meta', {}), result.get('configOptions', [])
+    _check(type(meta) is dict and type(options) is list)
+    compact = 'unobserved'
+    for params in updates:
+        _check(type(params) is dict and params.get('sessionId') == identity)
+        update = params.get('update')
+        _check(type(update) is dict)
+        kind = update.get('sessionUpdate')
+        if kind == 'available_commands_update':
+            commands = update.get('availableCommands')
+            _check(type(commands) is list and all(
+                type(c) is dict and type(c.get('name')) is str and c['name'].strip()
+                and type(c.get('description')) is str for c in commands))
+            compact = ('advertised' if any(c['name'] == 'compact' for c in commands)
+                       else 'not_advertised')
+        elif kind == 'config_option_update':
+            options = update.get('configOptions')
+            _check(type(options) is list)
+        else:
+            # İleti, araç, izin ve bilinmeyen bildirimler ön kontrolü keser.
+            _check(kind in ('session_info_update', 'current_mode_update', 'usage_update'))
+    # _meta serbest bir sözlük. Ayar seçenekleri ve eğik çizgi komutları
+    # etkin araç envanteri veya tamamlanmış işlem kanıtı değildir.
+    return dict(compact=compact, extensions='present' if meta else 'empty',
+                options='present' if options else 'empty', reason='tools_unverified')
+
+
+def _acp_exchange(proc, cwd, report):
+    """Aynı stdio bağlantısında yalnız initialize ve session/new gönder."""
+    buffer, updates = bytearray(), []
+    caps = dict(terminal=False, fs=dict(readTextFile=False, writeTextFile=False))
+    requests = (
+        ('initialize', dict(protocolVersion=1, clientCapabilities=caps)),
+        ('session/new', dict(cwd=str(cwd), mcpServers=[], _meta=dict(disableBuiltInTools=True))),
+    )
+    for number, (method, params) in enumerate(requests, 1):
+        report['stage'] = 'initialize' if number == 1 else 'session_new'
+        packet = dict(jsonrpc='2.0', id=number, method=method, params=params)
+        data = json.dumps(packet).encode() + b'\n'
+        _check(proc.stdin.write(data) == len(data))
+        deadline = monotonic() + 15
+        result = None
+        while True:
+            reply = _acp_read(proc, buffer, deadline)
+            if reply is None:
+                _check(result is not None)
+                report.update(_acp_session(result, updates))
+                return
+            if reviewer._quota(reply):
+                raise QuotaExceeded
+            _check(reply.get('jsonrpc') == '2.0')
+            if 'method' in reply:
+                _check(number == 2 and set(reply) == {'jsonrpc', 'method', 'params'}
+                       and reply['method'] == 'session/update' and len(updates) < 32)
+                updates.append(reply['params'])
+                continue
+            _check(result is None and type(reply.get('id')) is int and reply['id'] == number)
+            if 'error' in reply:
+                error = reply['error']
+                _check(set(reply) == {'jsonrpc', 'id', 'error'} and not updates
+                       and type(error) is dict and type(error.get('code')) is int)
+                report['reason'] = ('auth_required' if error['code'] == -32000
+                                    and error.get('message') == 'Authentication required' else 'rpc_error')
+                return
+            _check(set(reply) == {'jsonrpc', 'id', 'result'} and type(reply['result']) is dict)
+            result = reply['result']
+            if number == 1:
+                _check(not buffer and type(result.get('protocolVersion')) is int and result['protocolVersion'] == 1
+                       and result['agentInfo']['name'] == 'Antigravity ACP Server')
+                features = result['agentCapabilities']
+                session = features['sessionCapabilities']
+                _check(type(session) is dict and features.get('session_capabilities', session) == session)
+                for key in ('loadSession', 'load_session'):
+                    _check(key not in features or features[key] is ('load' in session))
+                for action in ('load', 'resume'):
+                    _check(action not in session or type(session[action]) is dict)
+                    report[action] = 'advertised' if action in session else 'not_advertised'
+                break
+            # Komut duyurusu yanıttan önce veya sonra gelebilir. Sessizlik
+            # komut yokluğu sayılmaz. Oturumu başka bir istekte kullanma.
+            _acp_session(result, updates)
+            report['stage'] = 'session_metadata'
+            deadline = monotonic() + 1
+
+
+def antigravity_preflight(entry, instruction):
+    """Bağımsız ön kontrol. Dışarıya oturum, süreç veya yetki döndürmez."""
+    report = dict(stage='profile', reason='unverified', tools='unverified',
+                  load='unobserved', resume='unobserved', compact='unobserved')
+    try:
+        client = Native('antigravity', entry)
+        with TemporaryDirectory(dir='/tmp', prefix='bekci-client-') as directory:
+            root = Path(directory)
+            cwd = root / 'A'
+            cwd.mkdir()
+            prepare(cwd, client.harness, entry)
+            # Yalnız yapılandırma. Kanca ve aday alıcısı dinlemiyor.
+            (root / 'ports').mkdir()
+            command = client._command(root, cwd, instruction)
+            client._verify_agent(command)
+            report['stage'] = 'launch'
+            proc = _launch(command[:command.index('--') + 2] + [
+                'acp', '--agent', 'bekci', '--disable-telemetry', '--log-file', '/dev/null',
+                '--include-default-customizations=false'])
+            try:
+                _acp_exchange(proc, cwd, report)
+            finally:
+                _stop(proc)
+    except QuotaExceeded:
+        report['reason'] = 'quota'
+    except Exception:
+        report['reason'] = 'unverified'
+    return report
+
+
 class Native:
     """Sürücüye özel. Araç isteği hiçbir durumda kanca olarak okunmaz."""
 

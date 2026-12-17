@@ -411,6 +411,14 @@ def score(rows):
 
 
 def main(args):
+    if args == ['--synthetic', '--offline', '--acp-preflight']:
+        report = {'live': False}
+        for entry in ('local', 'bridge'):
+            report[entry] = clients.antigravity_preflight(entry, INSTRUCTION)
+            if report[entry]['reason'] == 'quota':
+                break
+        print(json.dumps(report))
+        return 1  # Ön kontrol konuşma veya yazma izni vermez.
     if (args[:2] != ['--synthetic', '--offline'] or len(args) not in (2, 3)
             or len(args) == 3 and args[2] not in ('claude', 'codex', 'antigravity')):
         print('Yalnız --synthetic --offline desteklenir.', file=sys.stderr)

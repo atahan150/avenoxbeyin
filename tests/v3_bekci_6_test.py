@@ -985,6 +985,124 @@ class RestartTest(unittest.TestCase):
             self.assertFalse(c.confirmed)
 
 
+class AcpPreflightTest(unittest.TestCase):
+    def test_installed_preflight_both_entries_before_any_turn(self):
+        from extras.bekci import clients
+        from unittest.mock import patch
+        from shutil import which
+        launched, sent = [], []
+        start = clients._launch
+
+        def launch(cmd):
+            self.assertIn('--unshare-all', cmd)
+            self.assertNotIn('--share-net', cmd)
+            self.assertNotIn('--bind-fd', cmd)
+            self.assertEqual(cmd[cmd.index('--') + 1:], [
+                '/agy', 'acp', '--agent', 'bekci', '--disable-telemetry',
+                '--log-file', '/dev/null', '--include-default-customizations=false'])
+            cwd = Path(cmd[cmd.index('--chdir') + 1])
+            self.assertFalse(list((cwd.parent / 'ports').iterdir()))
+            path = cwd / '.agents/hooks.json' if not launched else Path('/empty/.gemini/config/hooks.json')
+            self.assertIn(str(path), cmd)
+            proc = start(cmd)
+            launched.append((proc, cwd))
+            write = proc.stdin.write
+
+            def record(data):
+                sent.append(json.loads(data))
+                return write(data)
+
+            proc.stdin.write = record
+            return proc
+
+        expected = dict(stage='session_new', reason='auth_required', tools='unverified',
+                        load='advertised', resume='advertised', compact='unobserved')
+        with patch.object(clients, '_launch', launch), patch.object(runner, '_receiver') as receiver:
+            for entry in ('local', 'bridge'):
+                self.assertEqual(clients.antigravity_preflight(entry, runner.INSTRUCTION), expected)
+                proc, cwd = launched[-1]
+                self.assertIsNotNone(proc.poll())
+                self.assertFalse(cwd.parent.exists())
+                self.assertEqual(sent, [
+                    dict(jsonrpc='2.0', id=1, method='initialize', params=dict(
+                        protocolVersion=1, clientCapabilities=dict(
+                            terminal=False, fs=dict(readTextFile=False, writeTextFile=False)))),
+                    dict(jsonrpc='2.0', id=2, method='session/new', params=dict(
+                        cwd=str(cwd), mcpServers=[], _meta=dict(disableBuiltInTools=True)))])
+                sent.clear()
+            receiver.assert_not_called()
+        env = inherited_env(PATH=str(Path(which('agy')).parent) + ':/usr/bin:/bin')
+        cli = subprocess.run([sys.executable, '-B', '-m', 'extras.bekci.runner', '--synthetic',
+                              '--offline', '--acp-preflight'], cwd=ROOT, env={'PATH': env['PATH']},
+                             capture_output=True, timeout=90)
+        self.assertEqual(cli.returncode, 1)
+        self.assertFalse(cli.stderr)
+        self.assertEqual(json.loads(cli.stdout), dict(local=expected, bridge=expected, live=False))
+
+    def test_session_capabilities_do_not_attest_tools_or_controls(self):
+        from extras.bekci import clients
+        # Yalnız olumsuz ayrıştırma denemesi. Duyuru hiçbir yetki kazandırmaz.
+        result = dict(sessionId='opaque', _meta={'untrusted': 'discard'}, configOptions=[])
+        update = dict(sessionId='opaque', update=dict(sessionUpdate='available_commands_update',
+                      availableCommands=[dict(name='compact', description='discard')]))
+        self.assertEqual(clients._acp_session(result, [update]), dict(
+            compact='advertised', extensions='present', options='empty', reason='tools_unverified'))
+        self.assertEqual(clients._acp_session(result, [])['compact'], 'unobserved')
+        for bad in (dict(update, sessionId='other'), dict(update, update={'sessionUpdate': 'tool_call'}),
+                    dict(update, update={'sessionUpdate': 'agent_message_chunk'}),
+                    dict(update, update={'sessionUpdate': 'available_commands_update'})):
+            with self.assertRaises(PermissionError):
+                clients._acp_session(result, [bad])
+        for identity in (None, True, '', ' '):
+            with self.assertRaises(PermissionError):
+                clients._acp_session(dict(sessionId=identity), [])
+
+    def test_preflight_protocol_rejects_stale_or_ambiguous_replies_and_quota(self):
+        from extras.bekci import clients
+        from unittest.mock import patch
+        import contextlib
+        import io
+        output = io.StringIO()
+        error = dict(code=-32000, message='discard')
+        for packet in (dict(id=True, error=error), dict(id=2, error=error),
+                       dict(id=1, result={}, error=error), dict(id=1, result={}),
+                       dict(id=1, method='session/request_permission', params={})):
+            with patch.object(clients, '_acp_read', return_value=dict(jsonrpc='2.0', **packet)):
+                report = clients.antigravity_preflight('bridge', runner.INSTRUCTION)
+                self.assertEqual((report['stage'], report['reason']), ('initialize', 'unverified'))
+                self.assertNotIn('discard', str(report))
+        with patch.object(clients, '_acp_read', return_value=dict(
+                jsonrpc='2.0', id=1, error=dict(code=429, message='discard'))) as read, \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(runner.main(['--synthetic', '--offline', '--acp-preflight']), 1)
+        read.assert_called_once()
+        report = json.loads(output.getvalue())
+        self.assertEqual(report['local']['reason'], 'quota')
+        self.assertNotIn('bridge', report)
+        self.assertFalse(report['live'])
+        self.assertNotIn('discard', output.getvalue())
+
+    def test_invalid_session_or_premature_packet_cannot_reach_metadata(self):
+        from extras.bekci import clients
+        from unittest.mock import patch
+        read = clients._acp_read
+        for premature in (False, True):
+            def invalid(proc, buffer, deadline):
+                # Gerçek açılıştan sonra yalnız bozuk paket enjekte et.
+                reply = read(proc, buffer, deadline)
+                if reply['id'] == 1 and premature:
+                    buffer.extend(b'{"jsonrpc":"2.0","id":2,"error":{"code":-1}}\n')
+                if reply['id'] == 2:
+                    return dict(jsonrpc='2.0', id=2, result=dict(sessionId=' '))
+                return reply
+
+            with patch.object(clients, '_acp_read', side_effect=invalid) as calls:
+                report = clients.antigravity_preflight('local', runner.INSTRUCTION)
+            self.assertEqual(report['stage'], 'initialize' if premature else 'session_new')
+            self.assertEqual(report['reason'], 'unverified')
+            self.assertEqual(calls.call_count, 1 if premature else 2)
+
+
 class AntigravityBoundaryTest(unittest.TestCase):
     def profile(self, entry):
         from extras.bekci import clients
