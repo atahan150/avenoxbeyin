@@ -31,14 +31,14 @@ def olc(root:Path,sorular:Path,cwd_kok:Path)->dict:
         toplam_ms+=(time.perf_counter()-t)*1000
         if any(x['baslik']==q['beklenen'] for x in sonuc[:5]):bulunan[tur]=bulunan.get(tur,0)+1
         etiketli=False
-        for x in sonuc:
+        for x in (sonuc if tur!='arsiv' else ()):  # arşiv motor sırasında, kapsam sıralaması yok
             if x['etiket']:etiketli=True
             elif etiketli:ihlal+=1;break
     simdi=datetime.now().astimezone()
     boyut={}
     for part in ('near','above','all'):
         t=time.perf_counter()
-        metin=fihrist.index(Path(cwd_kok),root,16000,part,simdi)
+        metin=fihrist.index(Path(cwd_kok),root,9000 if part!='all' else 16000,part,simdi)
         fih_ms=(time.perf_counter()-t)*1000
         boyut[part]=fihrist.units(metin)
     return {'bulunan':bulunan,'toplam':toplam,'etiket_ihlali':ihlal,
