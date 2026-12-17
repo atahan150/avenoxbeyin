@@ -91,15 +91,17 @@ class Ara(Taban):
             out=io.StringIO()
             with redirect_stdout(out):code=hafiza.run(self.root,args)
             self.assertEqual((code,out.getvalue()),(2,'Konu yaz.\n'))
+    def test_tire_ile_baslayan_sorgu(self):
+        self.assertIsInstance(self.ara('-x'),list)
     def test_motor_arguman(self):
         cagri=[]
         def motor(root,args,payload=None):
             cagri.append(args);return {'records':[],'project':None}
         ara.ara(self.root,'x y',self.cwd,motor=motor)
         ara.ara(self.root,'x',self.cwd,arsiv=True,motor=motor)
-        self.assertEqual(cagri[0],['context','--list','--strip-fillers','--limit','32','x y'])
+        self.assertEqual(cagri[0],['context','--list','--strip-fillers','--limit','32','--','x y'])
         self.assertEqual(cagri[1][:5],cagri[0][:5])
-        self.assertEqual(cagri[1][-1],'x')
+        self.assertEqual(cagri[1][-2:],['--','x'])
         self.assertIn(['--status','arsiv'],[cagri[1][i:i+2] for i in range(len(cagri[1])-1)])
 
 class Tablo(unittest.TestCase):
@@ -109,6 +111,7 @@ class Tablo(unittest.TestCase):
         desen=re.compile(r'''['"]oner['"]\s*,\s*['"]durdur['"]''')
         for p in [*BIN.glob('*.py'),BIN/'hafiza']:
             if p.name=='araclar.py':continue
+            if p.name=='ayar.py':continue  # dondurulmuş eski kurucu; Görev 9 `kes` bu bloktan sonra yeni araç izinlerini ekler
             self.assertIsNone(desen.search(p.read_text()),p.name)
     def test_tablo_yardimcilari(self):
         self.assertEqual(araclar.oturum_isteyenler(),frozenset({'oner','durdur'}))

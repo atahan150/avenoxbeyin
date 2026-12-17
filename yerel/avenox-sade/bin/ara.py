@@ -7,7 +7,7 @@ def ara(root:Path,sorgu:str,cwd:Path,*,arsiv:bool=False,limit:int=8,motor=istemc
     args=['context','--list','--strip-fillers','--limit','32']
     if arsiv:  # motor `--status`u tam eşleştirir; emekli her değer ayrı verilir
         for s in sorted(notlar.RETIRED_STATUSES):args+=['--status',s]
-    out=motor(root,[*args,sorgu])
+    out=motor(root,[*args,'--',sorgu])
     seviyeler=list(fihrist.levels(Path(cwd)))
     adaylar=[]
     for sira,k in enumerate(out.get('records',[])):
