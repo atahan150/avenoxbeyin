@@ -1,5 +1,11 @@
-"""Bekçi yazım dondurması. Kilit dosyası varken öneri kabul edilmez."""
-import sys, os, json, shutil, tomllib
+"""Bekçi yazım dondurması ve kesim.
+
+dondur/coz: kilit dosyası (state/tasima.lock) varken öneri kabul edilmez.
+kes: kod dosyalarını kurulu konuma kopyalar, AGENTS.md ve Codex/Antigravity izinlerini günceller,
+  eski vault becerilerini (dizin ya da sembolik bağlantı) skills-kapali/ altına taşır; her adım
+  yedek.json defterine yazılır, hata olursa yapılanlar geri alınır.
+geri <yedek>: defterdeki adımları tersten geri alır (dondurmayı yeniden açmaz)."""
+import sys, os, json, shutil, tomllib, importlib.util
 from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime
@@ -9,7 +15,9 @@ def _lock(root):return root/'state/tasima.lock'
 def dondur(root):
     p=_lock(root)
     p.parent.mkdir(mode=0o700,exist_ok=True)
-    p.write_text(datetime.now().astimezone().isoformat()+'\n')
+    fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+    with os.fdopen(fd,'w') as f:
+        os.fchmod(f.fileno(),0o600);f.write(datetime.now().astimezone().isoformat()+'\n')
 def coz(root):_lock(root).unlink(missing_ok=True)
 def donuk(root):return _lock(root).exists()
 
@@ -44,9 +52,9 @@ class Yerler:
             agy_ayarlari=[h/'.gemini/antigravity-cli/settings.json'],root=root,yedek_kok=root/'state/kes-yedek')
 
 def _adlar(y):
-    if str(y.kaynak_bin) not in sys.path:sys.path.insert(0,str(y.kaynak_bin))
-    import araclar
-    return araclar.adlar()
+    spec=importlib.util.spec_from_file_location('kes_araclar',y.kaynak_bin/'araclar.py')
+    m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+    return m.adlar()
 
 def _agents_yeni(raw):
     satirlar=raw.decode('utf-8').split('\n')
@@ -95,7 +103,7 @@ def _kuru(y):
     kapali=y.beceri_kok.parent/'skills-kapali'
     for b in BECERILER:
         k=y.beceri_kok/b
-        if k.is_dir() and not k.is_symlink():
+        if os.path.lexists(k):
             if os.path.lexists(kapali/b):raise FileExistsError(f'skills-kapali/{b} zaten var')
             plan['beceri'].append(b)
     return plan
@@ -104,7 +112,10 @@ class _Defter:
     def __init__(s,dizin):
         s.dizin=dizin;s.girdiler=[];s.n=0
     def _yaz(s):
-        (s.dizin/'yedek.json').write_text(json.dumps(s.girdiler,ensure_ascii=False,indent=1)+'\n')
+        fd=os.open(s.dizin/'yedek.json',os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+        with os.fdopen(fd,'w') as f:
+            os.fchmod(f.fileno(),0o600)
+            f.write(json.dumps(s.girdiler,ensure_ascii=False,indent=1)+'\n')
     def ekle(s,g):
         s.girdiler.append(g);s._yaz()
     def dosya(s,yol):
@@ -147,6 +158,7 @@ def _beceriler(y,d,adlar):
     for b in adlar:
         d.ekle(dict(tur='tasi',kaynak=str(y.beceri_kok/b),hedef=str(kapali/b)))
         os.rename(y.beceri_kok/b,kapali/b)
+    for b in BECERILER:
         for kok in y.beceri_baglari:
             l=kok/b
             if l.is_symlink():

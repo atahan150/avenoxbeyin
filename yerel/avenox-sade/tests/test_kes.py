@@ -31,6 +31,7 @@ class Kes(unittest.TestCase):
         t=self.t
         (t/'kaynak').mkdir()
         for d in DOSYALAR:(t/'kaynak'/d).write_text('yeni '+d+'\n')
+        (t/'kaynak/araclar.py').write_bytes((BIN/'araclar.py').read_bytes())
         (t/'kaynak/hafiza').chmod(0o755)
         (t/'kurulu').mkdir()
         (t/'kurulu/koru.py').write_text('eski koru\n')
@@ -144,5 +145,47 @@ class Kes(unittest.TestCase):
         sonra={k:v for k,v in agaci(self.t).items() if not k.startswith('yedek')}
         self.assertEqual(sonra,once)
         self.assertTrue(kes.donuk(self.t/'root'))
+
+    def _bagli_beceri(self):
+        t=self.t
+        dis=t/'dis-wiki';dis.mkdir();(dis/'SKILL.md').write_text('dis')
+        shutil.rmtree(t/'agents/skills/wiki')
+        (t/'agents/skills/wiki').symlink_to(dis)
+        return dis
+
+    def test_sembolik_baglanti_beceri_kapanir_ve_geri_gelir(self):
+        dis=self._bagli_beceri()
+        once=agaci(self.t)
+        yedek=self.kes()
+        self.assertFalse(os.path.lexists(self.t/'agents/skills/wiki'))
+        self.assertTrue((self.t/'agents/skills-kapali/wiki').is_symlink())
+        self.assertEqual((dis/'SKILL.md').read_text(),'dis')
+        for d in self.baglar:self.assertFalse(os.path.lexists(d/'wiki'))
+        kes.geri(yedek)
+        self.assertTrue((self.t/'agents/skills/wiki').is_symlink())
+        self.assertEqual(os.readlink(self.t/'agents/skills/wiki'),str(dis))
+        sonra={k:v for k,v in agaci(self.t).items() if not k.startswith('yedek') and not k.startswith('root/state/tasima.lock')}
+        once={k:v for k,v in once.items() if not k.startswith('root/state/tasima.lock')}
+        self.assertEqual(sonra,once)
+
+    def test_onceden_tasinmis_becerinin_baglantisi_temizlenir(self):
+        (self.t/'agents/skills-kapali').mkdir()
+        shutil.move(str(self.t/'agents/skills/wiki'),str(self.t/'agents/skills-kapali/wiki'))
+        self.assertTrue(os.path.lexists(self.baglar[0]/'wiki'))
+        yedek=self.kes()
+        for d in self.baglar:self.assertFalse(os.path.lexists(d/'wiki'))
+        kes.geri(yedek)
+        for d in self.baglar:self.assertTrue((d/'wiki').is_symlink())
+
+    def test_kilit_ve_yedek_0600(self):
+        yedek=self.kes()
+        self.assertEqual((yedek/'yedek.json').stat().st_mode&0o777,0o600)
+        kes.dondur(self.t/'root')
+        self.assertEqual((self.t/'root/state/tasima.lock').stat().st_mode&0o777,0o600)
+
+    def test_sys_path_kirlenmez(self):
+        once=list(sys.path)
+        self.kes()
+        self.assertEqual(sys.path,once)
 
 if __name__=='__main__':unittest.main()
