@@ -18,11 +18,11 @@ def command(system):
     cmd.append('--no-session-persistence')
     return cmd,env,sid
 
-def engine(root, args, payload=None):
+def engine(root, args, payload=None, timeout=25):
     vault=root/'vault'
     vault.mkdir(exist_ok=True,mode=0o700)
     cmd=[sys.executable,'-I','-B',D/'scripts/beyin_v3.py','--vault',vault,'--state',root/'state','--json',*args]
-    p=subprocess.run(cmd,input=json.dumps(payload,ensure_ascii=False),text=True,capture_output=True,cwd=root,timeout=25,env={'PATH':'/usr/bin:/bin','HOME':str(root),'BEYIN_UPDATES_OFF':'1'})
+    p=subprocess.run(cmd,input=json.dumps(payload,ensure_ascii=False),text=True,capture_output=True,cwd=root,timeout=timeout,env={'PATH':'/usr/bin:/bin','HOME':str(root),'BEYIN_UPDATES_OFF':'1'})
     if p.returncode:raise RuntimeError('Avenox')
     return json.loads(p.stdout)
 
