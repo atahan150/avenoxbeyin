@@ -66,6 +66,17 @@ class Envanter(Taban):
         kaynaklar,atlanan=self.env()
         self.assertNotIn('-p/baglanti.md',[n.goreli for n in kaynaklar])
         self.assertEqual(atlanan,[self.claude/'-p/memory/baglanti.md'])
+    def test_kirik_memory_symlink_atlanir(self):
+        (self.claude/'-p').mkdir()
+        (self.claude/'-p/memory').symlink_to(self.root/'yok')
+        kaynaklar,atlanan=self.env()
+        self.assertEqual((kaynaklar,atlanan),([],[self.claude/'-p/memory']))
+    def test_proje_yolu_hassas(self):
+        (self.root/'fs/kasa/x').mkdir(parents=True)
+        self.claude_not('-kasa-x','n.md','x')
+        self.assertEqual(self.bul('-kasa-x/n.md').eleme,['hassas-klasor'])
+        k=ae.Kaynak('claude',self.root/'n.md','-p/n.md','',0.0,False,proje='/home/u/Kasa/x')
+        self.assertEqual(ae.eleme_kosullari(k),['hassas-klasor'])
     def test_ikili_raw(self):
         p=self.kasa/'.raw/x.pdf';p.parent.mkdir(parents=True)
         p.write_bytes(bytes([0xff,0xfe,0x00,0x80,0xc3,0x28])*50)
@@ -94,11 +105,28 @@ class Kapsam(Taban):
         self.yaz(self.kasa/'.raw/sources/s.md','/home/u/.claude/projects/-a-b/memory/n3.md\n')
         at=ae.kasa_atiflari(self.kasa)
         self.assertEqual(at['-a-b/n1.md'],{'wiki/entities/x.md','wiki/entities/y.md','wiki/concepts/z.md'})
-        self.assertEqual(at['-a-b/n3.md'],set())
+        self.assertNotIn('x.md',at)
+        self.assertEqual(at['-a-b/n3.md'],{'.raw/sources/s.md'})
         kok=self.root/'fs'
         self.assertEqual(ae.kasa_kapsami(self.sayfa('wiki/entities/x.md'),at,kok),('proje',str(kok/'a/b')))
         self.assertEqual(ae.kasa_kapsami(self.sayfa('wiki/entities/y.md'),at,kok),('genel',None))
         self.assertEqual(ae.kasa_kapsami(self.sayfa('wiki/concepts/z.md'),at,kok),('genel',None))
+
+class Atif(Taban):
+    def test_bos_ad_tekil_baglanir_cift_baglanmaz(self):
+        self.claude_not('-p','tekil-not.md','x');self.claude_not('-p','ortak.md','x');self.claude_not('-q','ortak.md','x')
+        self.claude_not('-p','MEMORY.md','x');self.claude_not('-q','MEMORY.md','x')
+        self.yaz(self.kasa/'.raw/sources/s.md','bkz `tekil-not.md`, `ortak.md`, `MEMORY.md`, `yok.md`.\n')
+        self.yaz(self.kasa/'wiki/entities/e.md','Ayrıntı `tekil-not.md` içinde.\n')
+        at=ae.kasa_atiflari(self.kasa,self.claude)
+        self.assertEqual(at,{'-p/tekil-not.md':{'.raw/sources/s.md','wiki/entities/e.md'}})
+    def test_bos_ad_claude_kok_olmadan_yok_sayilir(self):
+        self.claude_not('-p','tekil-not.md','x')
+        self.yaz(self.kasa/'wiki/a.md','`tekil-not.md`\n')
+        self.assertEqual(ae.kasa_atiflari(self.kasa),{})
+    def test_url_kodlu_tam_yol(self):
+        self.yaz(self.kasa/'wiki/a.md','[x](/home/u/.claude/projects/-p/memory/bir%20not.md)\n')
+        self.assertEqual(ae.kasa_atiflari(self.kasa),{'-p/bir not.md':{'wiki/a.md'}})
 
 class Yakin(Taban):
     def test_en_yakin(self):

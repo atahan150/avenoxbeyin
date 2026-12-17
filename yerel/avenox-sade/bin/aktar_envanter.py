@@ -1,5 +1,6 @@
 """Aktarım envanteri ve kovaları: eski Claude notlarını ve kasayı salt okunur tarar, sınıflar."""
 import hashlib,os,re,sys
+from urllib.parse import unquote
 from dataclasses import dataclass,field
 from datetime import datetime
 from pathlib import Path
@@ -41,7 +42,8 @@ def klasor_yolu(ad:str,kok:Path=Path('/'))->Path|None:
     bulunan=[]
     def ara(dizin:Path,kalan:str):
         if len(bulunan)>1:return
-        try:cocuklar=[e for e in os.scandir(dizin) if e.is_dir(follow_symlinks=False)]
+        try:
+            with os.scandir(dizin) as it:cocuklar=[e for e in it if e.is_dir(follow_symlinks=False)]
         except OSError:return
         for e in cocuklar:
             k=_kodla(e.name)
@@ -58,7 +60,8 @@ def eleme_kosullari(k:Kaynak)->list[str]:
     if k.on_bilgi:
         ob,_,celiski=normalize_privacy_metadata(k.on_bilgi)
         if celiski or ob.get('visibility')=='private':cikti.append('gizli')
-    if any(sensitive_excluded(p) for p in Path(k.goreli).parts[:-1]):cikti.append('hassas-klasor')
+    parcalar=list(Path(k.goreli).parts[:-1])+(list(Path(k.proje).parts) if k.proje else [])
+    if any(sensitive_excluded(p) for p in parcalar):cikti.append('hassas-klasor')
     return cikti
 
 def _fihrist_baglantilari(metin:str)->set[str]:
@@ -67,7 +70,6 @@ def _fihrist_baglantilari(metin:str)->set[str]:
         h=m[1].split('#')[0]
         if h.startswith('./'):h=h[2:]
         ad.add(h)
-        from urllib.parse import unquote
         ad.add(unquote(h))
     for m in re.finditer(r'\[\[([^\]|#]+)',metin):
         a=m[1].strip();ad.add(a);ad.add(a+'.md')
@@ -99,7 +101,7 @@ def envanter(k:Kaynaklar,durum_kok:Path,kok:Path=Path('/'))->tuple[list[Kaynak],
         for d in sorted(claude.iterdir()):
             m=d/'memory'
             if d.is_symlink() or m.is_symlink():
-                if d.is_symlink() or m.exists():atlanan.append(d if d.is_symlink() else m)
+                atlanan.append(d if d.is_symlink() else m)
                 continue
             if not d.is_dir() or not m.is_dir():continue
             for f in sorted(m.glob('*.md')):
@@ -135,9 +137,23 @@ def envanter(k:Kaynaklar,durum_kok:Path,kok:Path=Path('/'))->tuple[list[Kaynak],
 
 _ATIF=re.compile(r'\.claude/projects/([^/\s"\'`<>()\[\]]+)/memory/([^/\s"\'`<>()\[\]|,;]+?\.md)')
 
-def kasa_atiflari(kasa:Path)->dict[str,set[str]]:
+_AD=r'[^/\s"\'`<>()\[\]|,;]'
+_ATIF=re.compile(r'\.claude/projects/([^/\s"\'`<>()\[\]]+)/memory/('+_AD+r'+?\.md)')
+_CIPLAK=re.compile(r'`([^`/\s]+\.md)`')
+
+def _ad_haritasi(claude_kok:Path)->dict[str,str|None]:
+    h:dict[str,str|None]={}
+    for f in sorted(Path(claude_kok).glob('*/memory/*.md')):
+        if f.is_symlink() or f.parent.parent.is_symlink() or f.parent.is_symlink():continue
+        h[f.name]=None if f.name in h else f.parent.parent.name+'/'+f.name
+    return h
+
+def kasa_atiflari(kasa:Path,claude_kok:Path|None=None)->dict[str,set[str]]:
+    """Anahtar `<klasör>/<dosya>`, değer atfın geçtiği `wiki/...` ve `.raw/...` yolları.
+    Tam yola ek olarak, `claude_kok` verilirse tek bir Claude notuna ait backtick içinde ad.md atfı da sayılır."""
     kasa=Path(kasa);atif:dict[str,set[str]]={}
-    for alt,sayfa in (('.raw/sources',False),('wiki',True)):
+    adlar=_ad_haritasi(claude_kok) if claude_kok else {}
+    for alt in ('.raw/sources','wiki'):
         taban=kasa/alt
         if taban.is_symlink() or not taban.is_dir():continue
         for dizin,altlar,dosyalar in os.walk(taban):
@@ -145,12 +161,15 @@ def kasa_atiflari(kasa:Path)->dict[str,set[str]]:
             for ad in dosyalar:
                 f=Path(dizin)/ad
                 if f.is_symlink() or not f.is_file():continue
-                if sayfa and not ad.endswith('.md'):continue
+                if alt=='wiki' and not ad.endswith('.md'):continue
                 try:metin=f.read_text(encoding='utf-8')
                 except (UnicodeDecodeError,OSError):continue
+                yol=f.relative_to(kasa).as_posix()
                 for m in _ATIF.finditer(metin):
-                    s=atif.setdefault(m[1]+'/'+m[2],set())
-                    if sayfa:s.add(f.relative_to(kasa).as_posix())
+                    atif.setdefault(unquote(m[1])+'/'+unquote(m[2]),set()).add(yol)
+                for m in _CIPLAK.finditer(metin):
+                    anahtar=adlar.get(m[1])
+                    if anahtar:atif.setdefault(anahtar,set()).add(yol)
     return atif
 
 def kasa_kapsami(sayfa:Kaynak,atiflar:dict,kok:Path=Path('/'))->tuple[str,str|None]:
