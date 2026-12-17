@@ -117,6 +117,9 @@ class Yazma(Taban):
         self.assertEqual(ob['durum'],'arsiv');self.assertEqual(ob['ozet'],'A: b # c')
         self.assertEqual(ob['kaynak'],['x','y']);self.assertEqual(ob['title'],'Parfüm');self.assertEqual(g,self.GOVDE)
         self.assertLess(y.index('title:'),y.index('durum:'))
+    def test_on_bilgi_yaz_motorun_okuyamadigi_yamli_reddeder(self):
+        for m in ('---\ntags:\n- a\n---\ngovde\n','---\nd: >\n  x\n---\ngovde\n','---\nm:\n  a:\n    b: 1\n---\ngovde\n'):
+            with self.assertRaises(ValueError):notlar.on_bilgi_yaz(m,{'durum':'arsiv'})
     def test_on_bilgi_yaz_json_blok(self):
         self.assertEqual(istemci.engine(self.root,['init'])['initialized'],True)
         istemci.engine(self.root,['note-create','--file','-'],dict(source='notes/j.md',text='gövde\n',metadata=dict(title='Jx')))

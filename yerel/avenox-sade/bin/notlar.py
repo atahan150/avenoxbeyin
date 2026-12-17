@@ -154,8 +154,14 @@ def _yeni_blok(satirlar,son,alanlar):
 def on_bilgi_yaz(metin:str,alanlar:dict)->str:
     satirlar,son=_bol(metin)
     eski,yeni=_yeni_blok(satirlar,son,alanlar)
-    if son is None:return yeni+metin
-    return yeni+''.join(satirlar[son+1:])
+    sonuc=yeni+metin if son is None else yeni+''.join(satirlar[son+1:])
+    # motorun ayrıştıramayacağı ön bilgi yazılmaz: alanlar motor `parse` ile geri okunur
+    try:ob,_=parse(sonuc)
+    except ValueError as e:raise ValueError('motor ön bilgiyi ayrıştıramıyor: %s'%e) from None
+    if not isinstance(ob,dict):raise ValueError('motor ön bilgiyi nesne olarak okumuyor')
+    for k,v in alanlar.items():
+        if v is not None and ob.get(k)!=v:raise ValueError('ön bilgi alanı geri okunamadı: '+k)
+    return sonuc
 
 def on_bilgi_farki(metin:str,alanlar:dict)->tuple[str,str]:
     satirlar,son=_bol(metin)

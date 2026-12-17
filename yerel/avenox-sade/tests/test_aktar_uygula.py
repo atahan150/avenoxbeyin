@@ -257,6 +257,41 @@ class Sayfalar(Uyg):
         self.assertIn('title: Y',y);self.assertIn('status: active',y)
         self.assertEqual(self.oku('wiki/concepts/y.md').on_bilgi['aktarim'],'t1')
 
+YAML_ZOR={'liste.md':'---\nname: Liste\ntags:\n- a\n- b\n---\nliste gövdesi benzersizalfa\n',
+          'blok.md':'---\nname: Blok\ndescription: >\n  uzun açıklama\n  ikinci satır\n---\nblok gövdesi benzersizbeta\n',
+          'ic.md':'---\nname: Ic\nmeta:\n  a:\n    b: 1\n---\nic gövdesi benzersizgama\n'}
+
+class YamlZor(Uyg):
+    def test_motorun_ayristiramadigi_yaml_arsivde_kalir_ve_dizinlenir(self):
+        for ad,m in YAML_ZOR.items():
+            self.claude_not(PROJE,ad,m)
+            self.yaz(self.kasa/('wiki/concepts/w-'+ad),m.replace('name:','title:'))
+        r=self.kuru(Sahte());self.uygula()
+        out=istemci.engine(self.hedef,['sync'],timeout=600)
+        self.assertEqual(out['conflicts'],[]);self.assertFalse(out.get('warnings'))
+        self.assertEqual(out.get('status'),'succeeded')
+        for ad,q in (('liste.md','benzersizalfa'),('blok.md','benzersizbeta'),('ic.md','benzersizgama')):
+            a=self.oku('arsiv/claude/%s/%s'%(PROJE,ad))
+            self.assertTrue(notlar.arsivde(a),ad)
+            self.assertEqual(a.on_bilgi['aktarim'],'t1')
+            self.assertIn(q,a.govde+json.dumps(a.on_bilgi)+(self.vault()/a.kimlik).read_text(encoding='utf-8'))
+            self.assertIn('arsiv/claude/%s/%s'%(PROJE,ad),[x['kimlik'] for x in ara.ara(self.hedef,q,self.root,arsiv=True)],ad)
+            kayit=[x['source'] for x in istemci.engine(self.hedef,['context','--list','--limit','32','--',q])['records']]
+            self.assertIn('wiki/concepts/w-'+ad,kayit,ad)
+            self.assertEqual(self.oku('wiki/concepts/w-'+ad).on_bilgi['aktarim'],'t1')
+
+    def test_sync_uyarisi_rapora_duser(self):
+        self.hazir()
+        sahte={'conflicts':[],'status':'degraded','warnings':['not atlandi: x']}
+        with mock.patch.object(aktar.istemci,'engine',return_value=sahte):
+            r=self.uygula()
+        m=(self.rapor/'aktarim-raporu-t1.md').read_text(encoding='utf-8')
+        self.assertIn('not atlandi: x',m);self.assertIn('degraded',m)
+    def test_sync_basarili_sayilmazsa_geri_temiz_sayilmaz(self):
+        self.hazir();self.uygula()
+        with mock.patch.object(aktar.istemci,'engine',return_value={'conflicts':[],'status':'degraded','warnings':['w']}):
+            with self.assertRaises(aktar.SyncHatasi):aktar.geri(self.hedef,'t1')
+
 class Motor(Uyg):
     def test_uygula_motor_sync(self):
         self.hazir(None,'%s/a.md'%PROJE)

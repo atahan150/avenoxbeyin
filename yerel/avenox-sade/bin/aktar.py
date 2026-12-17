@@ -239,8 +239,12 @@ def _sync(hedef:Path,uyarilar:list[str])->bool:
     try:cikti=istemci.engine(Path(hedef),['sync'],timeout=600)
     except (RuntimeError,subprocess.TimeoutExpired) as e:
         uyarilar.append('- Motor sync başarısız: %s'%type(e).__name__);return False
-    for c in cikti.get('conflicts') or []:uyarilar.append('- sync çakışması: '+_satir(json.dumps(c,ensure_ascii=False)))
-    return True
+    conflicts=cikti.get('conflicts') or []
+    for c in conflicts:uyarilar.append('- sync çakışması: '+_satir(json.dumps(c,ensure_ascii=False)))
+    for w in cikti.get('warnings') or []:uyarilar.append('- sync uyarısı: '+_satir(w if isinstance(w,str) else json.dumps(w,ensure_ascii=False)))
+    durum=cikti.get('status')
+    if durum!='succeeded':uyarilar.append('- sync durumu: %s'%_satir(durum))
+    return durum=='succeeded' and not conflicts
 
 def _taze(metin:str,alanlar:dict)->str:
     """Metni ayrıştırmadan başına yeni JSON ön bilgi bloğu koyar."""
