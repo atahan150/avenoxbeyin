@@ -5,9 +5,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterator
 import istemci
-sys.path.insert(0,str(istemci.D/'template/.claude/scripts'))
+_MOTOR=str(istemci.D/'template/.claude/scripts')
+if _MOTOR not in sys.path:sys.path.insert(0,_MOTOR)
 from beyin_v3_sync import parse
-from beyin_v3 import RETIRED_STATUSES
+from beyin_v3 import RETIRED_STATUSES,_status_word
 
 KOKLER=('notes','wiki','arsiv')
 
@@ -44,14 +45,14 @@ def oku(vault:Path,yol:Path)->Not:
     if not isinstance(ob,dict):ob,govde={},metin
     baslik=_metin(ob.get('title')) or ''
     if not baslik.strip():
-        m=re.search(r'^# +(.+?)\s*$',govde,re.M)
+        m=re.search(r'^# +(\S.*?)\s*$',govde,re.M)
         baslik=m[1] if m else gercek.stem
     return Not(rel.as_posix(),kok/rel,baslik.strip(),_metin(ob.get('kapsam')) or 'genel',_metin(ob.get('proje')) or None,
                _metin(ob.get('yukle')) or 'arandiginda',_metin(ob.get('ozet')),_metin(ob.get('durum')) or 'etkin',
                _metin(ob.get('preference_until')),govde,ob)
 
 def arsivde(n:Not)->bool:
-    return n.durum=='arsiv' or str(n.on_bilgi.get('status','')).strip().lower() in RETIRED_STATUSES
+    return n.durum=='arsiv' or _status_word(n.on_bilgi) in RETIRED_STATUSES
 
 def tara(vault:Path,*,arsiv:bool=False)->Iterator[Not]:
     kok=Path(vault)
@@ -82,13 +83,17 @@ def seviye_sirasi(n:Not,seviyeler:list[Path])->int|None:
 _YASAK=set('/\\:*?"<>|#^[]')
 _AYGIT=re.compile(r'(?i)(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³⁰⁴-⁹]|lpt[0-9¹²³⁰⁴-⁹])')
 
+def _kes(ad,bayt):
+    while len(ad.encode('utf-8'))>bayt:ad=ad[:-1]
+    return ad
+
 def dosya_adi(baslik:str)->str:
     ad=''.join(c for c in baslik if c not in _YASAK and unicodedata.category(c)!='Cc')
-    ad=' '.join(ad.split()).lstrip('. ')[:100].rstrip(' .')
-    if not ad:ad='adsiz'
+    ad=' '.join(ad.split()).lstrip('. ')
     kok,nokta,son=ad.partition('.')
     if _AYGIT.fullmatch(kok.rstrip(' .')):ad=kok+' not'+nokta+son
-    return ad+'.md'
+    ad=_kes(ad[:100],200).rstrip(' .')
+    return (ad or 'adsiz')+'.md'
 
 # --- ön bilgi yazma ---
 _ANAHTAR=re.compile(r'([^\W\d][\w-]*):')
@@ -107,6 +112,7 @@ def _json_blok(ob,nl):
 def _yaml_satirlari(anahtar,deger,nl):
     if deger is None:return []
     if isinstance(deger,(list,tuple)):
+        if not deger:return [anahtar+': []'+nl]
         return [anahtar+':'+nl]+['  - '+json.dumps(v,ensure_ascii=False)+nl for v in deger]
     return [anahtar+': '+json.dumps(deger,ensure_ascii=False)+nl]
 

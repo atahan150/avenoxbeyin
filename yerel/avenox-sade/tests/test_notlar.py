@@ -77,6 +77,21 @@ class Okuma(Taban):
         self.assertFalse(notlar.bugun_gecerli(n('genel',(simdi+timedelta(hours=1)).isoformat()),simdi))
         self.assertFalse(notlar.bugun_gecerli(n('gun',None),simdi))
         self.assertFalse(notlar.bugun_gecerli(n('gun','bozuk'),simdi))
+    def test_arsivde_motorla_ayni(self):
+        from beyin_v3 import _status_word
+        for i,ob in enumerate(({'status':'ARŞİV'},{'status':'Arşiv'},{'durum':'eski'},{'status':'archived now'},{'status':'current'},{'status':'eski','durum':'etkin'},{})):
+            m='---\n'+json.dumps(ob,ensure_ascii=False)+'\n---\nx'
+            n=notlar.oku(self.v,self.yaz(f'notes/s{i}.md',m))
+            self.assertEqual(notlar.arsivde(n),_status_word(ob) in notlar.RETIRED_STATUSES,ob)
+        self.assertTrue(notlar.arsivde(notlar.oku(self.v,self.yaz('notes/e.md','---\nstatus: ARŞİV\n---\nx'))))
+        self.assertTrue(notlar.arsivde(notlar.oku(self.v,self.yaz('notes/f.md','---\ndurum: eski\n---\nx'))))
+    def test_bos_baslik_govdeden_sonra_stem(self):
+        self.assertEqual(notlar.oku(self.v,self.yaz('notes/h.md','# \n')).baslik,'h')
+    def test_dosya_adi_cjk_ve_aygit(self):
+        a=notlar.dosya_adi('漢'*100);self.assertLessEqual(len(a[:-3].encode()),200)
+        validate_source_name('notes/'+a)
+        b=notlar.dosya_adi('con'+'x'*0+'.'+'y'*150);validate_source_name('notes/'+b)
+        self.assertEqual(notlar.dosya_adi('CON'),'CON not.md')
     def test_dosya_adi(self):
         self.assertEqual(notlar.dosya_adi('Oyun: bot/kural?'),'Oyun botkural.md')
         self.assertEqual(notlar.dosya_adi('çğıöşü İ'),'çğıöşü İ.md')
@@ -112,6 +127,9 @@ class Yazma(Taban):
         blok=y.split('\n---\n')[0][4:]
         ob=json.loads(blok);self.assertEqual((ob['durum'],ob['kaynak']),('arsiv',['x']))
         self.assertEqual(y.split('\n---\n',1)[1],metin.split('\n---\n',1)[1])
+    def test_yaml_bos_liste(self):
+        y=notlar.on_bilgi_yaz('---\ntitle: A\n---\nx',{'kaynak':[]})
+        self.assertIn('kaynak: []\n',y);self.assertEqual(parse(y)[0]['kaynak'],[])
     def test_on_bilgi_yaz_yeni_blok(self):
         y=notlar.on_bilgi_yaz('merhaba\n',{'durum':'etkin','x':None})
         self.assertTrue(y.startswith('---\n{'));self.assertTrue(y.endswith('\n---\nmerhaba\n'))
