@@ -17,8 +17,17 @@ kurulu kopyaları bu deponun aynı yollarıyla birebirdir.
 | `bin/istemci.py` | Yalıtılmış `claude -p` çağrısı ve sır süzgeci |
 | `bin/kopru.py` | Codex ve Gemini için avenox MCP köprüsü |
 | `bin/koru.py` | Hafıza dosyalarına doğrudan yazmayı engelleyen koruma kancası |
+| `bin/araclar.py` | Araç tablosu (ad, alanlar, izinler); araç bilgisinin tek yeri |
+| `bin/notlar.py` | Not okuma/yazma ve arşiv sayılma kuralı |
+| `bin/ara.py` | Kapsamla yeniden sıralanan not araması (`ara`, `arsiv_ara`) |
+| `bin/aktar.py`, `bin/aktar_envanter.py`, `bin/aktar_model.py` | Eski hafızayı bekçi deposuna aktarma (kuru koşu, uygula, geri alma) |
+| `bin/kes.py` | Yazma dondurması (`dondur`, `coz`) ve kesme (`kes`) / tek adımda geri dönüş (`geri <yedek>`) |
+| `bin/olc.py` | Taşıma sonrası ölçümler |
 | `bin/ayar.py` | İstemci ayarlarını ve ortak talimat bölümünü kurar / geri alır |
 | `kancalar/claude-hafiza.py` | Açılış kancası giriş noktası |
 
 Kurulu kopya ile bu klasör arasında fark kalmamalı. Değişiklik önce burada yapılıp
-kaydedilir, sonra kurulu konuma kopyalanır.
+kaydedilir. Kurulum yalnız `kes.py kes` ile yapılır: kurulu `bin`e dosyaları kopyalar, ortak
+talimatın iki satırını değiştirir, obsidian becerilerini kapatır, MCP izinlerini ekler ve
+dondurmayı kaldırır. Önceki her hal `state/kes-yedek/<zaman>/` altındaki `yedek.json`
+defterine yazılır; `kes.py geri <yedek>` hepsini tek adımda geri alır (dondurmayı yeniden açmaz).

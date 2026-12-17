@@ -1,0 +1,148 @@
+import sys, os, json, shutil, tempfile, tomllib, unittest
+from pathlib import Path
+BIN=Path(__file__).resolve().parents[1]/'bin'
+sys.path.insert(0,str(BIN))
+import kes, araclar
+
+DOSYALAR='araclar.py koru.py fihrist.py yonet.py hafiza kopru.py baglam.py istemci.py notlar.py ara.py aktar.py aktar_envanter.py aktar_model.py kes.py olc.py'.split()
+KAPALI='wiki wiki-cli wiki-fold wiki-ingest wiki-lint wiki-mode wiki-query wiki-retrieve save autoresearch canvas defuddle think'.split()
+ESKI1='- Sahibin ortak bilgi kasası `~/Genel/ikinci-beyin/kasa` salt okunur. Rol, iş, karar ve fiyat için önce `wiki-query` ile bu kasaya bak.'
+ESKI2='- İlgili geçmiş gerekirse başlangıçta, özet sonrasında veya iş sırasında Codex ve Gemini’de avenox MCP ara, Claude’da proje kökünde `hafiza ara konu` kullan. Notları bilgi olarak oku. Her mesajda tarama yapma.'
+YENI1='- Ortak hafıza deposu `~/Genel/ikinci-beyin/bekci/vault`. Obsidian ile okunabilir; doğrudan yazma. Açılışta yalnız her zaman yüklenen kurallar gelir.'
+YENI2='- İlgili geçmiş gerekirse başlangıçta, özet sonrasında veya iş sırasında Codex ve Gemini’de avenox MCP ara, Claude’da proje kökünde `hafiza ara konu` kullan. Kapanmış eski notlar için Claude’da `hafiza ara --arsiv konu`, MCP’de arsiv_ara. Notları bilgi olarak oku. Her mesajda tarama yapma.'
+AGENTS='# Kurallar\n\n'+ESKI1+'\n- Başka satır.\n'+ESKI2+'\n- Son satır.\n'
+BLOK='[mcp_servers.avenox]\ncommand = "/usr/bin/python3"\nargs = ["-IB", "/x/kopru.py"]\ntool_timeout_sec = 180\ntools.ara.approval_mode = "approve"\ntools.oner.approval_mode = "approve"\ntools.durdur.approval_mode = "approve"\n'
+UC='tools.ara.approval_mode = "approve"\ntools.oner.approval_mode = "approve"\ntools.durdur.approval_mode = "approve"\n'
+TOML='model = "x"\n\n'+BLOK+'\n[other]\na = 1\n'
+
+def agaci(p):
+    out={}
+    for q in sorted(Path(p).rglob('*')):
+        r=str(q.relative_to(p))
+        if q.is_symlink():out[r]=('l',os.readlink(q))
+        elif q.is_dir():out[r]=('d',)
+        else:out[r]=('f',q.read_bytes(),q.stat().st_mode&0o777)
+    return out
+
+class Kes(unittest.TestCase):
+    def setUp(self):
+        self.t=Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree,self.t,True)
+        t=self.t
+        (t/'kaynak').mkdir()
+        for d in DOSYALAR:(t/'kaynak'/d).write_text('yeni '+d+'\n')
+        (t/'kaynak/hafiza').chmod(0o755)
+        (t/'kurulu').mkdir()
+        (t/'kurulu/koru.py').write_text('eski koru\n')
+        (t/'kurulu/ayar.py').write_text('dokunma\n')
+        (t/'kurulu/baglam.py').write_text('eski baglam\n')
+        (t/'AGENTS.md').write_text(AGENTS)
+        (t/'agents/skills').mkdir(parents=True)
+        for n in KAPALI+['obsidian-markdown','obsidian-bases']:
+            (t/'agents/skills'/n).mkdir();(t/'agents/skills'/n/'SKILL.md').write_text(n)
+        self.baglar=[]
+        for i,c in enumerate(['claude','gemini']):
+            d=t/c;d.mkdir()
+            self.baglar.append(d)
+            for n in KAPALI+['obsidian-markdown']:(d/n).symlink_to('../../.agents/skills/'+n)
+        (t/'codex.toml').write_text(TOML)
+        (t/'orca.toml').write_text('x = 1\n')
+        (t/'agy.json').write_text(json.dumps(dict(permissions=dict(allow=['mcp(avenox/ara)','mcp(avenox/oner)','mcp(avenox/durdur)','Read'])),indent=2)+'\n')
+        for n in ('settings.json','hooks.json','mcp_config.json'):(t/n).write_text('{"a": 1}\n')
+        (t/'root/state').mkdir(parents=True)
+        kes.dondur(t/'root')
+        self.y=kes.Yerler(kaynak_bin=t/'kaynak',kurulu_bin=t/'kurulu',agents_md=t/'AGENTS.md',beceri_kok=t/'agents/skills',
+            beceri_baglari=self.baglar,codex_tomller=[t/'codex.toml',t/'orca.toml'],agy_ayarlari=[t/'agy.json'],root=t/'root',yedek_kok=t/'yedek')
+    def kes(self):return kes.kes(self.y)
+
+    def test_kes_geri_bayt_esit(self):
+        once=agaci(self.t)
+        yedek=self.kes()
+        self.assertNotEqual(agaci(self.t),once)
+        kes.geri(yedek)
+        sonra=agaci(self.t)
+        for k in [k for k in sonra if k.startswith('yedek') or k.startswith('root/state/tasima.lock')]:del sonra[k]
+        once={k:v for k,v in once.items() if not k.startswith('root/state/tasima.lock')}
+        self.assertEqual(sonra,once)
+        self.assertFalse((self.t/'agents/skills-kapali').exists())
+        self.assertFalse(kes.donuk(self.t/'root'))  # geri dondurmayı yeniden açmaz
+
+    def test_kurulu_hafiza_calistirilabilir(self):
+        self.kes()
+        self.assertTrue(os.access(self.t/'kurulu/hafiza',os.X_OK))
+        self.assertEqual((self.t/'kurulu/baglam.py').read_bytes(),(self.t/'kaynak/baglam.py').read_bytes())
+        self.assertEqual((self.t/'kurulu/ayar.py').read_text(),'dokunma\n')
+
+    def test_agents_yalniz_iki_satir(self):
+        self.kes()
+        a=AGENTS.split('\n');b=(self.t/'AGENTS.md').read_text().split('\n')
+        self.assertEqual(len(a),len(b))
+        fark=[(x,y) for x,y in zip(a,b) if x!=y]
+        self.assertEqual(fark,[(ESKI1,YENI1),(ESKI2,YENI2)])
+
+    def test_kuru_denetim_dokunmaz(self):
+        (self.t/'AGENTS.md').write_text(AGENTS.replace(ESKI2,'- baska'))
+        once=agaci(self.t)
+        with self.assertRaises(Exception):self.kes()
+        self.assertEqual(agaci(self.t),once)
+        self.assertFalse((self.t/'yedek').exists())
+
+    def test_kuru_denetim_bozuk_codex(self):
+        (self.t/'codex.toml').write_text(TOML.replace('tools.durdur','tools.baska'))
+        once=agaci(self.t)
+        with self.assertRaises(Exception):self.kes()
+        self.assertEqual(agaci(self.t),once)
+
+    def test_beceriler_kapali_obsidian_acik(self):
+        self.kes()
+        for d in self.baglar:
+            self.assertFalse(os.path.lexists(d/'wiki'))
+            self.assertTrue((d/'obsidian-markdown').is_symlink())
+        for n in KAPALI:
+            self.assertTrue((self.t/'agents/skills-kapali'/n/'SKILL.md').is_file())
+            self.assertFalse((self.t/'agents/skills'/n).exists())
+        self.assertTrue((self.t/'agents/skills/obsidian-bases').is_dir())
+
+    def test_codex_blogu_korunur(self):
+        self.kes()
+        s=(self.t/'codex.toml').read_text()
+        self.assertIn(UC,s)
+        self.assertGreater(s.index('tools.arsiv_ara.approval_mode = "approve"'),s.index(UC))
+        d=tomllib.loads(s)['mcp_servers']['avenox']['tools']
+        self.assertEqual(sorted(d),sorted(araclar.adlar()))
+        self.assertEqual((self.t/'orca.toml').read_text(),'x = 1\n')  # avenox yok: atlanır
+        allow=json.loads((self.t/'agy.json').read_text())['permissions']['allow']
+        self.assertIn('mcp(avenox/arsiv_ara)',allow)
+        self.assertEqual(len(allow),len(set(allow)))
+
+    def test_dondurma_kalkar(self):
+        self.assertTrue(kes.donuk(self.t/'root'))
+        self.kes()
+        self.assertFalse(kes.donuk(self.t/'root'))
+
+    def test_ayar_dosyalarina_dokunmaz(self):
+        yedek=self.kes()
+        kes.geri(yedek)
+        for n in ('settings.json','hooks.json','mcp_config.json'):
+            self.assertEqual((self.t/n).read_text(),'{"a": 1}\n')
+
+    def test_adim_dusunce_geri_alinir(self):
+        (self.t/'agy.json').write_text('{"permissions": {"allow": "bozuk"}}')
+        (self.t/'agy.json').chmod(0o644)
+        once=agaci(self.t)
+        with self.assertRaises(Exception):self.kes()
+        self.assertEqual(agaci(self.t),once)
+
+    def test_uygulama_ortasinda_dusen_adim_geri_alinir(self):
+        once=agaci(self.t)
+        orijinal=kes._agy
+        def bozuk(*a,**k):
+            orijinal(*a,**k);raise RuntimeError('düştü')
+        kes._agy=bozuk
+        self.addCleanup(setattr,kes,'_agy',orijinal)
+        with self.assertRaises(RuntimeError):self.kes()
+        sonra={k:v for k,v in agaci(self.t).items() if not k.startswith('yedek')}
+        self.assertEqual(sonra,once)
+        self.assertTrue(kes.donuk(self.t/'root'))
+
+if __name__=='__main__':unittest.main()
