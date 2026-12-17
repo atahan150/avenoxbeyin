@@ -225,7 +225,7 @@ class Review:
             else:
                 text=a['text'].strip()
                 ilk=next(l.strip() for l in text.splitlines() if l.strip()).lstrip('#').strip() or 'adsiz'
-                title=ilk if len(ilk)<=80 else (ilk[:80].rsplit(None,1)[0] if len(ilk[:80].split())>1 else ilk[:80])
+                title=ilk if len(ilk)<=80 else (ilk[:80].rsplit(None,1)[0] if len(ilk[:80].split())>1 else ilk[:80].rstrip())
                 stem=notlar.dosya_adi(title)[:-3]
                 src,k=f'notes/{stem}.md',1
                 while (root/'vault'/src).exists():

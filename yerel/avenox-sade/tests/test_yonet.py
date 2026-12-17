@@ -99,6 +99,8 @@ class Olustur(Taban):
         beklenen=uzun[:80].rsplit(None,1)[0]
         self.assertLessEqual(len(beklenen),80);self.assertIn(beklenen.split()[-1],uzun.split())
         self.assertEqual(notlar.oku(self.v,'notes/%s.md'%beklenen).baslik,beklenen)
+        self.yarat(text='b'*79+' son kelime')
+        self.assertTrue((self.v/('notes/'+'b'*79+'.md')).exists())
     def test_today_tercih(self):
         self.yarat(scope='today',text='Bugünlük tercih')
         n=notlar.oku(self.v,'notes/Bugünlük tercih.md')
