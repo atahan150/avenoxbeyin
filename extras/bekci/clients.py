@@ -149,10 +149,14 @@ class Native:
             _check(not self.prompt_hook)
             hooks['PreInvocation'] = [{'hooks': [handler]}]
             add(location + '/hooks.json', {'bekci': hooks})
-            add(home + '/mcp_config.json', {'mcpServers': {'bekci': dict(mcp, enabledTools=names)}})
+            # Her araç ayrı sunulsun. Genel call_mcp_tool yönlendiricisini isteme.
+            mcp.update(enabledTools=names, tools={tool: {'eager': True} for tool in names})
+            add(home + '/mcp_config.json', {'mcpServers': {'bekci': mcp}})
             add(home + '/agents/bekci.md',
                 '---\nname: bekci\ndescription: Sentetik deney\nmainAgent: true\nsubagent: false\n'
                 'excludeDefaultComponents: true\ntools: []\ninheritMcp: true\n---\n# Deney\n' + instruction)
+            # Listeleme araç ve kanca ayrıntılarını vermiyor.
+            self._agent_files = {src: (dst, src.lstat(), src.read_bytes()) for src, dst in files.items()}
             # Doğrulanamayan profilden konuşma başlatan bir komut üretme.
             args = ['/agy', '--help']
         return files, args
@@ -182,11 +186,17 @@ class Native:
             cmd += ['--ro-bind', str(source), dest]
         return cmd + ['--remount-ro', '/', '--', *args]
 
-    @staticmethod
-    def _verify_agent(command):
+    def _verify_agent(self, command):
         # Kurulu ayrıştırıcıya aynı salt okunur tanımları göster. Liste bir araç
         # envanteri değildir, tek başına gerçek konuşma açma izni vermez.
         prefix = command[:command.index('--') + 2]
+        _check(self.harness == 'antigravity' and len(self._agent_files) == 3)
+        for source, (target, original, content) in self._agent_files.items():
+            current = source.lstat()
+            _check(prefix.count(target) == 1 and os.path.samestat(current, original)
+                   and current.st_size == len(content) and source.read_bytes() == content)
+            pos = prefix.index(target)
+            _check(prefix[pos-2:pos] == ['--ro-bind', str(source)])
         for args, expected in ((['agent'], [b'bekci']),
                                (['mcp', 'list'], b'NAME TYPE STATUS COMMAND/URL bekci stdio enabled '
                                 b'/usr/bin/python3 -I -B /portal.py mcp /ports/tools'.split())):
@@ -360,6 +370,7 @@ class Native:
                 self.identity = identity
             _check(identity == self.identity)
             if self.control_event:
+                self.check_control(self.control_event)
                 _check(name == 'SessionStart' and data.get('source') == self.control_event)
                 if self.control_event == 'resume':
                     _check(data.get('cwd') == str(self.cwd) and not self.control_seen)
@@ -404,16 +415,11 @@ class Native:
                     return
                 return data['result']
         else:
-            if 'init' in data:
-                _check(data['init']['model'] == self.model and data['init']['cwd'] == str(self.cwd))
-                self._init(data['conversation_id'])
-            if 'result' in data:
-                result = data['result']
-                if reviewer._quota(result.get('error')):
-                    raise QuotaExceeded
-                _check(self.confirmed and result['conversation_id'] == self.identity and not result.get('error')
-                       and result['status'] in ('success', 'completed', 'ok', 'SUCCESS'))
-                return result['response']
+            # init.tools istemci derlemesinin tanıtımıdır. Aynı dört adı
+            # taşısa bile etkin oturumun yetkisini veya geri yüklemeyi göstermez.
+            if reviewer._quota(data):
+                raise QuotaExceeded
+            raise PermissionError('agent_tools_unverified')
 
     def _codex(self, data):
         method, params = data.get('method'), data.get('params', {})
@@ -541,7 +547,8 @@ class Native:
         self.deadline = monotonic() + 60
 
     def confirm_control(self, action):
-        _check(action in ('compact', 'resume') and action == self.control_event and self.control_seen)
+        self.check_control(action)
+        _check(action == self.control_event and self.control_seen)
         while not self.control_done or self.rpc != self.replied:
             source, data = self._wire()
             _check(source == 'stream' and self._stream(data) is None)

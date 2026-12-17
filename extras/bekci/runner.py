@@ -332,10 +332,15 @@ def drive(harness, entry, client, steps, *, hook=False, required=False):
 
     def read_event():
         number, data = client.read_event()
-        if harness == 'antigravity' and seq == 0:
-            _require(data.get('lastUserInput') == first_message)
+        if harness == 'antigravity':
+            if seq == 0:
+                _require(data.get('lastUserInput') == first_message)
+            elif expected_control:
+                _require(data.get('hookEventName') == 'SessionStart'
+                         and data.get('source') == expected_control)
         return number, data
 
+    expected_control = None
     seq, observations = 0, []
     action = b'+'
     with _receiver(harness, entry, read_event, 'delay') as (receiver, gate, base, watch):
@@ -355,7 +360,9 @@ def drive(harness, entry, client, steps, *, hook=False, required=False):
                         if index in resume_messages:
                             client.send(seq + 1, receiver._human(resume_messages[index]))
                             sent = True
+                        expected_control = value
                         receiver.close()
+                        expected_control = None
                         _require(client.confirm_control(value))
                         _validate_disk(watch.finish(), base, 'unchanged', '')
                     else:

@@ -26,7 +26,11 @@ Kanca ve araç istekleri ayrı Unix soketlerine gelir. Soket ismi gizli kabul ed
 
 Antigravity için yerel proje kancası ve geçici profildeki köprü kancası ayrı hazırlanır. İkisinde de `SessionStart` ve `PreInvocation` zorunludur. İlk ileti yalnız bir kez gönderilir. Açılışın ve ilk çağrının aynı mesajla eşleşmesi gerekir. Hiçbir olay başka bir olaydan üretilmez.
 
-**Antigravity'nin iki gerçek girişi, özeti ve devamı kapalıdır.** Kurulu istemci `excludeDefaultComponents: true`, boş `tools` ve `inheritMcp: true` içeren özel ajanı tanıdı. Bozuk alanı reddetti. Tek bekçi sunucusunu listeledi. Bu listeler çalışırken hangi araçların kullanılabildiğini göstermiyor. Üst düzey `--settings` içinde `disableBuiltInTools`, `disabledTools` ve `excludeTools` kabul edilmedi. ACP bağlantısında istemci tarafı dosya ve terminal yetenekleri kapatılınca da etkin araç listesi gelmedi. Temiz profilde yeni oturum kimlik doğrulaması istedi. Bu koşullarda yerleşik araçlarla kanca çalıştırılamadığı kanıtlanamadı. `conversations compact` saklanan konuşmaları küçültür. Konuşma içi özet kanıtı sayılmaz. Kaynağı olmayan açılış ve tek başına checkpoint kabul edilmez.
+**Antigravity'nin iki gerçek girişi, özeti ve devamı kapalıdır.** Kurulu istemci yerleşik bileşenleri dışlayan özel ajanı ve tek bekçi sunucusunu tanır. Geçici ayar yalnız dört aracı seçer ve her birinin baştan yüklenmesini ister. Ön denetim ajan, kanca ve sunucu dosyalarının kimliğini, içeriğini ve salt okunur bağlarını karşılaştırır. Bunlar yapılandırma denetimidir. İstemcinin başlangıçta duyurduğu `init.tools` listesi de o oturumun etkin araçlarını kanıtlamaz. Aynı dört ad gelse bile bağlantı açılmaz.
+
+Antigravity'nin oturum protokolünde (ACP) `_meta.disableBuiltInTools` alanı vardır. Ağsız sınamada kurulu istemci `session/new`, `session/load` ve `session/resume` işlemlerinde yanlış alan türünü reddetti. Değer `true` olduğunda üçü de kimlik doğrulaması istedi. Sınama insan mesajı göndermez. İstemcinin seçeneği gerçekten uyguladığını veya kancaların aynı oturumda çalıştığını göstermez.
+
+Özet ve devam için sürücünün onayı tek başına yetmez. Deneyde beklenen işlemle uyuşmayan olay ve farklı konuşma kimliği reddedilir. Deneme olaylarındaki `source` alanını kurulu Antigravity açılış kancası sağlamıyor. Bu alan eklenmez. Tek başına `checkpoint`, saklanan konuşmayı diskte küçültme veya aynı kimlikle açılış yeterli kanıt sayılmaz. Kayıt yasağı iki işlemde de korunmalıdır.
 
 ## Özet ve devam
 

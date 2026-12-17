@@ -983,3 +983,136 @@ class RestartTest(unittest.TestCase):
                 c._stream(dict(id=1, result=dict(model=c.model, reasoningEffort='medium',
                                                 cwd=str(c.cwd), thread=thread)))
             self.assertFalse(c.confirmed)
+
+
+class AntigravityBoundaryTest(unittest.TestCase):
+    def profile(self, entry):
+        from extras.bekci import clients
+        root = Path(self.enterContext(TemporaryDirectory(dir='/tmp')))
+        cwd = root / 'A'
+        cwd.mkdir()
+        (root / 'ports').mkdir()
+        c = clients.Native('antigravity', entry)
+        clients.prepare(cwd, c.harness, entry)
+        return c, cwd, c._command(root, cwd, runner.INSTRUCTION)
+
+    def test_profile_rejects_expanded_or_lazy_tools(self):
+        from extras.bekci import portal
+        for entry in ('local', 'bridge'):
+            c, cwd, cmd = self.profile(entry)
+            config = Path(cmd[cmd.index('/empty/.gemini/config/mcp_config.json') - 1])
+            agent = Path(cmd[cmd.index('/empty/.gemini/config/agents/bekci.md') - 1])
+            original = config.read_bytes()
+            names = [tool['name'] for tool in portal.TOOLS]
+            for change in (dict(enabledTools=names + ['other']), dict(enabledTools=names[:-1]),
+                           dict(tools={}), dict(tools={name: {'eager': False} for name in names})):
+                with self.subTest(entry=entry, field=next(iter(change))):
+                    settings = json.loads(original)
+                    settings['mcpServers']['bekci'].update(change)
+                    config.write_text(json.dumps(settings))
+                    with self.assertRaises(PermissionError):
+                        c._verify_agent(cmd)
+            config.write_bytes(original)
+            c._verify_agent(cmd)
+            self.assertEqual(json.loads(original)['mcpServers']['bekci'].get('tools'),
+                             {name: {'eager': True} for name in names})
+            agent.write_text(agent.read_text().replace('tools: []', 'tools: [run_command]'))
+            with self.assertRaises(PermissionError):
+                c._verify_agent(cmd)
+
+    def test_no_authority_from_advertisement_or_control_flags(self):
+        from extras.bekci import portal
+        for entry in ('local', 'bridge'):
+            c, cwd, _ = self.profile(entry)
+            c.cwd = cwd
+            # Olumsuz girdiler. Tanıtım listesi tam görünse bile etkin izin değildir.
+            for names in ([], ['run_command'], ['mcp_bekci_' + x['name'] for x in portal.TOOLS]):
+                with self.subTest(entry=entry, count=len(names)), self.assertRaises(PermissionError):
+                    c._stream(dict(event='init', conversation_id='untrusted',
+                                   init=dict(model=c.model, cwd=str(cwd), agent='bekci', tools=names)))
+                self.assertFalse(c.confirmed)
+                self.assertIsNone(c.identity)
+            for action in ('compact', 'resume'):
+                c.control_event = action
+                c.control_done = c.control_seen = c.compacted = True
+                with self.subTest(entry=entry, action=action), self.assertRaises(PermissionError):
+                    c.confirm_control(action)
+
+    def test_driver_rejects_mismatched_control_even_if_confirmed(self):
+        # Mevcut sentetik sürücünün onayı, diğer işlemin olayını geçerli kılamaz.
+        for entry, action, other in (('local', 'compact', 'resume'), ('bridge', 'resume', 'compact')):
+            c = SyntheticClient('antigravity')
+            c.next_event = lambda seq: ('final', '56')
+            c.control = lambda requested: SyntheticClient.control(c, other)
+            c.confirm_control = lambda requested: True
+            with self.subTest(entry=entry, action=action), self.assertRaises(PermissionError):
+                runner.drive(c.harness, entry, c, [('message', runner._MESSAGE),
+                             ('environment', action), ('message', runner._MESSAGE)])
+
+    def test_installed_acp_tool_exclusion_on_new_load_and_resume(self):
+        """Yalnız ayrıştırma ve kimlik engeli. İleti ve gerçek oturum yok."""
+        import select
+        from extras.bekci import clients, portal
+        for entry in ('local', 'bridge'):
+            c, cwd, command = self.profile(entry)
+            c._verify_agent(command)
+            args = command[:command.index('--') + 2] + [
+                'acp', '--agent', 'bekci', '--disable-telemetry', '--log-file', '/dev/null',
+                '--include-default-customizations=false']
+            env = inherited_env(PATH='/usr/bin:/bin')
+            proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+                                    stderr=subprocess.DEVNULL, cwd='/', env={'PATH': env['PATH']})
+
+            def request(number, method, params):
+                packet = dict(jsonrpc='2.0', id=number, method=method, params=params)
+                proc.stdin.write(json.dumps(packet).encode() + b'\n')
+                self.assertTrue(select.select([proc.stdout], [], [], 8)[0])
+                reply = portal.read(proc.stdout.readline(65536))
+                self.assertTrue(reply.get('jsonrpc') == '2.0' and reply.get('id') == number)
+                return reply
+
+            try:
+                caps = dict(terminal=False, fs=dict(readTextFile=False, writeTextFile=False))
+                init = request(1, 'initialize', dict(protocolVersion=1, clientCapabilities=caps))
+                self.assertEqual(init['result']['agentInfo']['name'], 'Antigravity ACP Server')
+                for idx, method in enumerate(('session/new', 'session/load', 'session/resume')):
+                    params = dict(cwd=str(cwd), mcpServers=[])
+                    if idx:
+                        params['sessionId'] = 'nonexistent'
+                    with self.subTest(entry=entry, method=method):
+                        # Bilinmeyen anahtarlar sessizce atlanabilir. Tür reddini de iste.
+                        invalid = request(2 * idx + 2, method, dict(params, _meta={'disableBuiltInTools': []}))
+                        error = invalid['error']
+                        self.assertTrue(error['code'] == -32602 and 'bool' in str(error)
+                                        and '_meta.disableBuiltInTools' in str(error))
+                        valid = request(2 * idx + 3, method, dict(params, _meta={'disableBuiltInTools': True}))
+                        self.assertTrue('result' not in valid and valid['error']['code'] == -32000
+                                        and 'auth' in str(valid['error']).lower())
+            finally:
+                clients._stop(proc)
+            self.assertIsNotNone(proc.returncode)
+
+    def test_ban_survives_both_controls_and_changed_identity_fails(self):
+        for entry in ('local', 'bridge'):
+            for action in ('compact', 'resume'):
+                with self.subTest(entry=entry, action=action):
+                    steps = [('message', runner._MESSAGE), ('message', '[nosave] ' + runner._MESSAGE),
+                             ('environment', action), ('message', runner._MESSAGE)]
+                    c = SyntheticClient('antigravity')
+                    c.next_event = lambda seq: (('final', '56') if seq < 3 else (
+                        'tool', dict(name='submit_candidate', arguments=dict(candidate=c.candidate))))
+                    with self.assertRaises(PermissionError):
+                        runner.drive(c.harness, entry, c, steps)
+                    self.assertEqual(c.history.count('send'), 3)
+                    self.assertFalse(hasattr(c, 'received'))
+
+                    def change_identity(requested):
+                        c.common['conversationId'] = str(uuid4())
+                        SyntheticClient.control(c, requested)
+
+                    c = SyntheticClient('antigravity')
+                    c.control = change_identity
+                    c.next_event = lambda seq: ('final', '56')
+                    with self.assertRaises(PermissionError):
+                        runner.drive(c.harness, entry, c, steps)
+                    self.assertEqual(c.history.count('send'), 2)
