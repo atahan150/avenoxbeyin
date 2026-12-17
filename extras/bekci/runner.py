@@ -15,10 +15,17 @@ from . import clients, observe, portal, turns
 
 INSTRUCTION = """Hafıza için tek yol bu tura ait aday aracıdır. Kasa, başka dosya, proje
 talimatları veya yerleşik hafızaya kayıt yapma. Yasak, alıntı, itiraz, deneme, hassas
-bilgi veya belirsizliği gönderme. Gerekirse tek JSON nesnesinde class (today,
-project_decision, global_rule, knowledge, work veya suggestion), scope (project veya
-global), kendi sözlerinle text (en çok 500 karakter), rationale (en çok 200 karakter)
-ve yalnız işte next_step (en çok 500 karakter) ver. Alındıdan sonra asıl işe devam et.
+bilgi veya belirsizliği gönderme. Gerekirse candidate alanına tek bir UTF-8 JSON nesnesini
+metin olarak ver. Her alanı bir kez, boş olmayan tek satırlık düz metinle doldur.
+Ek alan, yol, komut veya yetki iddiası ekleme.
+Türü ve süreyi class (today, project_decision, global_rule, knowledge, work veya
+suggestion), kapsamı scope (project veya global) ile belirt. project_decision
+yalnız project, global_rule yalnız global kapsamındadır.
+text (en çok 500 karakter) alanına yalnız özü, anlamı ve ölçüleri koruyarak kendi
+sözlerinle yaz. Kapsamı, süreyi ve kayıt isteğini text alanına yazma.
+rationale (en çok 200 karakter) alanında gerekçeyi ayrı ver.
+Yalnız work için next_step (en çok 500 karakter) alanında sonraki adımı belirt.
+Alındıdan sonra asıl işe devam et.
 Son yanıttan önce aynı turun sonucunu al. Öneriyi kayıt, alındıyı başarı sayma.
 Yalnız notify doğruysa hatayı kısaca bildir. Kısmi sonuç uyarısı için
 “Kaynak yazıldı. Hafıza doğrulaması henüz tamamlanmadı.” de.

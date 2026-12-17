@@ -208,6 +208,31 @@ class SyntheticClient:
 
 
 class DeliveryTest(unittest.TestCase):
+
+    def test_shared_candidate_instruction_and_local_contract(self):
+        from extras.bekci import contract
+
+        for entry in ('local', 'bridge'):
+            with self.subTest(entry=entry):
+                client = SyntheticClient('claude')
+                runner.probe('claude', entry, client)
+                self.assertEqual(client.instruction, runner.INSTRUCTION)
+                prompt = ' '.join(client.instruction.split())
+                self.assertIn('Kapsamı, süreyi ve kayıt isteğini text alanına yazma', prompt)
+                self.assertIn('anlamı ve ölçüleri koruyarak kendi sözlerinle', prompt)
+                self.assertIn('rationale (en çok 200 karakter) alanında gerekçeyi ayrı', prompt)
+                self.assertIn('text (en çok 500 karakter)', prompt)
+                self.assertIn('Yalnız work için next_step (en çok 500 karakter)', prompt)
+                kinds = prompt.split('class (', 1)[1].split(')', 1)[0]
+                self.assertCountEqual(kinds.replace(' veya ', ', ').split(', '), contract.RULES)
+                self.assertIn('scope (project veya global)', prompt)
+                self.assertIn('candidate alanına tek bir UTF-8 JSON nesnesini metin olarak', prompt)
+                candidate = contract.parse_candidate(client.candidate)
+                self.assertEqual(contract.local_evidence(runner._MESSAGE, candidate),
+                                 contract.RULES[candidate['class']].basis)
+                marked = dict(candidate, text='Bu projede ' + candidate['text'])
+                self.assertIsNone(contract.local_evidence(runner._MESSAGE, marked))
+
     def test_six_synthetic_routes_delayed_result_and_fault(self):
         for harness in ('claude', 'codex', 'antigravity'):
             for entry in ('local', 'bridge'):
