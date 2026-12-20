@@ -6,7 +6,7 @@ sys.path.insert(0,str(BIN))
 import istemci, notlar, yonet
 from extras.bekci import portal
 
-CUMLE="create'te load alanını yalnız kullanıcı açıkça her zaman hatırlanmasını ya da kural olarak tutulmasını istediyse her-zaman yap ve kısa ozet yaz; aksi halde arandiginda."
+CUMLE="create'te load alanını her oturumda işe yarayacak kural, tercih, düzeltme ve çalışma yöntemi için ya da kullanıcı açıkça her zaman hatırlanmasını istediyse her-zaman yap ve kısa ozet yaz; ayrıntı, geçmiş, durum ve kaynak bilgisi için arandiginda."
 
 def ob(**k):
     return '---\n'+json.dumps(k,ensure_ascii=False)+'\n---\n'
