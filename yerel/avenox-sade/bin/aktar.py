@@ -297,7 +297,8 @@ def uygula(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,kok:Path=Pat
                         uyarilar.append('- bozuk ön bilgi, yeni blok eklendi: '+n.goreli);return _taze(metin,al)
                 yield 'vault/arsiv/claude/%s/%s'%(klasor,n.yol.name),arsiv_metni,n.goreli
         # 1. geçiş: bütün yollar ve son baytlar bellekte hazırlanır; hata olursa hiçbir şey yazılmaz
-        hazir=[];gorulen:set[str]=set()
+        hazir=[];gorulen:set[str]=set();zamanlar:list[tuple[Path,float]]=[]
+        kaynak_mtime={n.goreli:n.mtime for n in kaynaklar}
         for goreli_hedef,uret,kaynak in isler():
             yol=_hedef_yol(hedef_kok,goreli_hedef)
             if yol.exists() or yol.is_symlink() or str(yol) in gorulen:raise FileExistsError(str(yol))
@@ -305,6 +306,7 @@ def uygula(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,kok:Path=Pat
             veri=uret()
             veri=veri if isinstance(veri,bytes) else veri.encode('utf-8')
             hazir.append((goreli_hedef,yol,veri,hashlib.sha256(veri).hexdigest(),kaynak))
+            if goreli_hedef.startswith(('vault/notes/claude/','vault/arsiv/claude/')):zamanlar.append((yol,kaynak_mtime[kaynak]))
         # 2. geçiş: yalnız yazar (önce manifest satırı, fsync, sonra dosya)
         durum.mkdir(mode=0o700,exist_ok=True)
         mfd=os.open(manifest_yolu,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_APPEND,0o600)
@@ -316,6 +318,7 @@ def uygula(k:Kaynaklar,hedef_kok:Path,rapor_dizini:Path,parti:str,*,kok:Path=Pat
                 _yaz(yol,veri)
         n0=len(uyarilar)
         temiz=_sync(hedef_kok,uyarilar) and len(uyarilar)==n0
+        for yol,mt in zamanlar:os.utime(yol,(mt,mt))  # sync sonrası: kaynak zamanı korunur (fihrist sırası)
         if sonuc is not None:sonuc['sync_temiz']=temiz
         _uyari_yaz(rapor_yolu,uyarilar)
     return manifest_yolu

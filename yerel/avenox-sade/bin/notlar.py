@@ -25,6 +25,7 @@ class Not:
     bitis:str|None
     govde:str
     on_bilgi:dict
+    mtime:float=0.0
 
 def _metin(v):
     return None if v is None else str(v)
@@ -49,7 +50,7 @@ def oku(vault:Path,yol:Path)->Not:
         baslik=m[1] if m else gercek.stem
     return Not(rel.as_posix(),kok/rel,baslik.strip(),_metin(ob.get('kapsam')) or 'genel',_metin(ob.get('proje')) or None,
                _metin(ob.get('yukle')) or 'arandiginda',_metin(ob.get('ozet')),_metin(ob.get('durum')) or 'etkin',
-               _metin(ob.get('preference_until')),govde,ob)
+               _metin(ob.get('preference_until')),govde,ob,st.st_mtime)
 
 def arsivde(n:Not)->bool:
     return n.durum=='arsiv' or _status_word(n.on_bilgi) in RETIRED_STATUSES

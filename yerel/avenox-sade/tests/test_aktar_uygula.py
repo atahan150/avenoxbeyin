@@ -75,6 +75,13 @@ class Yazim(Uyg):
         self.assertEqual(a.kapsam,'proje');self.assertEqual(a.proje,self.proje_yolu)
         self.assertEqual(a.on_bilgi['status'],'arsiv');self.assertEqual(a.on_bilgi['kaynak'],['%s/a.md'%PROJE])
         self.assertEqual(a.on_bilgi['aktarim'],'t1')
+    def test_uygula_kaynak_mtime_korur(self):
+        self.hazir()
+        kaynak=self.claude/PROJE/'memory'/'a.md'
+        os.utime(kaynak,(1700000000,1700000000))
+        self.uygula()
+        for ust in ('notes','arsiv'):
+            self.assertEqual((self.vault()/ust/'claude'/PROJE/'a.md').stat().st_mtime,1700000000)
     def test_arsiv_genel_proje_cozulemediyse(self):
         self.claude_not('-yok-yer','a.md','x\n')
         self.kuru()

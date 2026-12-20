@@ -1,4 +1,4 @@
-import sys, io, json, shutil, tempfile, unittest
+import os, sys, io, json, shutil, tempfile, unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -138,6 +138,36 @@ class Fihrist(Taban):
         t=self.indeks(limit=400)
         self.assertTrue(t.endswith('… Fihrist kısaltıldı. Eksik konu için `hafiza ara <konu>`.'))
         self.assertNotIn('MEMORY.md',t)
+    def zaman(self,ad,t):
+        os.utime(self.v/'notes'/ad,(t,t))
+    def test_her_zaman_yeniden_eskiye(self):
+        for ad,t in (('a.md',1000),('b.md',3000),('c.md',2000)):
+            self.yaz(ad,ob(yukle='her-zaman',title=ad,ozet='o '+ad)+'g');self.zaman(ad,t)
+        t=self.indeks()
+        self.assertLess(t.index('o b.md'),t.index('o c.md'))
+        self.assertLess(t.index('o c.md'),t.index('o a.md'))
+    def test_ozetler_kisalir_basliklar_kalir(self):
+        for i in range(40):
+            self.yaz(f'n{i:02d}.md',ob(yukle='her-zaman',title=f'Baslik{i:02d}',ozet=' '.join(['kelime']*17))+'g')
+        tam=self.indeks(limit=10**6)
+        self.assertGreater(fihrist.units(tam),5000)
+        t=self.indeks(limit=5000)
+        self.assertLessEqual(fihrist.units(t),5000)
+        self.assertNotIn('Fihrist kısaltıldı',t)
+        self.assertIn('…',t)
+        for i in range(40):self.assertIn(f'Baslik{i:02d}',t)
+    def test_cok_notta_en_eski_duser(self):
+        for i in range(60):
+            ad=f'n{i:02d}.md'
+            self.yaz(ad,ob(yukle='her-zaman',title=f'Baslik{i:02d}',ozet=' '.join(['kelime']*17))+'g');self.zaman(ad,1000+i)
+        t=self.indeks(limit=2500)
+        self.assertLessEqual(fihrist.units(t),2500)
+        self.assertTrue(t.endswith('… Fihrist kısaltıldı. Eksik konu için `hafiza ara <konu>`.'))
+        self.assertIn('Baslik59',t)
+        self.assertNotIn('Baslik00',t)
+    def test_kisalt_kelime_siniri(self):
+        self.assertEqual(fihrist._kisalt('aaa bbb ccc ddd',9),'aaa bbb…')
+        self.assertEqual(fihrist._kisalt('kisa',9),'kisa')
     def test_bos_kasa(self):
         self.assertEqual(self.indeks(),'')
 
