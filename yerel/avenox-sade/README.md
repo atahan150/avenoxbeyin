@@ -20,7 +20,7 @@ kurulu kopyaları bu deponun aynı yollarıyla birebirdir.
 | `bin/araclar.py` | Araç tablosu (ad, alanlar, izinler); araç bilgisinin tek yeri |
 | `bin/notlar.py` | Not okuma/yazma ve arşiv sayılma kuralı |
 | `bin/ara.py` | Kapsamla yeniden sıralanan not araması (`ara`, `arsiv_ara`) |
-| `bin/aktar.py`, `bin/aktar_envanter.py`, `bin/aktar_model.py` | Eski hafızayı bekçi deposuna aktarma (kuru koşu, uygula, geri alma) |
+| `bin/aktar.py`, `bin/aktar_envanter.py` | Eski hafızayı bekçi deposuna aktarma (kuru koşu, uygula, geri alma) |
 | `bin/kes.py` | Yazma dondurması (`dondur`, `coz`) ve kesme (`kes`) / tek adımda geri dönüş (`geri <yedek>`) |
 | `bin/olc.py` | Taşıma sonrası ölçümler |
 | `bin/ayar.py` | İstemci ayarlarını ve ortak talimat bölümünü kurar / geri alır |

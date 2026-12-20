@@ -2,15 +2,12 @@
 import hashlib,os,re,sys
 from urllib.parse import unquote
 from dataclasses import dataclass,field
-from datetime import datetime
 from pathlib import Path
 import istemci,notlar
 _MOTOR=str(istemci.D/'template/.claude/scripts')
 if _MOTOR not in sys.path:sys.path.insert(0,_MOTOR)
 from beyin_v3 import sensitive_excluded,normalize_privacy_metadata
 from beyin_v3_sync import parse
-
-ESIK=datetime.fromisoformat('2026-12-12T12:00:00+03:00')
 
 @dataclass(frozen=True)
 class Kaynaklar:
@@ -31,7 +28,7 @@ class Kaynak:
     proje:str|None=None
     sir:int=0
     eleme:list=field(default_factory=list)
-    fihristte:bool=False
+    fihrist:tuple[str,str]|None=None
 
 def _kodla(yol)->str:
     return re.sub(r'[^A-Za-z0-9-]','-',str(yol))
@@ -64,16 +61,21 @@ def eleme_kosullari(k:Kaynak)->list[str]:
     if any(sensitive_excluded(p) for p in parcalar):cikti.append('hassas-klasor')
     return cikti
 
-def _fihrist_baglantilari(metin:str)->set[str]:
-    ad=set()
-    for m in re.finditer(r'\]\(\s*<?([^)>\s]+)',metin):
-        h=m[1].split('#')[0]
+_SATIR_BAGLANTI=re.compile(r'\[([^\]]*)\]\(\s*<?([^)>\s]+)[^)]*\)(.*)')
+
+def fihrist_satirlari(metin:str)->dict[str,tuple[str,str]]:
+    """MEMORY.md satırları: dosya adı -> (bağlantı metni, bağlantıdan sonraki açıklama). Aynı dosyada ilk satır geçerlidir."""
+    sonuc={}
+    for satir in metin.splitlines():
+        m=_SATIR_BAGLANTI.search(satir)
+        if not m:continue
+        h=m[2].split('#')[0]
         if h.startswith('./'):h=h[2:]
-        ad.add(h)
-        ad.add(unquote(h))
-    for m in re.finditer(r'\[\[([^\]|#]+)',metin):
-        a=m[1].strip();ad.add(a);ad.add(a+'.md')
-    return ad
+        h=unquote(h)
+        baslik=' '.join(m[1].split())
+        aciklama=' '.join(m[3].lstrip(' \t—-:').split())
+        if h and h not in sonuc:sonuc[h]=(baslik,aciklama)
+    return sonuc
 
 def _oku(yol:Path,tur:str,goreli:str,durum_kok:Path)->Kaynak:
     bayt=yol.read_bytes()
@@ -94,7 +96,7 @@ def _oku(yol:Path,tur:str,goreli:str,durum_kok:Path)->Kaynak:
 
 def envanter(k:Kaynaklar,durum_kok:Path,kok:Path=Path('/'))->tuple[list[Kaynak],list[Path]]:
     sonuc,atlanan=[],[]
-    fihrist_ad:dict[str,set[str]]={}
+    fihrist_ad:dict[str,dict[str,tuple[str,str]]]={}
     cozum:dict[str,str|None]={}
     claude=Path(k.claude_kok)
     if claude.is_dir():
@@ -113,10 +115,10 @@ def envanter(k:Kaynaklar,durum_kok:Path,kok:Path=Path('/'))->tuple[list[Kaynak],
                 if d.name not in cozum:
                     y=klasor_yolu(d.name,kok);cozum[d.name]=str(y) if y else None
                 n.proje=cozum[d.name]
-                if tur=='memory-fihrist':fihrist_ad[d.name]=_fihrist_baglantilari(n.govde)
+                if tur=='memory-fihrist':fihrist_ad[d.name]=fihrist_satirlari(n.govde)
                 sonuc.append(n)
         for n in sonuc:
-            if n.tur=='claude':n.fihristte=n.yol.name in fihrist_ad.get(n.klasor,())
+            if n.tur=='claude':n.fihrist=fihrist_ad.get(n.klasor,{}).get(n.yol.name)
     kasa=Path(k.kasa)
     for alt,tur in (('wiki','wiki'),('.raw','raw')):
         taban=kasa/alt
@@ -177,28 +179,6 @@ def kasa_kapsami(sayfa:Kaynak,atiflar:dict,kok:Path=Path('/'))->tuple[str,str|No
         y=klasor_yolu(next(iter(klasorler)),kok)
         if y:return 'proje',str(y)
     return 'genel',None
-
-def kovalar(kaynaklar,esik:datetime,atiflar:dict)->dict[str,list[Kaynak]]:
-    k={'a':[],'b':[],'c':[]}
-    t=esik.timestamp()
-    for n in kaynaklar:
-        if n.tur!='claude':continue
-        if n.mtime>t:k['a'].append(n)
-        elif n.goreli not in atiflar:k['b'].append(n)
-        else:k['c'].append(n)
-    return k
-
-def en_yakin(dizinli_kok:Path,k:Kaynak,n:int=3)->list[str]:
-    ob=k.on_bilgi or {}
-    baslik=str(ob.get('title') or ob.get('name') or Path(k.goreli).stem)
-    sorgu=' '.join((baslik+' '+str(ob.get('description') or '')).split())[:500]
-    if not sorgu:return []
-    out=istemci.engine(Path(dizinli_kok),['context','--list','--strip-fillers','--limit',str(n),'--',sorgu],timeout=120)
-    yollar=[]
-    for r in out.get('records',[]):
-        s=r.get('source')
-        if isinstance(s,str) and s.startswith('wiki/') and s not in yollar:yollar.append(s)
-    return yollar[:n]
 
 def sha_envanteri(kaynaklar)->dict[str,str]:
     return {n.goreli:n.sha256 for n in kaynaklar}

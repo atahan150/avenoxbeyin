@@ -55,21 +55,15 @@ class Envanter(Taban):
     def test_memory_md_ad_haritasinda_yok(self):
         self.claude_not('-p','MEMORY.md','x');self.claude_not('-p','a.md','x')
         self.assertEqual(ae._ad_haritasi(self.claude),{'a.md':'-p/a.md'})
-    def test_kovalar(self):
-        esik=datetime(2026,12,12,12,tzinfo=timezone.utc).astimezone()
-        yeni=self.claude_not('-p','yeni.md','x');os.utime(yeni,(esik.timestamp()+100,esik.timestamp()+100))
-        for ad in ('atifsiz.md','atifli.md','MEMORY.md'):
-            f=self.claude_not('-p',ad,'x');os.utime(f,(esik.timestamp()-100,)*2)
-        kaynaklar,_=self.env()
-        self.assertEqual(next(n for n in kaynaklar if n.goreli=='-p/MEMORY.md').tur,'memory-fihrist')
-        kv=ae.kovalar(kaynaklar,esik,{'-p/atifli.md':{'wiki/x.md'}})
-        ad=lambda l:[n.goreli for n in l]
-        self.assertEqual((ad(kv['a']),ad(kv['b']),ad(kv['c'])),(['-p/yeni.md'],['-p/atifsiz.md'],['-p/atifli.md']))
-    def test_fihristte(self):
-        self.claude_not('-p','var.md','x');self.claude_not('-p','yok.md','x')
-        self.claude_not('-p','MEMORY.md','- [Var](var.md) - kanca\n')
-        self.assertTrue(self.bul('-p/var.md').fihristte)
-        self.assertFalse(self.bul('-p/yok.md').fihristte)
+    def test_fihrist_bilgisi(self):
+        self.claude_not('-p','var.md','x');self.claude_not('-p','yok.md','x');self.claude_not('-p','iki.md','x');self.claude_not('-p','url.md','x')
+        self.claude_not('-p','MEMORY.md','- [Var Başlık](var.md) — açıklama  bir\n- [İki](./iki.md) - ikinci: \n- [Url](url%2Emd#bolum) :  üçüncü\n- [Yinelenen](var.md) — ikinci satır yok sayılır\n')
+        self.assertEqual(self.bul('-p/var.md').fihrist,('Var Başlık','açıklama bir'))
+        self.assertEqual(self.bul('-p/iki.md').fihrist,('İki','ikinci:'))
+        self.assertEqual(self.bul('-p/url.md').fihrist,('Url','üçüncü'))
+        self.assertIsNone(self.bul('-p/yok.md').fihrist)
+    def test_fihrist_satirlari(self):
+        self.assertEqual(ae.fihrist_satirlari('metin\n- [A](a.md)\n- [B](b.md) — c\n'),{'a.md':('A',''),'b.md':('B','c')})
     def test_symlink_atlanir(self):
         h=self.claude_not('-p','hedef.md','x')
         (self.claude/'-p/memory/baglanti.md').symlink_to(h)
@@ -137,16 +131,6 @@ class Atif(Taban):
     def test_url_kodlu_tam_yol(self):
         self.yaz(self.kasa/'wiki/a.md','[x](/home/u/.claude/projects/-p/memory/bir%20not.md)\n')
         self.assertEqual(ae.kasa_atiflari(self.kasa),{'-p/bir not.md':{'wiki/a.md'}})
-
-class Yakin(Taban):
-    def test_en_yakin(self):
-        dk=self.root/'dizinli'
-        for ad,baslik,metin in (('a','Arı yetiştirme','kovan bal arısı oğul ana arı'),('b','Domates bahçesi','sulama fide toprak gübre'),('c','Gitar akordu','telli çalgı perde akort')):
-            self.yaz(dk/'vault/wiki/concepts'/(ad+'.md'),'---\ntitle: %s\n---\n%s\n'%(baslik,metin))
-        n=ae.Kaynak('claude',self.root/'n.md','-p/n.md','',0.0,False,on_bilgi=dict(name='kovan notu',description='bal arısı kovanı ve oğul'))
-        r=ae.en_yakin(dk,n)
-        self.assertIn('wiki/concepts/a.md',r[:3])
-        self.assertLessEqual(len(r),3)
 
 class Zaman(Taban):
     def test_engine_timeout(self):

@@ -3,13 +3,10 @@ from pathlib import Path
 from unittest import mock
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'bin'))
 import aktar, istemci, notlar, ara
-from tests.test_aktar_kuru import Taban, Sahte, her_zaman, SAHTE_ANAHTAR
+from tests.test_aktar_kuru import Taban, SAHTE_ANAHTAR, YOK, PROJE as _P
 
 PROJE='-home-u-proj'
 PDF=b'%PDF-1.4\xff\xfe\x00\x01binary\x80\x81'
-
-def ekle(baslik,yukle='arandiginda',ozet=None,kapsam='genel',hedef=None,metin=None,karar='ekle'):
-    return {'karar':karar,'yukle':yukle,'kapsam':kapsam,'baslik':baslik,'ozet':ozet,'hedef':hedef,'ekle_metni':metin,'gerekce':'g'}
 
 def agac(kok):
     kok=Path(kok);s={}
@@ -36,10 +33,6 @@ class Uyg(Taban):
         self.yaz(self.kasa/'.raw/sources/n.txt','ham metin\n')
         (self.kasa/'.raw/x.pdf').parent.mkdir(parents=True,exist_ok=True)
         (self.kasa/'.raw/x.pdf').write_bytes(PDF)
-    def modelle(self,**kw):
-        def f(g):
-            return {'a.md':her_zaman('Ayar A','a özeti'),'b.md':ekle('Ayar B')}.get(g['id'].split('/')[1],{'karar':'arsiv'})
-        return Sahte(notlar=kw.get('notlar',f),kasa=kw.get('kasa'))
     def isaretle(self,rapor,*anahtarlar,ozet=None):
         m=Path(rapor).read_text(encoding='utf-8')
         for a in anahtarlar:
@@ -49,9 +42,9 @@ class Uyg(Taban):
             for a,o in ozet.items():
                 m=re.sub(r'^(- \[x\] '+re.escape(a)+r' · ).*$',lambda x:x[1]+o,m,flags=re.M)
         Path(rapor).write_text(m,encoding='utf-8')
-    def hazir(self,sahte=None,*isaret,parti='t1',**kw):
+    def hazir(self,*isaret,parti='t1',**kw):
         self.kaynak()
-        r=self.kuru(sahte or self.modelle(),parti=parti)
+        r=self.kuru(parti=parti)
         if isaret:self.isaretle(r,*isaret,**kw)
         return r
     def vault(self):return self.hedef/'vault'
@@ -62,7 +55,7 @@ class Uyg(Taban):
 
 class Yazim(Uyg):
     def test_uygula_yazar_ve_manifest(self):
-        self.hazir(None,'%s/a.md'%PROJE)
+        self.hazir()
         m=self.uygula()
         self.assertEqual(m,self.hedef/'state/aktarim-t1.jsonl')
         dosyalar=sorted(p.relative_to(self.hedef).as_posix() for p in self.vault().rglob('*') if p.is_file())
@@ -71,11 +64,11 @@ class Yazim(Uyg):
             self.assertEqual(hashlib.sha256((self.hedef/x['yol']).read_bytes()).hexdigest(),x['sha256'])
             self.assertTrue(x['kaynak'])
         for yol in ('vault/wiki/concepts/v.md','vault/wiki/concepts/y.md','vault/.raw/sources/n.txt','vault/.raw/x.pdf',
-                    'vault/arsiv/claude/%s/a.md'%PROJE,'vault/arsiv/claude/%s/MEMORY.md'%PROJE,'vault/notes/Ayar A.md'):
+                    'vault/arsiv/claude/%s/a.md'%PROJE,'vault/arsiv/claude/%s/MEMORY.md'%PROJE,'vault/notes/claude/%s/a.md'%PROJE,'vault/notes/claude/%s/b.md'%PROJE):
             self.assertTrue((self.hedef/yol).is_file(),yol)
         self.assertFalse((self.vault()/'.beyin-workspaces.json').exists())
-        self.assertEqual((self.vault()/'notes/Ayar A.md').stat().st_mode&0o777,0o600)
-        self.assertEqual((self.vault()/'notes').stat().st_mode&0o777,0o700)
+        self.assertEqual((self.vault()/('notes/claude/%s/a.md'%PROJE)).stat().st_mode&0o777,0o600)
+        self.assertEqual((self.vault()/'notes/claude').stat().st_mode&0o777,0o700)
         self.assertNotIn('arsiv/claude/%s/a.md'%PROJE,[n.kimlik for n in notlar.tara(self.vault())])
         arsiv={n.kimlik:n for n in notlar.tara(self.vault(),arsiv=True)}
         a=arsiv['arsiv/claude/%s/a.md'%PROJE]
@@ -84,20 +77,20 @@ class Yazim(Uyg):
         self.assertEqual(a.on_bilgi['aktarim'],'t1')
     def test_arsiv_genel_proje_cozulemediyse(self):
         self.claude_not('-yok-yer','a.md','x\n')
-        self.kuru(Sahte())
+        self.kuru()
         self.uygula()
         a=self.oku('arsiv/claude/-yok-yer/a.md')
         self.assertEqual(a.kapsam,'genel');self.assertIsNone(a.proje)
     def test_ayni_dosya_adi_iki_klasor(self):
         self.claude_not('-k1','MEMORY.md','- [x](x.md)\n');self.claude_not('-k2','MEMORY.md','- [y](y.md)\n')
-        self.kuru(Sahte());self.uygula()
+        self.kuru();self.uygula()
         self.assertTrue((self.vault()/'arsiv/claude/-k1/MEMORY.md').is_file())
         self.assertTrue((self.vault()/'arsiv/claude/-k2/MEMORY.md').is_file())
     def test_hassas_klasor_sha8(self):
         ad='-home-u-password-vault'
         (self.root/'fs/home/u/password-vault').mkdir(parents=True)
         self.claude_not(ad,'a.md','x\n')
-        r=self.kuru(Sahte());self.uygula()
+        r=self.kuru();self.uygula()
         sha8=hashlib.sha256(ad.encode()).hexdigest()[:8]
         self.assertTrue((self.vault()/('arsiv/claude/%s/a.md'%sha8)).is_file())
         self.assertFalse((self.vault()/'arsiv/claude'/ad).exists())
@@ -113,23 +106,15 @@ class Yazim(Uyg):
         self.uygula()
         self.assertEqual((self.vault()/'.raw/x.pdf').read_bytes(),PDF)
         self.assertEqual((self.vault()/'.raw/sources/n.txt').read_text(),'ham metin\n')
-    def test_sir_maskelenir_onayla(self):
+    def test_sir_benzeri_ifade_oldugu_gibi_aktarilir(self):
         self.kaynak()
         self.yaz(self.kasa/'.raw/sources/s.txt','anahtar '+SAHTE_ANAHTAR+' son\n')
+        self.yaz(self.kasa/'wiki/concepts/s.md','---\ntitle: S\n---\nanahtar '+SAHTE_ANAHTAR+' wiki\n')
         self.claude_not(PROJE,'s.md','---\nname: s\n---\nanahtar '+SAHTE_ANAHTAR+' kalmali\n')
-        r=self.kuru(self.modelle())
-        self.isaretle(r,'.raw/sources/s.txt','%s/s.md'%PROJE)
+        self.kuru()
         self.uygula()
-        for p in self.vault().rglob('*'):
-            if p.is_file():self.assertNotIn(SAHTE_ANAHTAR.encode(),p.read_bytes(),str(p))
-        self.assertTrue((self.vault()/'arsiv/claude'/PROJE/'s.md').is_file())
-    def test_onaysiz_sir_durur(self):
-        self.kaynak()
-        self.claude_not(PROJE,'s.md','---\nname: s\n---\nanahtar '+SAHTE_ANAHTAR+' x\n')
-        self.kuru(self.modelle())
-        with self.assertRaises(aktar.OnayEksikHatasi):self.uygula()
-        self.assertEqual(agac(self.vault()),{})
-        self.assertFalse((self.hedef/'state/aktarim-t1.jsonl').exists())
+        for g in ('.raw/sources/s.txt','wiki/concepts/s.md','notes/claude/%s/s.md'%PROJE,'arsiv/claude/%s/s.md'%PROJE):
+            self.assertIn(SAHTE_ANAHTAR,(self.vault()/g).read_text(encoding='utf-8'),g)
     def test_kaynak_degisirse_durur(self):
         self.hazir()
         with (self.claude/PROJE/'memory/b.md').open('ab') as f:f.write(b'ek')
@@ -151,14 +136,14 @@ class Yazim(Uyg):
 class Saglamlik(Uyg):
     def test_govde_tire_ile_baslayan_not(self):
         self.claude_not(PROJE,'b.md','---\nname: Ayar B\n---\n---\nsatır\n')
-        self.kuru(self.modelle(notlar=lambda g:ekle('Ayar B') if g['id'].endswith('b.md') else {'karar':'arsiv'}))
+        self.kuru()
         self.uygula()
-        b=self.oku('notes/Ayar B.md')
+        b=self.oku('notes/claude/%s/b.md'%PROJE)
         self.assertEqual(b.baslik,'Ayar B');self.assertIn('satır',b.govde)
     def test_bozuk_on_bilgi_arsivlenir(self):
         self.claude_not(PROJE,'k.md','---\nname: k\nkapanmiyor\n')
         self.yaz(self.kasa/'wiki/concepts/bz.md','---\ntitle: Bz\nkapanmiyor\n')
-        r=self.kuru(Sahte());self.uygula()
+        r=self.kuru();self.uygula()
         a=self.oku('arsiv/claude/%s/k.md'%PROJE)
         self.assertEqual((a.durum,a.on_bilgi['status']),('arsiv','arsiv'))
         self.assertTrue(notlar.arsivde(a))
@@ -177,42 +162,23 @@ class Saglamlik(Uyg):
         self.assertFalse((self.hedef/'state/aktarim-t1.jsonl').exists())
 
 class Notlar(Uyg):
-    def test_onaysiz_her_zaman_arandiginda(self):
-        def f(g):return {'a.md':her_zaman('Ayar A','a özeti'),'b.md':her_zaman('Ayar B','b özeti')}.get(g['id'].split('/')[1],{'karar':'arsiv'})
-        self.hazir(self.modelle(notlar=f),'%s/a.md'%PROJE,ozet={'%s/a.md'%PROJE:'düzeltilmiş özet'})
-        self.uygula()
-        a=self.oku('notes/Ayar A.md');b=self.oku('notes/Ayar B.md')
-        self.assertEqual((a.yukle,a.ozet,a.durum),('her-zaman','düzeltilmiş özet','etkin'))
-        self.assertEqual((b.yukle,b.ozet),('arandiginda',None))
+    def test_claude_notlari_kendi_klasorunde(self):
+        self.hazir();self.uygula()
+        a=self.oku('notes/claude/%s/a.md'%PROJE);b=self.oku('notes/claude/%s/b.md'%PROJE)
+        self.assertEqual((a.baslik,a.yukle,a.kapsam,a.proje,a.durum),('A','her-zaman','proje',self.proje_yolu,'etkin'))
+        self.assertEqual(a.ozet,'kanca')
+        self.assertEqual((b.baslik,b.ozet),('Ayar B','d'))
         self.assertEqual(a.on_bilgi['kaynak'],['%s/a.md'%PROJE]);self.assertEqual(a.on_bilgi['aktarim'],'t1')
-        self.assertIn('Gövde A',a.govde)
-    def test_c_ve_kural_yalniz_onayli(self):
-        self.kaynak()
-        self.claude_not(PROJE,'c1.md','---\nname: C1\ntype: feedback\n---\nc bir\n')
-        self.claude_not(PROJE,'c2.md','---\nname: C2\ntype: feedback\n---\nc iki\n')
-        self.yaz(self.kasa/'wiki/concepts/at.md','---\ntitle: At\n---\n~/.claude/projects/%s/memory/c1.md ve ~/.claude/projects/%s/memory/c2.md\n'%(PROJE,PROJE))
-        def f(g):
-            ad=g['id'].split('/')[1]
-            return her_zaman('Not '+ad[:-3],'özet '+ad) if ad in ('c1.md','c2.md') else {'karar':'arsiv'}
-        def kasa(g):
-            if g['id']!='wiki/concepts/y.md':return {'kurallar':[]}
-            return {'kurallar':[{'baslik':'Kural Bir','kural_metni':'Bir yap.','ozet':'özet bir','kapsam':'genel'},{'baslik':'Kural Iki','kural_metni':'Iki yap.','ozet':'özet iki','kapsam':'genel'}]}
-        r=self.kuru(Sahte(notlar=f,kasa=kasa))
-        self.isaretle(r,'%s/c1.md'%PROJE,'wiki/concepts/y.md#0')
-        self.uygula()
-        self.assertEqual(self.oku('notes/Not c1.md').yukle,'her-zaman')
-        self.assertFalse((self.vault()/'notes/Not c2.md').exists())
-        k=self.oku('notes/Kural Bir.md')
-        self.assertEqual((k.yukle,k.ozet,k.durum),('her-zaman','özet bir','etkin'))
-        self.assertIn('Bir yap.',k.govde);self.assertEqual(k.on_bilgi['kaynak'],['wiki/concepts/y.md'])
-        self.assertFalse((self.vault()/'notes/Kural Iki.md').exists())
-    def test_baslik_cakismasi(self):
-        def f(g):return ekle('Aynı') if g['id'].split('/')[1] in ('a.md','b.md') else {'karar':'arsiv'}
-        self.hazir(self.modelle(notlar=f))
-        self.uygula()
-        self.assertTrue((self.vault()/'notes/Aynı.md').is_file());self.assertTrue((self.vault()/'notes/Aynı (2).md').is_file())
+        self.assertIn('Gövde A',a.govde);self.assertNotIn('name:',a.govde)
+        self.assertFalse((self.vault()/('notes/claude/%s/MEMORY.md'%PROJE)).exists())
+    def test_ayni_baslikli_notlar_cakismaz(self):
+        self.claude_not(PROJE,'x1.md','---\nname: Aynı\n---\nbir\n');self.claude_not(PROJE,'x2.md','---\nname: Aynı\n---\niki\n')
+        self.kuru();self.uygula()
+        for ad,g in (('x1.md','bir'),('x2.md','iki')):
+            self.assertIn(g,self.oku('notes/claude/%s/%s'%(PROJE,ad)).govde)
 
 class Sayfalar(Uyg):
+    uyarilar=Yazim.uyarilar
     def emekli(self):
         self.yaz(self.kasa/'wiki/concepts/e.md','---\ntitle: E\nstatus: superseded\n---\neski gövde\n')
     def test_emekli_sayfa_onayi(self):
@@ -224,32 +190,12 @@ class Sayfalar(Uyg):
         self.assertTrue(notlar.arsivde(e))
     def test_emekli_sayfa_onayli(self):
         self.emekli()
-        self.kaynak();r=self.kuru(self.modelle());self.isaretle(r,'wiki/concepts/e.md')
+        self.kaynak();r=self.kuru();self.isaretle(r,'wiki/concepts/e.md')
         self.uygula()
         e=self.oku('wiki/concepts/e.md')
         self.assertEqual(e.durum,'etkin');self.assertNotIn('status',e.on_bilgi);self.assertEqual(e.on_bilgi['onceki_status'],'superseded')
         self.assertFalse(notlar.arsivde(e))
         self.assertIn('wiki/concepts/e.md',[x['kimlik'] for x in ara.ara(self.hedef,'eski gövde',self.root)])
-    def test_sayfaya_kat_arsivlenen_hedef(self):
-        self.emekli()
-        self.claude_not(PROJE,'k.md','x\n')
-        f=lambda g:ekle('Kat','arandiginda',None,'genel','wiki/concepts/y.md','Eklenecek cümle.','sayfaya-kat')
-        self.kaynak();r=self.kuru(Sahte(notlar=f))
-        yol=self.hedef/'state/aktarim-t1-plan.json'
-        plan=json.loads(yol.read_text(encoding='utf-8'))
-        for o in plan['ogeler'].values():
-            if o.get('karar')=='sayfaya-kat':o['hedef']='wiki/concepts/e.md'
-        yol.write_text(json.dumps(plan),encoding='utf-8')
-        self.uygula()
-        self.assertNotIn('## Aktarımda eklenenler',(self.vault()/'wiki/concepts/e.md').read_text(encoding='utf-8'))
-        self.assertTrue(any('wiki/concepts/e.md' in s for s in self.uyarilar(r)))
-    uyarilar=Yazim.uyarilar
-    def test_sayfaya_kat_ekler(self):
-        f=lambda g:ekle('Kat','arandiginda',None,'genel','wiki/concepts/y.md','Eklenecek cümle.','sayfaya-kat')
-        self.kaynak();self.kuru(Sahte(notlar=f));self.uygula()
-        m=(self.vault()/'wiki/concepts/y.md').read_text(encoding='utf-8')
-        self.assertIn('## Aktarımda eklenenler',m);self.assertIn('Eklenecek cümle.',m);self.assertIn('%s/a.md'%PROJE,m)
-        self.assertEqual(m.count('## Aktarımda eklenenler'),1)
     def test_json_ve_yaml_on_bilgi_korunur(self):
         self.hazir();self.uygula()
         self.assertTrue((self.vault()/'wiki/concepts/v.md').read_text(encoding='utf-8').startswith('---\n{'))
@@ -266,7 +212,7 @@ class YamlZor(Uyg):
         for ad,m in YAML_ZOR.items():
             self.claude_not(PROJE,ad,m)
             self.yaz(self.kasa/('wiki/concepts/w-'+ad),m.replace('name:','title:'))
-        r=self.kuru(Sahte());self.uygula()
+        r=self.kuru();self.uygula()
         out=istemci.engine(self.hedef,['sync'],timeout=600)
         self.assertEqual(out['conflicts'],[]);self.assertFalse(out.get('warnings'))
         self.assertEqual(out.get('status'),'succeeded')
@@ -292,24 +238,49 @@ class YamlZor(Uyg):
         with mock.patch.object(aktar.istemci,'engine',return_value={'conflicts':[],'status':'degraded','warnings':['w']}):
             with self.assertRaises(aktar.SyncHatasi):aktar.geri(self.hedef,'t1')
 
-class Onay(Uyg):
-    def _otuz_bes(self):
-        for i in range(35):self.claude_not(PROJE,'n%02d.md'%i,'---\nname: N%02d\ntype: feedback\n---\ngovde %02d\n'%(i,i))
-        return Sahte(notlar=lambda g:her_zaman('B'+g['id'],'özet '+g['id']))
-    def test_sigmayan_satir_isaretlenirse_her_zaman_olur(self):
-        r=self.kuru(self._otuz_bes())
-        sigmadi=self.plan()['her_zaman_sigmadi'][0]
-        self.isaretle(r,sigmadi)
+class ClaudeNotlari(Uyg):
+    def setUp(self):
+        super().setUp()
+        self.klasorler()
+    def test_uygula_sonrasi(self):
+        self.kuru();self.uygula()
+        o=lambda k,ad:self.oku('notes/claude/%s/%s'%(k,ad))
+        for ad in 'abcdes':
+            n=o(PROJE,ad+'.md')
+            self.assertEqual((n.yukle,n.kapsam,n.proje,n.durum),('her-zaman','proje',self.proje_yolu,'etkin'),ad)
+            self.assertLessEqual(len(n.ozet),120)
+        y=o(YOK,'y.md')
+        self.assertEqual((y.yukle,y.kapsam,y.proje),('arandiginda','genel',None))
+        self.assertEqual(o(PROJE,'a.md').baslik,'Fihrist Başlığı A');self.assertEqual(o(PROJE,'a.md').ozet,'fihristten özet A')
+        self.assertEqual((y.baslik,y.ozet),('Yetim Başlık','***yetim özet***'))
+        self.assertIn(SAHTE_ANAHTAR,o(PROJE,'s.md').govde)
+        self.assertIn('Gövde A',o(PROJE,'a.md').govde)
+        for k,ad in ((PROJE,'a.md'),(PROJE,'MEMORY.md'),(YOK,'y.md'),(YOK,'MEMORY.md'),(PROJE,'s.md')):
+            self.assertTrue(notlar.arsivde(self.oku('arsiv/claude/%s/%s'%(k,ad))),ad)
+        self.assertIn(SAHTE_ANAHTAR,(self.vault()/('arsiv/claude/%s/s.md'%PROJE)).read_text(encoding='utf-8'))
+        self.assertFalse((self.vault()/('notes/claude/%s/MEMORY.md'%PROJE)).exists())
+    def test_motor_sync_ve_context(self):
+        self.kuru();self.uygula()
+        out=istemci.engine(self.hedef,['sync'],timeout=600)
+        self.assertEqual(out['conflicts'],[]);self.assertEqual(out.get('status'),'succeeded')
+        kayit={r['source'] for q in ('yetim gövdesi','Gövde A') for r in istemci.engine(self.hedef,['context','--list','--limit','32','--',q])['records']}
+        self.assertIn('notes/claude/%s/y.md'%YOK,kayit);self.assertIn('notes/claude/%s/a.md'%PROJE,kayit)
+    def test_fihrist_yalniz_proje_dizininde(self):
+        import fihrist
+        self.kuru();self.uygula()
+        simdi=Path(self.proje_yolu)
+        m=fihrist.index(simdi,self.hedef)
+        self.assertIn('- Fihrist Başlığı A — fihristten özet A',m)
+        self.assertIn('- Ayar B — yaml açıklaması B',m)
+        self.assertNotIn('Yetim',m)
+        (self.root/'fs/baska').mkdir()
+        self.assertNotIn('Fihrist Başlığı A',fihrist.index(self.root/'fs/baska',self.hedef))
+    def test_rapor_onay_bolumleri_yok_emekli_calisir(self):
+        self.yaz(self.kasa/'wiki/concepts/e.md','---\ntitle: E\nstatus: superseded\n---\neski\n')
+        r=self.kuru()
+        self.isaretle(r,'wiki/concepts/e.md')
         self.uygula()
-        n=self.oku('notes/'+notlar.dosya_adi(self.plan()['ogeler'][sigmadi]['baslik']))
-        self.assertEqual(n.yukle,'her-zaman');self.assertEqual(n.ozet,'özet '+sigmadi)
-    def test_isaretli_30u_asarsa_durur(self):
-        r=self.kuru(self._otuz_bes())
-        pl=self.plan()
-        self.isaretle(r,*(pl['her_zaman_onay']+pl['her_zaman_sigmadi'][:1]))
-        with self.assertRaises(aktar.OnayFazlaHatasi):self.uygula()
-        self.assertEqual(agac(self.vault()),{})
-        self.assertFalse((self.hedef/'state/aktarim-t1.jsonl').exists())
+        self.assertEqual(self.oku('wiki/concepts/e.md').durum,'etkin')
 
 class Rapor(Uyg):
     def test_rapor_atomik_degisir_ve_hata_eskiyi_korur(self):
@@ -327,7 +298,7 @@ class Rapor(Uyg):
 class EmekliDurum(Uyg):
     def test_durum_eski_sayfa_dirilmez(self):
         self.yaz(self.kasa/'wiki/concepts/d.md','---\ntitle: D\ndurum: eski\n---\neski gövde\n')
-        self.kaynak();r=self.kuru(self.modelle())
+        self.kaynak();r=self.kuru()
         self.assertTrue(any(x.startswith('- [ ] wiki/concepts/d.md · eski') for x in Path(r).read_text(encoding='utf-8').splitlines()))
         self.uygula()
         d=self.oku('wiki/concepts/d.md')
@@ -335,7 +306,7 @@ class EmekliDurum(Uyg):
         self.assertTrue(notlar.arsivde(d))
     def test_durum_eski_sayfa_onayli_etkin(self):
         self.yaz(self.kasa/'wiki/concepts/d.md','---\ntitle: D\ndurum: eski\n---\neski gövde\n')
-        self.kaynak();r=self.kuru(self.modelle());self.isaretle(r,'wiki/concepts/d.md')
+        self.kaynak();r=self.kuru();self.isaretle(r,'wiki/concepts/d.md')
         self.uygula()
         d=self.oku('wiki/concepts/d.md')
         self.assertFalse(notlar.arsivde(d));self.assertEqual(d.on_bilgi['onceki_status'],'eski')
@@ -358,11 +329,6 @@ class Cikis(Uyg):
         self.hazir()
         kod,o,e=self.cli('uygula','t1')
         self.assertEqual((kod,e),(0,''))
-    def test_kota_cikis_2(self):
-        self.kaynak()
-        with mock.patch.object(aktar,'kuru',side_effect=aktar.am.KotaHatasi('kota')):
-            kod,o,e=self.cli('kuru','t1')
-        self.assertEqual(kod,2);self.assertIn('kota',e.lower());self.assertNotIn('Traceback',e)
 
 class Cakisma(Uyg):
     def test_hedef_yollari_cakisirsa_yazmadan_durur(self):
@@ -374,13 +340,13 @@ class Cakisma(Uyg):
 
 class Motor(Uyg):
     def test_uygula_motor_sync(self):
-        self.hazir(None,'%s/a.md'%PROJE)
+        self.hazir()
         self.uygula()
         out=istemci.engine(self.hedef,['sync'],timeout=600)
         self.assertEqual(out['conflicts'],[])
         kayitlar={r['source'] for q in ('v gövde','y gövde','Gövde A','Gövde B') for r in istemci.engine(self.hedef,['context','--list','--limit','32','--',q])['records']}
         self.assertIn('arsiv/claude/%s/a.md'%PROJE,[x['kimlik'] for x in ara.ara(self.hedef,'Gövde A',self.root,arsiv=True)])
-        self.assertIn('wiki/concepts/v.md',kayitlar);self.assertIn('wiki/concepts/y.md',kayitlar);self.assertIn('notes/Ayar A.md',kayitlar)
+        self.assertIn('wiki/concepts/v.md',kayitlar);self.assertIn('wiki/concepts/y.md',kayitlar);self.assertIn('notes/claude/%s/a.md'%PROJE,kayitlar)
 
 class Kilit(Uyg):
     def test_kilit_doluyken_durur(self):
@@ -419,10 +385,10 @@ class Geri(Uyg):
     def test_geri_degisen_dosyada_silmez(self):
         self.hazir();self.uygula()
         once=agac(self.hedef)
-        n=self.vault()/'notes/Ayar B.md'
+        n=self.vault()/('notes/claude/%s/b.md'%PROJE)
         n.write_text(n.read_text(encoding='utf-8')+'düzenleme\n',encoding='utf-8')
         sonra=agac(self.hedef)
-        self.assertEqual(aktar.geri(self.hedef,'t1'),['vault/notes/Ayar B.md'])
+        self.assertEqual(aktar.geri(self.hedef,'t1'),['vault/notes/claude/%s/b.md'%PROJE])
         self.assertEqual(agac(self.hedef),sonra)
         self.assertTrue((self.hedef/'state/aktarim-t1.jsonl').is_file())
     def test_geri_sync_basarisizsa_temiz_sayilmaz(self):
@@ -442,9 +408,9 @@ class Geri(Uyg):
         return kod,o.getvalue(),e.getvalue()
     def test_cli_geri_cikis_kodlari(self):
         self.hazir();self.uygula()
-        n=self.vault()/'notes/Ayar B.md'
+        n=self.vault()/('notes/claude/%s/b.md'%PROJE)
         n.write_text(n.read_text(encoding='utf-8')+'x\n',encoding='utf-8')
-        kod,out,_=self.cli('geri','t1');self.assertEqual(kod,2);self.assertIn('vault/notes/Ayar B.md',out)
+        kod,out,_=self.cli('geri','t1');self.assertEqual(kod,2);self.assertIn('vault/notes/claude/%s/b.md'%PROJE,out)
         kod,_,err=self.cli('geri','yok');self.assertEqual(kod,1);self.assertTrue(err.strip())
     def test_geri_kilit_doluyken_durur(self):
         self.hazir();self.uygula()
