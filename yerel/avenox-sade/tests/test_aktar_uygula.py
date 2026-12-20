@@ -3,7 +3,7 @@ from pathlib import Path
 from unittest import mock
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'bin'))
 import aktar, istemci, notlar, ara
-from tests.test_aktar_kuru import Taban, SAHTE_ANAHTAR, YOK, PROJE as _P
+from tests.test_aktar_kuru import Taban, SAHTE_ANAHTAR, YOK
 
 PROJE='-home-u-proj'
 PDF=b'%PDF-1.4\xff\xfe\x00\x01binary\x80\x81'

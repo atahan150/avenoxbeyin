@@ -38,7 +38,7 @@ def _sabit_satir(n):
     """Her-zaman satırı: `- <başlık> — <özet>`; özet yoksa `_satir` yedeği, ikisi aynıysa yalnız biri."""
     baslik=' '.join(n.baslik.split())
     ozet=_satir(n)
-    if not baslik or baslik==ozet:return '- '+(ozet or baslik)
+    if not baslik or baslik==ozet or (not (n.ozet or '').strip() and baslik[:100]==ozet):return '- '+(ozet or baslik)
     return '- %s — %s'%(baslik,ozet)
 
 def index(cwd,root,limit=16000,part='all',simdi=None):

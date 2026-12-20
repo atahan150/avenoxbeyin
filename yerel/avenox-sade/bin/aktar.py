@@ -75,7 +75,7 @@ def _kisalt(s:str,sinir:int=120)->str:
 def _baslik(n:ae.Kaynak)->str:
     if n.fihrist and _satir(n.fihrist[0]):return _satir(n.fihrist[0])
     ob=n.on_bilgi or {}
-    return _satir(ob.get('name') or ob.get('title') or Path(n.goreli).stem)
+    return next((_satir(v) for v in (ob.get('name'),ob.get('title')) if v and _satir(v)),Path(n.goreli).stem)
 
 def _ozet(n:ae.Kaynak)->str:
     if n.fihrist and _satir(n.fihrist[1]):return _kisalt(n.fihrist[1])

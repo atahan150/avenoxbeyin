@@ -1,4 +1,4 @@
-"""Aktarım envanteri ve kovaları: eski Claude notlarını ve kasayı salt okunur tarar, sınıflar."""
+"""Aktarım envanteri: eski Claude notlarını ve kasayı salt okunur tarar."""
 import hashlib,os,re,sys
 from urllib.parse import unquote
 from dataclasses import dataclass,field
