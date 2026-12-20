@@ -57,16 +57,24 @@ class Fihrist(Taban):
         self.assertNotIn('yabanci ozet',t)
     def test_ozet_yoksa_govde(self):
         self.yaz('a.md',ob(yukle='her-zaman')+'k'*150)
-        self.assertIn('- '+'k'*100+'\n',self.indeks())
+        self.assertIn('- a — '+'k'*100+'\n',self.indeks())
         self.assertNotIn('k'*101,self.indeks())
     def test_ozet_120_tam(self):
         self.yaz('a.md',ob(yukle='her-zaman',ozet='z'*120)+'g')
-        self.assertIn('- '+'z'*120+'\n',self.indeks())
+        self.assertIn('- a — '+'z'*120+'\n',self.indeks())
     def test_bos_ozet_govde_baslik(self):
         self.yaz('a.md',ob(yukle='her-zaman',title='Yalniz Baslik')+'')
         t=self.indeks()
         self.assertIn('- Yalniz Baslik\n',t)
         self.assertNotIn('- \n',t)
+    def test_satir_baslik_ve_ozet(self):
+        self.yaz('a.md',ob(yukle='her-zaman',title='Başlık Bir',ozet='özet bir')+'g')
+        self.yaz('b.md',ob(yukle='her-zaman',title='Aynı Metin',ozet='Aynı Metin')+'g')
+        self.yaz('c.md',ob(yukle='her-zaman',title='Özetsiz')+'ilk paragraf\n\nikinci')
+        t=self.indeks()
+        self.assertIn('\n- Başlık Bir — özet bir\n',t)
+        self.assertIn('\n- Aynı Metin\n',t)
+        self.assertIn('\n- Özetsiz — ilk paragraf\n',t)
     def test_grup_yok_not_var(self):
         self.yaz('a.md',ob(ozet='aranan')+'g')
         self.yaz('r.md',ob(durum='arsiv')+'g')
@@ -88,7 +96,7 @@ class Fihrist(Taban):
         t=self.indeks(simdi=simdi)
         self.assertIn('- Bugün · Acik: bugun icerik',t)
         self.assertNotIn('Kapali',t)
-        self.assertLess(t.index('Bugün ·'),t.index('- sabit'))
+        self.assertLess(t.index('Bugün ·'),t.index('- h — sabit'))
     def test_son_satir(self):
         self.yaz('a.md',ob(yukle='her-zaman',ozet='bir')+'g')
         for i in range(3):self.yaz(f'r{i}.md',ob(durum='arsiv')+'g')

@@ -34,6 +34,13 @@ def _satir(n,kes=False):
         if par.strip():return ' '.join(par.split())[:100]
     return ' '.join(n.baslik.split())[:100]
 
+def _sabit_satir(n):
+    """Her-zaman satırı: `- <başlık> — <özet>`; özet yoksa `_satir` yedeği, ikisi aynıysa yalnız biri."""
+    baslik=' '.join(n.baslik.split())
+    ozet=_satir(n)
+    if not baslik or baslik==ozet:return '- '+(ozet or baslik)
+    return '- %s — %s'%(baslik,ozet)
+
 def index(cwd,root,limit=16000,part='all',simdi=None):
     if part not in ('near','above','all') or limit<=0:return ''
     simdi=simdi or datetime.now().astimezone()
@@ -49,7 +56,7 @@ def index(cwd,root,limit=16000,part='all',simdi=None):
             if notlar.bugun_gecerli(n,simdi):
                 gunluk[i].append(f'- Bugün · {n.baslik}: {_satir(n,True)}')
         elif n.yukle=='her-zaman':
-            sabit[i].append('- '+_satir(n))
+            sabit[i].append(_sabit_satir(n))
     etiketler=[str(s) for s in seviyeler]+['Genel']
     groups=[(etiketler[i],'\n'.join(gunluk[i]+sabit[i])) for i in range(len(etiketler)) if gunluk[i] or sabit[i]]
     arsiv=len(arsivlik)
