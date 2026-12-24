@@ -68,6 +68,8 @@ class PanelTaban(Taban):
         s=gece_kayit.ekle(self.root,dict(kosu=kosu,kimlik='notes/a.md',karar='kisalt',gerekce='tekrar vardı',eski_sha='x',sonuc_sha=sha,eski_dosya=yol,durum='uygulandi'))
         gece_kayit.ekle(self.root,dict(kosu=kosu,tur='ozet',sayilar=dict(taranan=1,kisalt=1,dokunma=0,arsiv=0,atlanan=0,kota=0,hata=0,private=0,durduruldu=0)))
         return n,eski,s
+    def etiket(self,z):
+        return datetime.fromtimestamp(z).astimezone().strftime('%d.%m.%Y %H:%M')
     def oneri(self,**k):
         r=dict(scope='global',text='Örnek öneri metni',reason='sebep',load='arandiginda',ozet='-',title='Örnek başlık',project='aaaa',proje=str(self.cwd),time=1000)
         r.update(k);r={a:b for a,b in r.items() if b is not None}
@@ -139,10 +141,10 @@ class Sayfa(PanelTaban):
         self.assertEqual(k,200);self.assertIn('notes/a.md',b)
     def test_son_7_gece(self):
         for i in range(9):
-            gece_kayit.ekle(self.root,dict(kosu=f'gece{i}',tur='ozet',zaman=1000+i,sayilar={}))
+            gece_kayit.ekle(self.root,dict(kosu=f'gece{i}',tur='ozet',zaman=1700000000+i*86400,sayilar={}))
         _,_,b=self.istek('GET','/',cerez=self.giris())
-        for i in range(2,9):self.assertIn(f'gece{i}<',b)
-        for i in (0,1):self.assertNotIn(f'gece{i}<',b)
+        for i in range(2,9):self.assertIn(f'>{self.etiket(1700000000+i*86400)}<',b)
+        for i in (0,1):self.assertNotIn(f'>{self.etiket(1700000000+i*86400)}<',b)
     def test_gece_secimi(self):
         self.kisalt_satiri(kosu='k1')
         gece_kayit.ekle(self.root,dict(kosu='k2',tur='ozet',zaman=2**31,sayilar={}))
@@ -185,6 +187,28 @@ class Sayfa(PanelTaban):
         yonet.flip(self.root,'restore',{n.kimlik:s['sonuc_sha']})
         _,_,b=self.istek('GET','/',cerez=self.giris())
         self.assertIn('Not arşivde değil.',b);self.assertNotIn('eski&lt;/b&gt;',b)
+    def test_arsiv_karti_atlanmis_not_yazmaz(self):
+        gece_kayit.ekle(self.root,dict(kosu='a1',kimlik='notes/a.md',karar='arsiv',gerekce='g',durum='atlandi'))
+        gece_kayit.ekle(self.root,dict(kosu='a1',tur='ozet',sayilar={}))
+        k,_,b=self.istek('GET','/',cerez=self.giris())
+        self.assertEqual(k,200);self.assertIn('arşiv',b);self.assertNotIn('Not arşivde değil.',b)
+    def test_gece_etiketi_tarih_saat(self):
+        z=1798171200
+        gece_kayit.ekle(self.root,dict(kosu='ham-kosu-xyz',tur='ozet',zaman=z,sayilar={}))
+        e=self.etiket(z)
+        _,_,b=self.istek('GET','/',cerez=self.giris())
+        self.assertIn(f'>{e}</a>',b);self.assertIn(f'<h2>Gece {e}</h2>',b)
+        self.assertIn('href="/?gece=ham-kosu-xyz"',b)
+        self.assertNotIn('>ham-kosu-xyz<',b);self.assertNotIn('Gece ham-kosu-xyz',b)
+    def test_turkce_etiketler(self):
+        self.kisalt_satiri()
+        _,_,b=self.istek('GET','/',cerez=self.giris())
+        self.assertIn('kısaltma · uygulandı',b);self.assertNotIn('kisalt ·',b);self.assertNotIn('uygulandi',b)
+    def test_bilinmeyen_etiket_kacislanir(self):
+        gece_kayit.ekle(self.root,dict(kosu='k9',kimlik='notes/a.md',karar='arsiv',gerekce='g',durum='<i>x</i>'))
+        gece_kayit.ekle(self.root,dict(kosu='k9',tur='ozet',sayilar={}))
+        _,_,b=self.istek('GET','/',cerez=self.giris())
+        self.assertIn('&lt;i&gt;x&lt;/i&gt;',b);self.assertNotIn('<i>x',b)
     def test_arsiv_karti_sonradan_degisti(self):
         n,s=self.arsiv_satiri()
         n.yol.write_text(n.yol.read_text()+'\nek\n',encoding='utf-8')
@@ -204,7 +228,7 @@ class Yarida(PanelTaban):
         self.assertEqual((g['kosu'],g['sayilar']['kisalt'],g['sayilar']['taranan'],g['sayilar']['durduruldu']),('yarim',1,1,1))
         c=self.giris()
         _,_,b=self.istek('GET','/',cerez=c)
-        self.assertIn('yarim<',b);self.assertIn('yarıda kaldı',b);self.assertIn('+Kısa.',b)
+        self.assertIn('yarıda kaldı',b);self.assertIn('+Kısa.',b)
         self.assertEqual(self.post(c,'/geri',kayit=s['id']),'Geri alındı.')
         self.assertEqual(n.yol.read_bytes(),eski)
     def test_birlesik_siralama_ve_sinir(self):

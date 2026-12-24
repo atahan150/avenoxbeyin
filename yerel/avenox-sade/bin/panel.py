@@ -89,6 +89,17 @@ def _form(yol,alanlar,dugme,kapali,ek=''):
     gizli=''.join(f'<input type="hidden" name="{ESC(a)}" value="{ESC(b)}">' for a,b in alanlar.items())
     return f'<form method="post" action="{yol}" style="display:inline">{gizli}{ek}<button type="submit"{" disabled" if kapali else ""}>{ESC(dugme)}</button></form>'
 
+KARAR_AD=dict(kisalt='kısaltma',arsiv='arşiv',dokunma='dokunma')
+DURUM_AD=dict(uygulandi='uygulandı',atlandi='atlandı',hata='hata',kota='kota',private='gizli',geri_alindi='geri alındı',durduruldu='durduruldu')
+
+def _ad(tablo,v):return tablo.get(v,v) if isinstance(v,str) else v
+
+def _etiket(g):
+    """Gecenin okunur adı: yerel tarih ve saat; zaman okunamazsa koşu kimliği."""
+    z=g.get('zaman')
+    try:return time.strftime('%d.%m.%Y %H:%M',time.localtime(z))
+    except (TypeError,ValueError,OverflowError,OSError):return str(g.get('kosu'))
+
 def _sayfa(root,secili,ileti):
     root=Path(root)
     donuk=kes.donuk(root)
@@ -107,9 +118,9 @@ def _sayfa(root,secili,ileti):
         if g.get('yarida'):ozet+=', yarıda kaldı'
         elif sy.get('durduruldu'):ozet+=', durduruldu'
         ad='secili' if g['kosu']==secili else ''
-        s.append(f'<li class="{ad}"><a href="/?gece={quote(str(g["kosu"]))}">{ESC(g["kosu"])}</a> <small>{ESC(ozet)}</small></li>')
+        s.append(f'<li class="{ad}"><a href="/?gece={quote(str(g["kosu"]))}">{ESC(_etiket(g))}</a> <small>{ESC(ozet)}</small></li>')
     s.append('</ul>')
-    if secili:s.append(_degisiklikler(root,secili,donuk))
+    if secili:s.append(_degisiklikler(root,secili,donuk,next(_etiket(g) for g in liste if g['kosu']==secili)))
     s.append('<h2>Bekleyen öneriler</h2>')
     bek=havuz.bekleyenler(root)
     if not bek:s.append('<p>Bekleyen öneri yok.</p>')
@@ -128,10 +139,10 @@ def _sayfa(root,secili,ileti):
     s.append('</body></html>')
     return '\n'.join(s)
 
-def _degisiklikler(root,kosu,donuk):
+def _degisiklikler(root,kosu,donuk,etiket=None):
     satirlar=[r for r in gece_kayit.satirlar(root) if isinstance(r,dict) and r.get('tur')!='ozet']
     geri={x['ref'] for x in satirlar if x.get('durum')=='geri_alindi' and isinstance(x.get('ref'),str) and x['ref']}
-    s=[f'<h2>Gece {ESC(kosu)}</h2>']
+    s=[f'<h2>Gece {ESC(kosu if etiket is None else etiket)}</h2>']
     dokunma=[]
     kartlar=0
     for r in satirlar:
@@ -140,14 +151,14 @@ def _degisiklikler(root,kosu,donuk):
         if r.get('karar') not in ('kisalt','arsiv'):continue
         kartlar+=1
         baslik=_baslik(root,r.get('kimlik',''))
-        govde=[f'<div class="kart"><strong>{ESC(baslik)}</strong> <small>{ESC(r.get("karar"))} · {ESC(r.get("durum"))} · {ESC(r.get("id"))}</small>',
+        govde=[f'<div class="kart"><strong>{ESC(baslik)}</strong> <small>{ESC(_ad(KARAR_AD,r.get("karar")))} · {ESC(_ad(DURUM_AD,r.get("durum")))} · {ESC(r.get("id"))}</small>',
                f'<p>Gerekçe: {ESC(r.get("gerekce",""))}</p>']
         if r.get('id') in geri:govde.append('<p>Geri alındı.</p>')
         else:
             if r.get('karar')=='kisalt' and r.get('eski_dosya'):
                 metin,_=_fark(root,r)
                 govde.append(f'<pre>{ESC(metin)}</pre>')
-            if r.get('karar')=='arsiv':govde.append(_arsiv_notu(root,r))
+            if r.get('karar')=='arsiv' and r.get('eski_dosya'):govde.append(_arsiv_notu(root,r))
             if _geri_alinabilir(r):govde.append(_form('/geri',dict(kayit=r['id'],gece=kosu),'Geri al',donuk))
         govde.append('</div>')
         s.append(''.join(govde))
