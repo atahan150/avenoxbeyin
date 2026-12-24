@@ -4,6 +4,7 @@ from unittest import mock
 from pathlib import Path
 BIN=Path(__file__).resolve().parents[1]/'bin'
 sys.path.insert(0,str(BIN))
+import os
 import istemci, havuz, kes, fihrist, tasi
 
 class Taban(unittest.TestCase):
@@ -94,6 +95,60 @@ class TasiSinavi(Taban):
         self.assertEqual(r,dict(notlar=0,kararlar=0,oneriler=0,yedek=None))
         self.assertEqual(self.snapshot(),once)
         self.assertFalse(self.yedek.exists())
+
+    def dosyalar(self):
+        d={str(p.relative_to(self.root)):p.read_bytes() for p in (self.root/'vault').rglob('*.md')}
+        for n in ('audit.jsonl','pool.jsonl'):d[n]=(self.root/n).read_bytes()
+        return d
+    def geri_sinavi(self,mock_ctx):
+        self.kurulum()
+        once=self.dosyalar()
+        with mock_ctx:
+            with self.assertRaises(tasi.TasiHatasi) as e:tasi.uygula(self.root,self.eski,self.yeni,self.yedek)
+        self.assertIn('her şey yedekten geri yüklendi. Yedek: '+str(self.yedek),str(e.exception))
+        self.assertEqual(self.dosyalar(),once)
+    def test_geri_not_dongusu_ortasinda(self):
+        gercek=istemci.engine;sayac=[0]
+        def f(root,args,payload=None,timeout=25):
+            if args[0]=='note-edit':
+                sayac[0]+=1
+                if sayac[0]==2:raise RuntimeError('x')
+            return gercek(root,args,payload,timeout)
+        self.geri_sinavi(mock.patch.object(istemci,'engine',f))
+    def test_geri_sync_basarisiz(self):
+        gercek=istemci.engine
+        def f(root,args,payload=None,timeout=25):
+            if args[0]=='sync':raise RuntimeError('x')
+            return gercek(root,args,payload,timeout)
+        self.geri_sinavi(mock.patch.object(istemci,'engine',f))
+    def test_geri_havuz_yazimi_basarisiz(self):
+        gercek=tasi._yeniden_yaz
+        def f(path,rows):
+            if path.name=='pool.jsonl':raise OSError('x')
+            return gercek(path,rows)
+        self.geri_sinavi(mock.patch.object(tasi,'_yeniden_yaz',f))
+    def test_kardes_oneki_dokunulmaz(self):
+        self.kurulum()
+        k=self.tmp/'eski-ad-2'
+        self.yaz_not('d.md',k)
+        self.satir('audit.jsonl',outcome='project',reason='r',time=2,project=fihrist.key(k))
+        self.satir('pool.jsonl',scope='project',text='baska',reason='r',title='T',project=fihrist.key(k),proje=str(k),time=2000)
+        istemci.engine(self.root,['sync'],timeout=600)
+        r=tasi.uygula(self.root,self.eski,self.yeni,self.yedek)
+        self.assertEqual((r['notlar'],r['kararlar'],r['oneriler']),(3,1,1))
+        from notlar import oku
+        self.assertEqual(oku(self.root/'vault','notes/d.md').proje,str(k))
+        self.assertEqual(self.satirlar('audit.jsonl')[-1]['project'],fihrist.key(k))
+        self.assertEqual(self.satirlar('pool.jsonl')[-1]['proje'],str(k))
+    def test_yol_normallestirme(self):
+        self.yaz_not('a.md',self.eski)
+        istemci.engine(self.root,['sync'],timeout=600)
+        r=tasi.uygula(self.root,self.eski,self.tmp/'x'/'..'/'yeni-ad',self.yedek)
+        self.assertEqual(r['notlar'],1)
+        from notlar import oku
+        self.assertEqual(oku(self.root/'vault','notes/a.md').proje,str(self.yeni))
+        with self.assertRaises(tasi.TasiHatasi) as e:tasi.planla(self.root,self.yeni,self.yeni/'a'/'..'/'b')
+        self.assertEqual(str(e.exception),'Yeni klasör eskinin altında olamaz.')
 
 def yukle():
     l=importlib.machinery.SourceFileLoader('hafiza_cli',str(BIN/'hafiza'))
