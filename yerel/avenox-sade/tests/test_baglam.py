@@ -62,6 +62,26 @@ class Okuma(Taban):
         with mock.patch.object(Path, 'cwd', return_value=self.b):
             self.assertEqual(baglam.get(), (SID, ['bir', 'iki']))
 
+    def kuyruk(self, metin, sid=SID, mod='prompt', kind='human'):
+        return dict(type='attachment', isSidechain=False, sessionId=sid, cwd=str(self.a),
+                    attachment=dict(type='queued_command', commandMode=mod,
+                                    origin=dict(kind=kind), prompt=metin))
+
+    def test_is_sirasinda_yazilan_mesaj_gorunur(self):
+        self.yaz([self.sahip('bir'), self.kuyruk('iki')])
+        self.bagla()
+        self.assertEqual(baglam.get(), (SID, ['bir', 'iki']))
+
+    def test_gorev_bildirimi_eki_sayilmaz(self):
+        self.yaz([self.sahip('bir'), self.kuyruk('bildirim', mod='task-notification', kind='task-notification')])
+        self.bagla()
+        self.assertEqual(baglam.get(), (SID, ['bir']))
+
+    def test_baska_oturumun_kuyruk_eki_sayilmaz(self):
+        self.yaz([self.sahip('bir'), self.kuyruk('yabanci', sid='baska')])
+        self.bagla()
+        self.assertEqual(baglam.get(), (SID, ['bir']))
+
     def test_kayan_klasorde_get_calisir(self):
         self.yaz([self.sahip('bir')])
         self.bagla()

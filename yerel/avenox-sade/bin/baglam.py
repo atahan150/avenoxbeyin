@@ -186,6 +186,12 @@ def _message(kind, row, sid, cwd):
                 body = raw.removeprefix('<USER_REQUEST>').partition('</USER_REQUEST>')[0]
                 if '<ADDITIONAL_METADATA>' not in body:
                     return body
+    elif row.get('type') == 'attachment' and row.get('sessionId') == sid:
+        att = row.get('attachment')
+        if (isinstance(att, dict) and att.get('type') == 'queued_command'
+                and att.get('commandMode') == 'prompt' and isinstance(att.get('origin'), dict)
+                and att['origin'].get('kind') == 'human' and isinstance(att.get('prompt'), str)):
+            return att['prompt']
     elif (row.get('type') == 'user' and row.get('sessionId') == sid):
         msg = row.get('message', {})
         origin = row.get('origin')
