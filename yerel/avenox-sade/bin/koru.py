@@ -22,8 +22,10 @@ PROJECTS = HOME / '.claude' / 'projects'
 ROOTS = (BRAIN/'kasa', BRAIN/'avenox', BRAIN/'bekci',
          HOME/'.codex/memories', HOME/'.gemini/antigravity-cli/knowledge')
 PATCH = re.compile(r'^\*\*\* (?:Add File|Update File|Delete File|Move to):[ \t]*(.+)$', re.M)
-HAFIZA = re.compile(r'(?:^|\|)\s*(?:(?:~|\$HOME|' + re.escape(str(HOME)) + r')/\.local/bin/)?'
+HAFIZA = re.compile(r'(?:^|[|;&\n])\s*(?:(?:~|\$HOME|' + re.escape(str(HOME)) + r')/\.local/bin/)?'
                     + araclar.hafiza_deseni() + r'(?:\s|<|$)')
+SAHIP = re.compile(r'(?:^|[\s/;&|("\'])hafiza\s+(?:tasi|oneri-ret|oneri-kabul)\b')
+SAHIP_REASON = 'Bu komut yalnız sahibin. Sahip kendi kabuğunda ! ile çalıştırır.'
 REASON = 'Hafıza alanına doğrudan yazma kapalı. Kayıt için hafiza aracını kullan.'
 
 
@@ -199,6 +201,21 @@ def denied(event):
     return False
 
 
+def owner_only(event):
+    """Sahip-yalnız alt komutlar hiçbir komut alanında geçmemeli."""
+    data = (event.get('toolCall') or {}).get('args') or event.get('tool_input') or event.get('toolInput') or {}
+    if not isinstance(data, dict):
+        data = {'input': data}
+    for field, value in data.items():
+        if normalize(field) not in ('command', 'cmd', 'commandline', 'input'):
+            continue
+        if isinstance(value, list) and all(isinstance(w, str) for w in value):
+            value = ' '.join(value)
+        if isinstance(value, str) and SAHIP.search(value):
+            return True
+    return False
+
+
 def main():
     if len(sys.argv) != 2 or sys.argv[1] not in ('claude', 'codex', 'agy'):
         return 2
@@ -208,6 +225,8 @@ def main():
             sys.path.insert(0,str(Path(__file__).resolve().parent))
             import baglam
             baglam.bind_workspace(event)
+        if owner_only(event):
+            return refuse(SAHIP_REASON)
         if not denied(event):
             data=(event.get('toolCall') or {}).get('args') or event.get('tool_input') or event.get('toolInput') or {}
             if isinstance(data,dict):
