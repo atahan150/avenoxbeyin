@@ -1,11 +1,19 @@
-import sys, json, unittest
+import sys, os, json, fcntl, hashlib, unittest
+from datetime import datetime
 from pathlib import Path
+from unittest import mock
 BIN=Path(__file__).resolve().parents[1]/'bin'
 sys.path.insert(0,str(BIN))
 from tests.test_yonet import Taban, ob
-import notlar, yonet, gece
+import notlar, yonet, gece, kes, gece_kayit, istemci
 
 class Gece(Taban):
+    def setUp(self):
+        super().setUp()
+        self.tercih=mock.patch.object(yonet,'tercih_denetle').start()
+        self.addCleanup(mock.patch.stopall)
+        self.simdi=datetime.now().astimezone()
+        self.cagrilar=[]
     def gece_notu(self,yol,yukle,govde,**o):
         meta=dict(title='Eski başlık',kapsam='proje',proje=str(self.cwd),yukle=yukle,durum='etkin')
         if yukle=='her-zaman':meta['ozet']='Eski özet'
@@ -133,6 +141,167 @@ class Gece(Taban):
     def test_hedef_bulunamazsa_hata(self):
         n=self.gece_notu('notes/x.md','arandiginda','x\n',proje=str(self.home/'baska'))
         with self.assertRaises(gece.GeceHatasi):gece.GeceReview(self.root,n)
+
+    # --- gece koşusu ---
+    def karar(self,ne,**k):
+        """Sahte danis: tüm sayfaları okur, ara, kararı verir."""
+        def d(review,payload):
+            self.cagrilar.append(payload)
+            self.oku(review)
+            review.call('search',dict(query='',page='1'))
+            if ne=='keep':review.call('keep',dict(reason='gerek yok'))
+            elif ne=='edit':review.call('edit',self.edit(old='Birinci paragraf.',new='Kısa.'))
+            else:review.call('archive',dict(reason='eski'))
+            if 'sonra' in k:k['sonra'](review)
+            return 'ok'
+        return d
+    def kos(self,danis,**k):
+        return gece.kos(self.root,self.simdi,danis=danis,**k)
+    def satirlar(self):
+        return [r for r in gece_kayit.satirlar(self.root) if r.get('tur')!='ozet']
+    def sha(self,n):
+        return hashlib.sha256(n.yol.read_bytes()).hexdigest()
+
+    def test_kos_tercih_denetler(self):
+        self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nx\n')
+        self.kos(self.karar('keep'))
+        self.tercih.assert_called_once_with(self.root)
+    def test_kos_dokunma_kaydi(self):
+        n=self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nx\n')
+        once=self.metin(n)
+        self.kos(self.karar('keep'))
+        self.assertEqual(self.metin(n),once)
+        s,=self.satirlar()
+        self.assertEqual((s['karar'],s['durum'],s['sonuc_sha'],s['eski_dosya']),('dokunma','uygulandi',s['eski_sha'],None))
+        self.assertEqual(set(s),{'id','zaman','kosu','kimlik','karar','gerekce','eski_sha','sonuc_sha','eski_dosya','durum'})
+    def test_kos_kisaltma_uygulanir_ve_eski_saklanir(self):
+        n=self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nBirinci paragraf.\n\nİkinci paragraf.\n')
+        eski=n.yol.read_bytes()
+        sayi=self.kos(self.karar('edit'))
+        self.assertEqual(sayi['kisalt'],1)
+        yeni=self.metin(n)
+        self.assertIn('Kısa.',yeni);self.assertNotIn('Birinci',yeni)
+        s,=self.satirlar()
+        self.assertEqual((s['karar'],s['durum']),('kisalt','uygulandi'))
+        self.assertEqual((self.root/s['eski_dosya']).read_bytes(),eski)
+        self.assertEqual(oct((self.root/s['eski_dosya']).stat().st_mode&0o777),'0o600')
+        self.assertEqual(s['sonuc_sha'],self.sha(n));self.assertEqual(s['eski_sha'],hashlib.sha256(eski).hexdigest())
+    def test_kos_arsiv(self):
+        n=self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nx\n')
+        self.kos(self.karar('archive'))
+        self.assertTrue(notlar.arsivde(notlar.oku(self.v,'notes/a.md')))
+        s,=self.satirlar()
+        self.assertEqual((s['karar'],s['durum'],s['sonuc_sha']),('arsiv','uygulandi',self.sha(n)))
+        self.assertTrue((self.root/s['eski_dosya']).exists())
+    def test_okuma_sonrasi_degisen_not_atlanir(self):
+        n=self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nBirinci paragraf.\n')
+        def sonra(review):
+            with n.yol.open('ab') as f:f.write(b'\nek\n')
+        sayi=self.kos(self.karar('edit',sonra=sonra))
+        self.assertEqual(sayi['atlanan'],1)
+        s,=self.satirlar()
+        self.assertEqual(s['durum'],'atlandi')
+        self.assertTrue(self.metin(n).endswith('ek\n'));self.assertIn('Birinci',self.metin(n))
+        self.assertEqual([x.kimlik for x in gece_kayit.adaylar(self.root,self.simdi)],[n.kimlik])
+    def test_karar_oncesi_degisen_not_hata(self):
+        n=self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nx\n')
+        def d(review,payload):
+            self.oku(review)
+            with n.yol.open('ab') as f:f.write(b'ek\n')
+            review.call('keep',dict(reason='x'))
+            return 'ok'
+        self.assertEqual(self.kos(d)['hata'],1)
+        self.assertEqual(self.satirlar()[0]['durum'],'hata')
+    def test_kilit_mesgulse_atlandi_kosu_surer(self):
+        self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nx\n')
+        self.gece_notu('notes/b.md','arandiginda','# Başka\n\ny\n',title='Başka')
+        with (self.root/'write.lock').open('a') as l:
+            fcntl.flock(l,fcntl.LOCK_EX)
+            sayi=self.kos(self.karar('archive'),kilit_bekle=0)
+        self.assertEqual((sayi['atlanan'],sayi['taranan']),(2,2))
+        self.assertEqual([r['durum'] for r in self.satirlar()],['atlandi','atlandi'])
+        self.assertEqual(len(self.cagrilar),2)
+    def test_kota_kosuyu_durdurur(self):
+        self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nx\n')
+        self.gece_notu('notes/b.md','arandiginda','# Başka\n\ny\n',title='Başka')
+        def d(review,payload):
+            self.cagrilar.append(payload);return 'quota'
+        sayi=self.kos(d)
+        self.assertEqual(len(self.cagrilar),1)
+        self.assertEqual((sayi['kota'],[r['durum'] for r in self.satirlar()]),(1,['kota']))
+    def test_hata_kosuyu_durdurmaz(self):
+        self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nx\n')
+        self.gece_notu('notes/b.md','arandiginda','# Başka\n\ny\n',title='Başka')
+        def d(review,payload):
+            self.cagrilar.append(payload)
+            if len(self.cagrilar)==1:raise RuntimeError('gizli metin')
+            return self.karar('keep')(review,payload)
+        sayi=self.kos(d)
+        self.assertEqual((sayi['hata'],sayi['dokunma']),(1,1))
+        h=next(r for r in self.satirlar() if r['durum']=='hata')
+        self.assertEqual(h['gerekce'],'RuntimeError')
+    def test_dondurma_basta_hicbir_sey_yazmaz(self):
+        self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nx\n')
+        kes.dondur(self.root)
+        sayi=self.kos(self.karar('keep'))
+        self.assertEqual(sayi['durduruldu'],1)
+        self.assertEqual(self.cagrilar,[])
+        self.assertFalse((self.root/'state/gece/kararlar.jsonl').exists())
+    def test_dondurma_dokunmada_durduruldu(self):
+        self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nx\n')
+        self.gece_notu('notes/b.md','arandiginda','# Başka\n\ny\n',title='Başka')
+        sayi=self.kos(self.karar('keep',sonra=lambda r:kes.dondur(self.root)))
+        self.assertEqual((sayi['durduruldu'],sayi['dokunma'],len(self.cagrilar)),(1,0,1))
+        self.assertEqual(gece_kayit.satirlar(self.root),[])
+    def test_dondurma_uygulamada_durduruldu(self):
+        n=self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nBirinci paragraf.\n')
+        self.gece_notu('notes/b.md','arandiginda','# Başka\n\ny\n',title='Başka')
+        once=self.metin(n)
+        sayi=self.kos(self.karar('edit',sonra=lambda r:kes.dondur(self.root)))
+        self.assertEqual((sayi['durduruldu'],sayi['kisalt'],len(self.cagrilar)),(1,0,1))
+        self.assertEqual(self.metin(n),once)
+        self.assertEqual(gece_kayit.satirlar(self.root),[])
+    def test_hassas_not_private(self):
+        n=self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nx\n')
+        with mock.patch.object(yonet,'safe',side_effect=yonet.Sensitive):
+            sayi=self.kos(self.karar('keep'))
+        self.assertEqual((sayi['private'],self.cagrilar),(1,[]))
+        s,=self.satirlar()
+        self.assertEqual((s['durum'],s['karar'],s['eski_dosya']),('private',None,None))
+        self.assertEqual((s['eski_sha'],s['sonuc_sha']),(self.sha(n),self.sha(n)))
+        self.assertFalse((self.root/'state/gece/eski').exists())
+    def test_ozet_satiri(self):
+        self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nx\n')
+        sayi=self.kos(self.karar('keep'))
+        o=gece_kayit.satirlar(self.root)[-1]
+        self.assertEqual((o['tur'],o['sayilar']),('ozet',sayi))
+        self.assertEqual(set(o),{'id','zaman','kosu','tur','sayilar'})
+        self.assertEqual(sayi,dict(taranan=1,dokunma=1,kisalt=0,arsiv=0,atlanan=0,kota=0,hata=0,private=0,durduruldu=0))
+    def test_ikinci_kosu_ayni_notu_acmaz(self):
+        self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nx\n')
+        self.kos(self.karar('keep'));self.assertEqual(len(self.cagrilar),1)
+        self.kos(self.karar('keep'));self.assertEqual(len(self.cagrilar),1)
+    def test_gece_kilidi_tek_kosu(self):
+        with (gece_kayit.dizin(self.root)/'gece.lock').open('a') as l:
+            fcntl.flock(l,fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):self.kos(self.karar('keep'))
+    def test_kisaltma_tek_tam_not_duzenlemesi(self):
+        n=self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nBirinci paragraf.\n')
+        eski=self.metin(n);gorulen=[]
+        gercek=gece.engine
+        def sahte(root,args,payload=None,**k):
+            if args[0]=='note-edit':gorulen.append(payload)
+            return gercek(root,args,payload,**k)
+        with mock.patch.object(gece,'engine',sahte):self.kos(self.karar('edit'))
+        e,=gorulen
+        self.assertEqual(len(e['edits']),1)
+        self.assertEqual(e['edits'][0]['old'],eski)
+        self.assertEqual(e['expected_sha256'],hashlib.sha256(eski.encode()).hexdigest())
+    def test_kos_cwd_degismez(self):
+        self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nx\n')
+        once=Path.cwd();onceos=os.getcwd()
+        self.kos(self.karar('keep'))
+        self.assertEqual((Path.cwd(),os.getcwd()),(once,onceos))
 
 def portal_tools():
     return yonet.portal.TOOLS
