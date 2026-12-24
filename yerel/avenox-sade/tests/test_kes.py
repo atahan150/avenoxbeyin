@@ -235,7 +235,7 @@ class Kes(unittest.TestCase):
             (self.t/'orca-hooks.json').write_text(bozuk)
             once=agaci(self.t)
             with self.assertRaises(ValueError) as e:self.kes()
-            self.assertEqual(str(e.exception),'Codex kancası beklenen biçimde değil: orca-hooks.json')
+            self.assertEqual(str(e.exception),'Codex kancası beklenen biçimde değil: '+self.t.name+'/orca-hooks.json')
             self.assertEqual(agaci(self.t),once)
 
     def test_codex_kancasi_bayraksiz_olmayan_komut_adli_hata(self):

@@ -165,7 +165,7 @@ def _kuru(y):
         if n is not None:plan['toml'][f]=n
     for f in y.agy_ayarlari:plan['agy'][f]=_agy_yeni(f.read_bytes(),adlar)
     for f in y.codex_kancalar:
-        n=_kanca_codex_yeni(f.read_bytes(),f.name)
+        n=_kanca_codex_yeni(f.read_bytes(),f.parent.name+'/'+f.name)
         if n is not None:plan['kanca_codex'][f]=n
     for f in y.agy_kancalar:
         n=_kanca_agy_yeni(f.read_bytes())

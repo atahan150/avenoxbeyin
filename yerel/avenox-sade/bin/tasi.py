@@ -30,10 +30,14 @@ def _yeniden_yaz(path,rows):
     tmp=path.with_name(path.name+'.tmp')
     fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
     try:
-        os.write(fd,''.join(json.dumps(r,ensure_ascii=False)+'\n' for r in rows).encode())
-        os.fsync(fd)
-    finally:os.close(fd)
-    os.replace(tmp,path)
+        with os.fdopen(fd,'wb') as f:
+            os.fchmod(f.fileno(),0o600)
+            f.write(''.join(json.dumps(r,ensure_ascii=False)+'\n' for r in rows).encode())
+            f.flush();os.fsync(f.fileno())
+        os.replace(tmp,path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 def planla(root,eski,yeni):
     root=Path(root)
@@ -63,8 +67,9 @@ def planla(root,eski,yeni):
             if k is None:continue
             yol=_esle(n.proje,k,y)
             eslem[n.proje]=yol
-            metin=n.yol.read_text(encoding='utf-8')
-            sha=hashlib.sha256(n.yol.read_bytes()).hexdigest()
+            raw=n.yol.read_bytes()
+            metin=raw.decode('utf-8')
+            sha=hashlib.sha256(raw).hexdigest()
             old,new=notlar.on_bilgi_farki(metin,dict(proje=yol))
             tam=metin.replace(old,new,1)
             if motor_reddeder(n.kimlik) or redact(tam,root/'state')[1]>0:reddedilecek.append(n.kimlik)
@@ -82,9 +87,12 @@ def planla(root,eski,yeni):
 
 def _yedekle(root,yedek_dizin):
     yedek_dizin=Path(yedek_dizin)
-    yedek_dizin.mkdir(parents=True,exist_ok=True)
-    yol=yedek_dizin/('tasi-'+time.strftime('%Y%m%d-%H%M%S')+'.tar.gz')
-    with tarfile.open(yol,'w:gz') as t:
+    yeni=not yedek_dizin.exists()
+    yedek_dizin.mkdir(parents=True,exist_ok=True,mode=0o700)
+    if yeni:yedek_dizin.chmod(0o700)
+    yol=yedek_dizin/('tasi-'+time.strftime('%Y%m%d-%H%M%S')+'-%06d'%(time.time_ns()//1000%1000000)+'.tar.gz')
+    fd=os.open(yol,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    with os.fdopen(fd,'wb') as f,tarfile.open(fileobj=f,mode='w:gz') as t:
         for ad in ('vault','state','audit.jsonl','pool.jsonl'):
             if (root/ad).exists():t.add(root/ad,arcname=ad)
     return str(yol)
@@ -104,7 +112,8 @@ def _geri_yukle(root,yedek,ts):
                 except BaseException:
                     if yan:os.rename(yan,hedef)
                     raise
-            elif hedef.exists():hedef.unlink()
+            elif hedef.is_dir() and not hedef.is_symlink():shutil.rmtree(hedef)
+            elif hedef.exists() or hedef.is_symlink():hedef.unlink()
     finally:shutil.rmtree(tmp,True)
 
 def uygula(root,eski,yeni,yedek_dizin):

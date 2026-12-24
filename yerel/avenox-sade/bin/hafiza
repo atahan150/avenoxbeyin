@@ -49,6 +49,9 @@ def run(root,args):
             durum=kar[r['id']]['outcome'] if r['id'] in kar else 'bekliyor'
             ad=(r.get('title') or r['text']).replace('\n',' ')[:80]
             print(r['id'],datetime.fromtimestamp(r['time']).isoformat(timespec='minutes'),r.get('proje') or 'proje bilinmiyor',durum,ad,'—',r['reason'])
+            if (r.get('title') or '').strip():
+                m=r['text'].replace('\n',' ')
+                print('  '+(m[:120]+'…' if len(m)>120 else m))
         if not rows:print('Bekleyen öneri yok.')
     elif cmd in ('oneri-ret','oneri-kabul'):
         if kes.donuk(root):print(kes.DONDURMA_METNI);return 2

@@ -26,10 +26,9 @@ def bekleyenler(root):
 
 def _ekle(root,row):
     fd=os.open(Path(root)/'pool-kararlar.jsonl',os.O_WRONLY|os.O_APPEND|os.O_CREAT,0o600)
-    try:
-        os.write(fd,(json.dumps(row,ensure_ascii=False)+'\n').encode())
-        os.fsync(fd)
-    finally:os.close(fd)
+    with os.fdopen(fd,'ab') as f:
+        f.write((json.dumps(row,ensure_ascii=False)+'\n').encode())
+        f.flush();os.fsync(f.fileno())
 
 def _bul(root,oid):
     row=next((r for r in satirlar(root) if r['id']==oid),None)

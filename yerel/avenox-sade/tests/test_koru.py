@@ -33,7 +33,8 @@ class KoruTest(unittest.TestCase):
 
     def test_zincirli_oner_taninir(self):
         for metin in ('hafiza oner', "cd /tmp/x && hafiza oner <<'JSON'", 'true; hafiza durdur',
-                      'false || hafiza oner', 'echo a\nhafiza oner'):
+                      'false || hafiza oner', 'echo a\nhafiza oner',
+                      'hafiza durdur; echo ok', 'echo x | hafiza oner; true', 'hafiza oner&&true', 'echo x | hafiza oner|cat'):
             with self.subTest(metin=metin):
                 self.assertTrue(koru.HAFIZA.search(metin))
         for metin in ('hafiza ara x', 'echo hafiza onerisi'):

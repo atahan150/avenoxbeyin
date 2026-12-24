@@ -118,6 +118,10 @@ class KomutSinavi(Taban):
         kod,o,_=self.calis('oneriler')
         self.assertEqual(kod,0);self.assertIn(b,o);self.assertNotIn(a,o)
         self.assertIn('proje bilinmiyor bekliyor İki başlık — r',o)
+        self.assertIn('\n  iki\n',o)
+        uzun=self.satir(text='u'*200,title='Uzun',time=3000)
+        o=self.calis('oneriler')[1]
+        self.assertIn('\n  '+'u'*120+'…\n',o);self.assertNotIn('u'*121,o)
         o=self.calis('oneriler','--hepsi')[1]
         self.assertIn(f'{a} ',o);self.assertIn(' ret Bir başlık — r',o);self.assertIn(' bekliyor ',o)
     def test_ret_komutu(self):

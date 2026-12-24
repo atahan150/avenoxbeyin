@@ -56,6 +56,34 @@ class TasiSinavi(Taban):
         p=self.satirlar('pool.jsonl')[0]
         self.assertEqual((p['proje'],p['project']),(str(self.yeni/'alt'),fihrist.key(self.yeni/'alt')))
         self.assertEqual(oct((self.root/'pool.jsonl').stat().st_mode&0o777),'0o600')
+    def test_crlf_not_tasinir(self):
+        p=self.root/'vault/notes/a.md';p.parent.mkdir(parents=True,exist_ok=True)
+        p.write_bytes(('---\ntitle: a\nkapsam: proje\nyukle: arandiginda\nproje: '+str(self.eski)+'\ndurum: etkin\n---\n# a\n').replace('\n','\r\n').encode())
+        istemci.engine(self.root,['sync'],timeout=600)
+        pl=tasi.planla(self.root,self.eski,self.yeni)
+        self.assertIn(pl['notlar'][0][2],p.read_bytes().decode('utf-8'))
+        r=tasi.uygula(self.root,self.eski,self.yeni,self.yedek)
+        self.assertEqual(r['notlar'],1)
+        from notlar import oku
+        self.assertEqual(oku(self.root/'vault','notes/a.md').proje,str(self.yeni))
+    def test_yedekler_ayri_ve_ozel(self):
+        self.kurulum()
+        a=tasi._yedekle(self.root,self.yedek);b=tasi._yedekle(self.root,self.yedek)
+        self.assertNotEqual(a,b);self.assertTrue(Path(a).is_file() and Path(b).is_file())
+        self.assertEqual(Path(a).stat().st_mode&0o777,0o600)
+        self.assertEqual(self.yedek.stat().st_mode&0o777,0o700)
+    def test_geri_yukle_yedekte_olmayan_klasoru_siler(self):
+        self.kurulum()
+        shutil.rmtree(self.root/'state')
+        y=tasi._yedekle(self.root,self.yedek)
+        with tarfile.open(y) as t:self.assertNotIn('state',t.getnames())
+        (self.root/'state').mkdir();(self.root/'state'/'z').write_text('x')
+        tasi._geri_yukle(self.root,y,'t1')
+        self.assertFalse((self.root/'state').exists())
+    def test_yeniden_yaz_hatada_tmp_birakmaz(self):
+        p=self.root/'x.jsonl'
+        with self.assertRaises(TypeError):tasi._yeniden_yaz(p,[dict(a=object())])
+        self.assertFalse(p.with_name('x.jsonl.tmp').exists())
     def test_havuz_kimligi_ve_kararlar_korunur(self):
         self.kurulum()
         i=havuz.satirlar(self.root)[0]['id']

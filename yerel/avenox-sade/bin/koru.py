@@ -23,7 +23,7 @@ ROOTS = (BRAIN/'kasa', BRAIN/'avenox', BRAIN/'bekci',
          HOME/'.codex/memories', HOME/'.gemini/antigravity-cli/knowledge')
 PATCH = re.compile(r'^\*\*\* (?:Add File|Update File|Delete File|Move to):[ \t]*(.+)$', re.M)
 HAFIZA = re.compile(r'(?:^|[|;&\n])\s*(?:(?:~|\$HOME|' + re.escape(str(HOME)) + r')/\.local/bin/)?'
-                    + araclar.hafiza_deseni() + r'(?:\s|<|$)')
+                    + araclar.hafiza_deseni() + r'(?:\s|<|[;|&]|$)')
 SAHIP = re.compile(r'(?:^|[\s/;&|("\'`])hafiza\s+(?:tasi|oneri-ret|oneri-kabul)\b')
 SAHIP_REASON = 'Bu komut yalnız sahibin. Sahip kendi kabuğunda ! ile çalıştırır.'
 SHELL_TOOLS = ('bash', 'shell', 'execcommand', 'runcommand', 'runshellcommand', 'shellcommand',
