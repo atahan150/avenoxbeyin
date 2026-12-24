@@ -48,7 +48,9 @@ class KoruTest(unittest.TestCase):
                       '`hafiza tasi /a /b`', '"hafiza" tasi /a /b', "'hafiza' tasi /a /b",
                       '"/x/bin/hafiza" tasi /a /b', 'hafiza "tasi" /a /b',
                       "hafiza 'oneri-ret' 1a2b3c4d x", 'hafiza \\tasi /a /b',
-                      '\\hafiza tasi /a /b', 'hafiza \\\ntasi /a /b'):
+                      '\\hafiza tasi /a /b', 'hafiza \\\ntasi /a /b',
+                      'hafiza gece', 'hafiza gece-geri ab12cd34', 'hafiza panel', 'hafiza panel-kapat',
+                      'bash -c "hafiza gece"'):
             with self.subTest(komut=komut):
                 cikti = self.calistir(command=komut)
                 self.assertEqual(cikti['permissionDecision'], 'deny')
@@ -70,7 +72,8 @@ class KoruTest(unittest.TestCase):
 
     def test_sahip_komutu_olmayan_serbest(self):
         for komut in ('hafiza oneriler', 'hafiza durum', 'git status', 'git add bin/hafiza bin/tasi.py',
-                      'sed -n 1,40p bin/hafiza bin/tasi.py', 'hafiza ara tasi', 'cat bin/tasi.py'):
+                      'sed -n 1,40p bin/hafiza bin/tasi.py', 'hafiza ara tasi', 'cat bin/tasi.py',
+                      'hafiza ara gece', 'hafiza ara panel'):
             with self.subTest(komut=komut):
                 self.assertFalse(self.reddedildi(command=komut))
 
