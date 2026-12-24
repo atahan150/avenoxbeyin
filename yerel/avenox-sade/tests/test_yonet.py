@@ -242,4 +242,17 @@ class Arama(Taban):
         self.assertEqual([x['scope'] for x in rows],['project'])
         self.assertTrue(rows[0]['match'])
 
+class Gerekce(unittest.TestCase):
+    def test_gerekce_karardan_alinir(self):
+        r=mock.Mock(decision=('reject',dict(reason='  Dayanak yok.  ')))
+        self.assertEqual(yonet._gerekce(r),'Dayanak yok.')
+    def test_ayrinti_doldurulur(self):
+        r=mock.Mock(decision=('reject',dict(reason=' x ')));r.commit.return_value='reject'
+        a={}
+        self.assertEqual(yonet._bitir(r,a),'reject')
+        self.assertEqual(a,dict(gerekce='x'))
+        self.assertEqual(yonet._bitir(r,None),'reject')
+    def test_politika_gerekce_cumlesi(self):
+        self.assertIn('Gerekçen öneriyi yapan ajana gösterilir; kısa, açık ve ajanın anlayacağı biçimde yaz.',yonet.POLICY)
+
 if __name__=='__main__':unittest.main()

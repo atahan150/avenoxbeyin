@@ -45,6 +45,16 @@ class Dondurma(Taban):
         code,out=self.oner(get,man)
         self.assertEqual((code,out),(0,'project\n'))
         get.assert_called_once();man.assert_called_once()
+    def test_gerekce_ikinci_satir(self):
+        def man(root,human,proposal,ayrinti=None):
+            ayrinti['gerekce']='Dayanak var.\nİkinci satır.';return 'suggestion'
+        code,out=self.oner(mock.Mock(return_value=('s',['h'])),man)
+        self.assertEqual((code,out),(0,'suggestion\nGerekçe: Dayanak var. İkinci satır.\n'))
+    def test_gerekce_yoksa_tek_satir(self):
+        def man(root,human,proposal,ayrinti=None):
+            ayrinti['gerekce']='  ';return 'project'
+        code,out=self.oner(mock.Mock(return_value=('s',['h'])),man)
+        self.assertEqual((code,out),(0,'project\n'))
     def test_kilit_icerigi_iso_zaman(self):
         kes.dondur(self.root)
         from datetime import datetime
@@ -70,6 +80,8 @@ class Kopru(unittest.TestCase):
         run=mock.Mock(return_value=mock.Mock(returncode=rc,stdout=out,stderr=err))
         with mock.patch.object(kopru.subprocess,'run',run):
             return kopru.call(dict(name='oner',arguments=dict(text='a',rationale='b'),_meta=dict(threadId='t')))
+    def test_kopru_gerekce_satirini_tasir(self):
+        self.assertEqual(self.cagri(0,'suggestion\nGerekçe: Dayanak var.\n'),'suggestion\nGerekçe: Dayanak var.')
     def test_kopru_dondurma_metni(self):
         with self.assertRaises(kopru.Donuk) as c:self.cagri(2,kes.DONDURMA_METNI+'\n')
         self.assertEqual(str(c.exception),kes.DONDURMA_METNI)

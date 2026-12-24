@@ -104,9 +104,12 @@ def run(root,args):
         require(set(proposal)=={'text','rationale'} and all(isinstance(v,str) and v.strip() for v in proposal.values()))
         with (root/'write.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            try:result=manage(root,human,proposal)
+            ayrinti={}
+            try:result=manage(root,human,proposal,ayrinti)
             except Sensitive:result='private'
             print(result)
+            gerekce=' '.join(str(ayrinti.get('gerekce') or '').split())
+            if gerekce:print('Gerekçe:',gerekce)
             if result not in ('global','today','project','edit','archive','merge','restore','reject','suggestion'):return 2
     else:raise ValueError
     return 0
