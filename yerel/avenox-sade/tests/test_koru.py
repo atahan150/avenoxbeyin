@@ -43,7 +43,11 @@ class KoruTest(unittest.TestCase):
     def test_sahip_komutlari_reddedilir(self):
         for komut in ('hafiza tasi /a /b', 'bash -c "hafiza oneri-ret 1a2b3c4d x"',
                       'python3 /x/bin/hafiza oneri-kabul 1a2b3c4d genel',
-                      'env A=1 ~/.local/bin/hafiza tasi /a /b'):
+                      'env A=1 ~/.local/bin/hafiza tasi /a /b',
+                      '`hafiza tasi /a /b`', '"hafiza" tasi /a /b', "'hafiza' tasi /a /b",
+                      '"/x/bin/hafiza" tasi /a /b', 'hafiza "tasi" /a /b',
+                      "hafiza 'oneri-ret' 1a2b3c4d x", 'hafiza \\tasi /a /b',
+                      '\\hafiza tasi /a /b', 'hafiza \\\ntasi /a /b'):
             with self.subTest(komut=komut):
                 cikti = self.calistir(command=komut)
                 self.assertEqual(cikti['permissionDecision'], 'deny')
@@ -54,6 +58,14 @@ class KoruTest(unittest.TestCase):
             with self.subTest(liste=liste):
                 self.assertTrue(self.reddedildi(command=liste))
         self.assertTrue(self.reddedildi(input='hafiza tasi /a /b'))
+
+    def test_dosya_aracinda_sahip_denetimi_yok(self):
+        yama = '*** Begin Patch\n*** Add File: docs/a.md\n+hafiza tasi /a /b\n*** End Patch\n'
+        girdi = {'tool_name': 'apply_patch', 'tool_input': {'input': yama}, 'cwd': str(self.home)}
+        env = dict(os.environ, HOME=str(self.home))
+        sonuc = subprocess.run([sys.executable, '-I', '-B', str(KOK / 'bin/koru.py'), 'codex'],
+                               input=json.dumps(girdi), capture_output=True, text=True, env=env)
+        self.assertEqual(sonuc.stdout.strip(), '')
 
     def test_sahip_komutu_olmayan_serbest(self):
         for komut in ('hafiza oneriler', 'hafiza durum', 'git status', 'git add bin/hafiza bin/tasi.py',

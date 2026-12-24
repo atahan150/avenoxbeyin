@@ -24,8 +24,10 @@ ROOTS = (BRAIN/'kasa', BRAIN/'avenox', BRAIN/'bekci',
 PATCH = re.compile(r'^\*\*\* (?:Add File|Update File|Delete File|Move to):[ \t]*(.+)$', re.M)
 HAFIZA = re.compile(r'(?:^|[|;&\n])\s*(?:(?:~|\$HOME|' + re.escape(str(HOME)) + r')/\.local/bin/)?'
                     + araclar.hafiza_deseni() + r'(?:\s|<|$)')
-SAHIP = re.compile(r'(?:^|[\s/;&|("\'])hafiza\s+(?:tasi|oneri-ret|oneri-kabul)\b')
+SAHIP = re.compile(r'(?:^|[\s/;&|("\'`])hafiza\s+(?:tasi|oneri-ret|oneri-kabul)\b')
 SAHIP_REASON = 'Bu komut yalnız sahibin. Sahip kendi kabuğunda ! ile çalıştırır.'
+SHELL_TOOLS = ('bash', 'shell', 'execcommand', 'runcommand', 'runshellcommand', 'shellcommand',
+               'powershell', 'localshell', 'executecommand', 'terminal')
 REASON = 'Hafıza alanına doğrudan yazma kapalı. Kayıt için hafiza aracını kullan.'
 
 
@@ -187,8 +189,7 @@ def denied(event):
     cwd = absolute(args.get('workdir') or args.get('cwd') or args.get('workingdirectory') or '.', cwd)
     if tool.endswith('applypatch'):
         return patch_denied(args.get('patch') or args.get('input') or args.get('text') or args.get('patchtext') or '', cwd)
-    if tool in ('bash', 'shell', 'execcommand', 'runcommand', 'runshellcommand', 'shellcommand',
-                'powershell','localshell', 'executecommand', 'terminal'):
+    if tool in SHELL_TOOLS:
         return shell_denied(args.get('cmd') or args.get('command') or args.get('commandline')
                             or args.get('input') or '', cwd)
     if tool.endswith(('write', 'edit', 'writefile', 'writetofile', 'replacefilecontent',
@@ -201,17 +202,30 @@ def denied(event):
     return False
 
 
+def owner_match(text):
+    plain = re.sub(r'\\\n', '', text)
+    plain = re.sub(r'[\'"\\]', '', plain).replace('`', ' ')
+    return bool(SAHIP.search(text) or SAHIP.search(plain))
+
+
 def owner_only(event):
     """Sahip-yalnız alt komutlar hiçbir komut alanında geçmemeli."""
-    data = (event.get('toolCall') or {}).get('args') or event.get('tool_input') or event.get('toolInput') or {}
+    call = event.get('toolCall') or {}
+    tool = normalize(call.get('name') or event.get('tool_name') or event.get('toolName', ''))
+    data = call.get('args') or event.get('tool_input') or event.get('toolInput') or {}
+    fields = ('command', 'cmd', 'commandline')
+    if tool in SHELL_TOOLS:  # Dosya yazan araçların metni komut değildir.
+        fields += ('input',)
+        if not isinstance(data, dict):
+            data = {'input': data}
     if not isinstance(data, dict):
-        data = {'input': data}
+        return False
     for field, value in data.items():
-        if normalize(field) not in ('command', 'cmd', 'commandline', 'input'):
+        if normalize(field) not in fields:
             continue
         if isinstance(value, list) and all(isinstance(w, str) for w in value):
             value = ' '.join(value)
-        if isinstance(value, str) and SAHIP.search(value):
+        if isinstance(value, str) and owner_match(value):
             return True
     return False
 
