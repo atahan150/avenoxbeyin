@@ -7,9 +7,9 @@ from urllib.parse import urlsplit, parse_qs, quote
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import gece_kayit, gece, havuz, kes, notlar
 
-BOSTA_SN=900
+BOSTA_SN=1800
 GOVDE_SINIR=64*1024
-GECE_SAYISI=7
+PANEL_GECE=7
 MESGUL='Bekçi meşgul, biraz sonra yeniden dene.'
 BIRIM='avenox-panel.service'
 ESC=lambda v:html.escape(str(v),quote=True)
@@ -20,10 +20,14 @@ def _sha(raw):return hashlib.sha256(raw).hexdigest()
 def geceler(root):
     """Özeti olan en yeni 7 gece, yeniden eskiye."""
     out,gorulen=[],set()
-    for r in sorted((x for x in gece_kayit.satirlar(root) if x.get('tur')=='ozet'),key=lambda x:x.get('zaman',0),reverse=True):
-        if r.get('kosu') in gorulen:continue
-        gorulen.add(r.get('kosu'));out.append(r)
-        if len(out)==GECE_SAYISI:break
+    def zaman(x):
+        z=x.get('zaman')
+        return z if isinstance(z,(int,float)) and not isinstance(z,bool) else 0
+    ozetler=[x for x in gece_kayit.satirlar(root) if isinstance(x,dict) and x.get('tur')=='ozet' and isinstance(x.get('kosu'),str) and x['kosu']]
+    for r in sorted(ozetler,key=zaman,reverse=True):
+        if r['kosu'] in gorulen:continue
+        gorulen.add(r['kosu']);out.append(r)
+        if len(out)==PANEL_GECE:break
     return out
 
 def _baslik(root,kimlik):
@@ -43,7 +47,7 @@ def _fark(root,r):
     return '\n'.join(satirlar) or 'Fark yok.',True
 
 def _geri_alinabilir(r):
-    return r.get('durum') in ('uygulandi','hata') and r.get('karar') in ('kisalt','arsiv') and r.get('eski_dosya') and r.get('sonuc_sha')
+    return r.get('durum') in ('uygulandi','hata') and r.get('karar') in ('kisalt','arsiv') and r.get('eski_dosya') and r.get('sonuc_sha') and r.get('id')
 
 # --- sayfa ---
 CSS="""body{font:16px/1.5 system-ui,sans-serif;max-width:60rem;margin:1rem auto;padding:0 1rem;color:#222;background:#fafafa}
@@ -72,7 +76,7 @@ def _sayfa(root,secili,ileti):
     if not liste:s.append('<p>Henüz gece bakımı yapılmadı.</p>')
     s.append('<ul class="gece">')
     for g in liste:
-        sy=g.get('sayilar') or {}
+        sy=g.get('sayilar') if isinstance(g.get('sayilar'),dict) else {}
         ozet=', '.join(f'{ad} {sy.get(k,0)}' for k,ad in (('taranan','taranan'),('dokunma','dokunma'),('kisalt','kısaltma'),('arsiv','arşiv'),('atlanan','atlanan'),('kota','kota'),('hata','hata'),('private','gizli')))
         if sy.get('durduruldu'):ozet+=', durduruldu'
         ad='secili' if g['kosu']==secili else ''
@@ -98,8 +102,8 @@ def _sayfa(root,secili,ileti):
     return '\n'.join(s)
 
 def _degisiklikler(root,kosu,donuk):
-    satirlar=[r for r in gece_kayit.satirlar(root) if r.get('tur')!='ozet']
-    geri={x.get('ref') for x in satirlar if x.get('durum')=='geri_alindi'}
+    satirlar=[r for r in gece_kayit.satirlar(root) if isinstance(r,dict) and r.get('tur')!='ozet']
+    geri={x['ref'] for x in satirlar if x.get('durum')=='geri_alindi' and isinstance(x.get('ref'),str) and x['ref']}
     s=[f'<h2>Gece {ESC(kosu)}</h2>']
     dokunma=[]
     kartlar=0
@@ -168,24 +172,28 @@ class Isleyici(BaseHTTPRequestHandler):
         return bool(m and jeton and secrets.compare_digest(m.value.encode(),jeton.encode()))
 
     def do_GET(self):
-        self.server.son=self.server.saat()
         u=urlsplit(self.path)
         q=parse_qs(u.query)
-        if u.path!='/':return self._red(404,'Yok.') if self._cerez_dogru() else self._red()
+        if u.path!='/':
+            if not self._cerez_dogru():return self._red()
+            self.server.son=self.server.saat()
+            return self._red(404,'Yok.')
         if 'k' in q:
             a=self.server.anahtar
             if a is not None and secrets.compare_digest(q['k'][0].encode(),a.encode()):
                 self.server.anahtar=None
+                self.server.son=self.server.saat()
                 self.server.jeton=secrets.token_urlsafe(32)
                 return self._yonlendir('/',[('Set-Cookie',f'oturum={self.server.jeton}; HttpOnly; SameSite=Strict; Path=/')])
             return self._red()
         if not self._cerez_dogru():return self._red()
+        self.server.son=self.server.saat()
         sayfa=_sayfa(self.server.root,q.get('gece',[None])[0],q.get('ileti',[''])[0])
         self._gonder(200,sayfa.encode())
 
     def do_POST(self):
-        self.server.son=self.server.saat()
         if not self._cerez_dogru():return self._red()
+        self.server.son=self.server.saat()
         port=self.server.server_address[1]
         if self.headers.get('Host')!=f'127.0.0.1:{port}' or self.headers.get('Origin')!=f'http://127.0.0.1:{port}':return self._red()
         try:n=int(self.headers.get('Content-Length') or 0)

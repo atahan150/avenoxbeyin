@@ -1,4 +1,4 @@
-import sys, io, json, os, socket, shutil, tempfile, threading, unittest, http.client, subprocess, importlib.util
+import sys, io, json, socket, shutil, tempfile, threading, unittest, http.client, subprocess, importlib.util
 from datetime import datetime
 from contextlib import redirect_stdout, redirect_stderr
 from importlib.machinery import SourceFileLoader
@@ -9,7 +9,7 @@ BIN=Path(__file__).resolve().parents[1]/'bin'
 sys.path.insert(0,str(BIN))
 from tests.test_yonet import Taban, ob
 from tests import test_gece
-import notlar, yonet, kes, gece, gece_kayit, havuz, panel
+import notlar, kes, gece, gece_kayit, havuz, panel
 
 def _hafiza():
     l=SourceFileLoader('hafiza_panel_modul',str(BIN/'hafiza'))
@@ -149,6 +149,16 @@ class Sayfa(PanelTaban):
         c=self.giris()
         self.assertNotIn('Geri al',self.istek('GET','/',cerez=c)[2])
         self.assertIn('Geri al',self.istek('GET','/?gece=k1',cerez=c)[2])
+    def test_garip_defter_satirlari_cokmez(self):
+        n,_,s=self.kisalt_satiri()
+        for r in (dict(tur='ozet',zaman=5,sayilar={}),dict(tur='ozet',kosu='g1',zaman=None,sayilar={}),
+                  dict(tur='ozet',kosu='g2',zaman='dun',sayilar='x'),dict(tur='ozet',kosu='g3',zaman=7,sayilar=[1]),
+                  dict(kosu='k1',kimlik='notes/a.md',karar='arsiv',durum='uygulandi',eski_dosya='x',sonuc_sha='y',gerekce='g'),
+                  dict(kosu='k1',kimlik='x',durum='geri_alindi',ref=None),dict(kosu='k1',durum='geri_alindi')):
+            gece_kayit.ekle(self.root,r)
+        c=self.giris()
+        for yol in ('/','/?gece=g2','/?gece=k1'):
+            self.assertEqual(self.istek('GET',yol,cerez=c)[0],200,yol)
     def test_klasorsuz_listesi(self):
         self.gece_notu('notes/b.md','arandiginda','# B\n',proje=str(self.tmp/'yok-klasor'))
         _,_,b=self.istek('GET','/',cerez=self.giris())
