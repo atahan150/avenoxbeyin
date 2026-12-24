@@ -108,6 +108,14 @@ def run(root,args):
                     print(e,file=sys.stderr)
                     return 2
         print('Geri alındı:',args[1])
+    elif cmd=='panel':
+        import panel
+        panel.baslat(root,systemd_run=panel.calistir,ac=panel.ac)
+        print('Panel açıldı')
+    elif cmd=='panel-kapat':
+        import panel
+        panel.durdur(panel.calistir)
+        print('Panel kapatıldı')
     elif cmd=='durdur':
         import baglam
         try:baglam.stop()
