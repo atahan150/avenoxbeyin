@@ -83,6 +83,10 @@ def _geri_taze_mi(root,r):
         n=notlar.oku(Path(root)/'vault',r['kimlik'])
         simdi=_sha(n.yol.read_bytes())
         if r.get('karar')=='arsiv' and not notlar.arsivde(n):return False
+        if r.get('karar')=='kisalt':
+            eski=(Path(root)/r['eski_dosya']).resolve()
+            eski.relative_to((Path(root)/'state/gece/eski').resolve())
+            eski.read_bytes()
     except Exception:return False
     return simdi==r.get('sonuc_sha')
 
@@ -117,14 +121,15 @@ def _cumle(g):
     sy=g.get('sayilar') if isinstance(g.get('sayilar'),dict) else {}
     c=lambda k:_sayi(sy.get(k))
     taranan=c('taranan')
-    bakilan=sum(c(k) for k in ('dokunma','kisalt','arsiv','atlanan','kota','hata','private'))
-    yarim=bool(g.get('yarida')) or bool(c('durduruldu')) or bakilan<taranan
+    bakilan=sum(c(k) for k in ('dokunma','kisalt','arsiv','atlanan','hata','private'))  # kota: okunmadı
+    yarim=bool(g.get('yarida')) or bool(c('durduruldu')) or bakilan<taranan or bool(c('kota'))
     parcalar=[]
     if bakilan:
         parcalar=[f"{_ek(c('dokunma'),'yonelme')} dokunulmadı"]
         if c('kisalt'):parcalar.append(f"{_ek(c('kisalt'),'iyelik')} düzeltildi")
         for k,tur,m in (('arsiv','iyelik','arşivlendi'),('atlanan','iyelik','atlandı'),('kota','bulunma','kota doldu'),('hata','bulunma','hata'),('private','iyelik','gizli olduğu için okunmadı')):
             if c(k):parcalar.append(f'{_ek(c(k),tur)} {m}')
+    if not bakilan and c('kota'):parcalar=[f"{_ek(c('kota'),'bulunma')} kota doldu"]
     ayrinti=f": {', '.join(parcalar)}" if parcalar else ''
     if taranan==0 and not bakilan:s='Gözden geçirilen not yok.'
     elif yarim:s=f"{taranan} not seçildi, {_ek(bakilan,'iyelik')} gözden geçirildi{ayrinti}."
@@ -425,7 +430,10 @@ def _degisiklikler(root,kosu,donuk,etiket=None,cumle='',eski_gece=False):
                 else:rozet=[(DURUM_SINIF.get(durum,'') if isinstance(durum,str) else '',str(_ad(DURUM_AD,durum)) if durum else 'Bilinmiyor')];rozet.insert(0,('',str(_ad(KARAR_AD,r.get('karar')))))
             if _geri_alinabilir(r):
                 if _geri_taze_mi(root,r):icerik+=_form('/geri',dict(kayit=r['id'],gece=kosu),GERI_METIN[r['karar']],donuk,sinif='ikincil')
-                else:icerik+=f'<p class="soluk">{ESC(BAYAT)}</p>'
+                else:
+                    for eski_ileti in ('Not sonradan değişti.','Not arşivde değil.','Fark okunamadı.','Not okunamadı.','Eski metin okunamadı.'):
+                        icerik=icerik.replace(f'<p class="soluk">{eski_ileti}</p>','')
+                    icerik+=f'<p class="soluk">{ESC(BAYAT)}</p>'
         rz=''.join(f'<span class="rozet {ESC(c)}">{ESC(m)}</span>' for c,m in rozet)
         kid=f' id="kart-{ESC(r["id"])}"' if isinstance(r.get('id'),str) and r['id'] else ''
         kartlar.setdefault(grup,[]).append(f'<div class="kart"{kid}><div class="kart-ust"><strong>{ESC(baslik)}</strong>{rz}</div><p class="soluk">Neden: {ESC(r.get("gerekce",""))}</p>{icerik}</div>')
