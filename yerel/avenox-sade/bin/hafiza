@@ -52,10 +52,9 @@ def run(root,args):
         if not rows:print('Bekleyen öneri yok.')
     elif cmd in ('oneri-ret','oneri-kabul'):
         if kes.donuk(root):print(kes.DONDURMA_METNI);return 2
-        if cmd=='oneri-ret':
-            require(len(args)>=3)
-        else:
-            require(len(args)==3)
+        if len(args)<3 or (cmd=='oneri-kabul' and len(args)!=3):
+            print('Kullanım: hafiza oneri-ret <kimlik> <gerekçe>' if cmd=='oneri-ret' else 'Kullanım: hafiza oneri-kabul <kimlik> proje|genel',file=sys.stderr)
+            return 2
         with (root/'write.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             with (root/'commit.lock').open('a') as lock2:

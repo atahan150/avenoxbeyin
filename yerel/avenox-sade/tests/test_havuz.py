@@ -1,8 +1,10 @@
-import sys, json, shutil, tempfile, unittest
+import sys, io, json, shutil, tempfile, unittest, importlib.machinery, importlib.util
+from contextlib import redirect_stdout, redirect_stderr
+from unittest import mock
 from pathlib import Path
 BIN=Path(__file__).resolve().parents[1]/'bin'
 sys.path.insert(0,str(BIN))
-import istemci, havuz
+import istemci, havuz, kes
 
 class Taban(unittest.TestCase):
     def setUp(self):
@@ -81,5 +83,60 @@ class HavuzSinavi(Taban):
         self.yaz_not('a.md',str(var));self.yaz_not('b.md',yok);self.yaz_not('c.md',yok)
         self.yaz_not('d.md',yok,durum='arsiv',alt='archive')
         self.assertEqual(havuz.klasorsuz(self.root),{yok:2})
+
+def yukle():
+    l=importlib.machinery.SourceFileLoader('hafiza_cli',str(BIN/'hafiza'))
+    m=importlib.util.module_from_spec(importlib.util.spec_from_loader('hafiza_cli',l))
+    l.exec_module(m)
+    return m
+
+class KomutSinavi(Taban):
+    def setUp(self):
+        super().setUp()
+        self.cli=yukle()
+        for p in (mock.patch.object(Path,'home',return_value=self.tmp/'home'),mock.patch.object(Path,'cwd',return_value=self.tmp)):
+            p.start();self.addCleanup(p.stop)
+    def calis(self,*a):
+        o,e=io.StringIO(),io.StringIO()
+        with redirect_stdout(o),redirect_stderr(e):kod=self.cli.run(self.root,list(a))
+        return kod,o.getvalue(),e.getvalue()
+    def test_oneriler_bekleyen_ve_hepsi(self):
+        self.assertEqual(self.calis('oneriler'),(0,'Bekleyen öneri yok.\n',''))
+        a=self.satir(text='bir',title='Bir başlık');b=self.satir(text='iki',title='İki başlık',proje=None,time=2000)
+        havuz.ret(self.root,a,'olmaz')
+        kod,o,_=self.calis('oneriler')
+        self.assertEqual(kod,0);self.assertIn(b,o);self.assertNotIn(a,o)
+        self.assertIn('proje bilinmiyor bekliyor İki başlık — r',o)
+        o=self.calis('oneriler','--hepsi')[1]
+        self.assertIn(f'{a} ',o);self.assertIn(' ret Bir başlık — r',o);self.assertIn(' bekliyor ',o)
+    def test_ret_komutu(self):
+        i=self.satir()
+        self.assertEqual(self.calis('oneri-ret',i,'uygun','değil'),(0,f'Reddedildi: {i}\n',''))
+        self.assertEqual(havuz.kararlar(self.root)[i]['reason'],'uygun değil')
+    def test_kabul_komutu(self):
+        i=self.satir(title='Komut başlığı')
+        self.assertEqual(self.calis('oneri-kabul',i,'genel'),(0,f'Kabul edildi: {i} → notes/Komut başlığı.md\n',''))
+    def test_havuz_hatasi_stderr(self):
+        self.assertEqual(self.calis('oneri-kabul','yok12345','genel'),(2,'','Öneri bulunamadı.\n'))
+    def test_kullanim(self):
+        self.assertEqual(self.calis('oneri-ret','abc'),(2,'','Kullanım: hafiza oneri-ret <kimlik> <gerekçe>\n'))
+        self.assertEqual(self.calis('oneri-kabul','abc'),(2,'','Kullanım: hafiza oneri-kabul <kimlik> proje|genel\n'))
+        self.assertEqual(self.calis('oneri-kabul','abc','genel','x')[0],2)
+    def test_dondurma(self):
+        i=self.satir()
+        kes.dondur(self.root)
+        self.addCleanup(kes.coz,self.root)
+        for a in (('oneri-ret',i,'g'),('oneri-kabul',i,'genel')):
+            self.assertEqual(self.calis(*a),(2,kes.DONDURMA_METNI+'\n',''))
+        self.assertFalse((self.root/'pool-kararlar.jsonl').exists())
+    def test_durum_klasorsuz(self):
+        yok=str(self.tmp/'yok')
+        self.yaz_not('a.md',yok);self.yaz_not('b.md',yok)
+        kod,o,_=self.calis('durum')
+        self.assertEqual(kod,0)
+        satirlar=o.splitlines()
+        self.assertTrue(satirlar[0].startswith('Avenox | Opus'))
+        self.assertEqual(satirlar[1:],['Klasörü bulunamayan notlar:',f'  {yok}: 2'])
+        self.assertEqual(len(self.calis('durum')[1].splitlines()),3)
 
 if __name__=='__main__':unittest.main()
