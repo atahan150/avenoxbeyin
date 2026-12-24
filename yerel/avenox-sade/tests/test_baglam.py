@@ -33,8 +33,8 @@ class Taban(unittest.TestCase):
     def yaz(self, satirlar):
         self.dokum.write_text(''.join(json.dumps(s) + '\n' for s in satirlar))
 
-    def sahip(self, metin, sid=SID, **ek):
-        return dict(type='user', sessionId=sid, cwd=str(self.a),
+    def sahip(self, metin, sid=SID, cwd=None, **ek):
+        return dict(type='user', sessionId=sid, cwd=str(cwd or self.a),
                     message=dict(role='user', content=metin), **ek)
 
     def bagla(self, stamp=None, kimlik=None, sid=SID):
@@ -52,6 +52,12 @@ class Taban(unittest.TestCase):
 class Okuma(Taban):
     def test_baska_klasordeki_mesaj_gorunur(self):
         self.yaz([self.sahip('bir'), self.sahip('iki')])
+        self.bagla()
+        with mock.patch.object(Path, 'cwd', return_value=self.b):
+            self.assertEqual(baglam.get(), (SID, ['bir', 'iki']))
+
+    def test_klasor_degisince_yazilan_mesaj_gorunur(self):
+        self.yaz([self.sahip('bir'), self.sahip('iki', cwd=self.b)])
         self.bagla()
         with mock.patch.object(Path, 'cwd', return_value=self.b):
             self.assertEqual(baglam.get(), (SID, ['bir', 'iki']))
