@@ -541,6 +541,18 @@ class PanelV3(PanelTaban):
         self.assertNotIn('"',h['Location']);self.assertNotIn('<',h['Location'])
         self.assertIn('%0D%0A',urlsplit(h['Location']).fragment)
 
+    def test_uzun_duzenlenen_paragraf_katlanmaz(self):
+        govde=' '.join(f'kelime{i}' for i in range(45))+' ESKIKELIME '+' '.join(f'son{i}' for i in range(45))
+        self.assertGreater(len(govde),400)
+        n,s=self.satir(f'# T\n\n{govde}\n',lambda m:m.replace('ESKIKELIME','YENIKELIME'));self.ozet(kisalt=1,taranan=1)
+        b=self.sayfa()
+        self.assertNotIn('Eski metnin tamamını göster',b);self.assertNotIn('class="once uzun"',b)
+        self.assertIn('<del>ESKIKELIME</del>',b);self.assertIn('<ins>YENIKELIME</ins>',b)
+    def test_referrer_policy_origin_null_olmasin(self):
+        # no-referrer olursa Chromium form POST'ta "Origin: null" yollar ve Origin denetimi tüm POST'ları reddeder
+        c=self.giris();k,h,_=self.istek('GET','/',cerez=c)
+        self.assertEqual(h['Referrer-Policy'],'same-origin')
+        self.assertEqual(self.istek('POST','/ret',dict(oneri='a',gerekce='x'),c,origin='null')[0],403)  # katı denetim korunur
     def test_alt_bilgi_ve_boyutlar(self):
         b=self.sayfa()
         self.assertEqual(b.count('Panel 30 dakika işlem yapılmazsa kapanır. Gece bakımı devam eder.'),2)

@@ -162,12 +162,12 @@ def _paragraflar(m):
 UZUN_SILINTI=400
 ONIZLEME=300
 
-def _onsonra(once,sonra,sinif,once_duz=None):
+def _onsonra(once,sonra,sinif,once_duz=None,silinen=None):
     """Önce/Sonra blokları; boş taraf gösterilmez. once_duz: Önce'nin düz metni; 400 karakterden uzunsa özet + katlanmış tam metin."""
     bl=[]
     if once:
         duz=(once_duz or '').strip()
-        if len(duz)>UZUN_SILINTI:
+        if (len(duz) if silinen is None else silinen)>UZUN_SILINTI:
             ilk=duz[:ONIZLEME]
             if ' ' in ilk:ilk=ilk.rsplit(' ',1)[0]
             ic=f'<div class="m">{ESC(ilk)}…</div><details class="tam"><summary>Eski metnin tamamını göster</summary><div class="m">{once}</div></details>'
@@ -178,7 +178,7 @@ def _onsonra(once,sonra,sinif,once_duz=None):
 
 def _alan_blogu(ad,eski,yeni):
     yok='<span class="soluk">(yok)</span>'
-    return f'<div class="alan"><h4>{ESC(ad)}</h4>{_onsonra(ESC(eski) if eski else yok,ESC(yeni) if yeni else yok,"satir",eski)}</div>'
+    return f'<div class="alan"><h4>{ESC(ad)}</h4>{_onsonra(ESC(eski) if eski else yok,ESC(yeni) if yeni else yok,"satir",eski,len((eski or '').strip()))}</div>'
 
 def _govde_blogu(eski,yeni):
     """Yalnız değişen paragraflar, kelime düzeyinde vurgulu."""
@@ -197,7 +197,9 @@ def _govde_blogu(eski,yeni):
                 else:p,q=p[:h],q[:h]
                 kesildi=True
             kalan-=len(p)+len(q)
-            bloklar.append(_onsonra(*_kelime_farki(p,q),'govde',p))
+            o,n=_kelime_farki(p,q)
+            silinen=sum(len(html.unescape(m)) for m in re.findall(r'<del>(.*?)</del>',o,re.S))
+            bloklar.append(_onsonra(o,n,'govde',p,silinen))
         if kesildi:break
     s=['<div class="alan"><h4>Metin</h4>']+bloklar
     if kesildi:s.append('<p class="soluk">(devamı kısaltıldı)</p>')
@@ -474,7 +476,7 @@ class Isleyici(BaseHTTPRequestHandler):
         self.send_header('Content-Type',tur)
         self.send_header('Content-Length',str(len(govde)))
         self.send_header('Cache-Control','no-store')
-        self.send_header('Referrer-Policy','no-referrer')
+        self.send_header('Referrer-Policy','same-origin')  # no-referrer: Chromium form POST'ta Origin: null yollar, Origin denetimi hepsini reddeder
         self.send_header('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
         for a,b in ek:self.send_header(a,b)
         self.end_headers()
