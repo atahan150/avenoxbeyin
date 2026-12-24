@@ -4,7 +4,7 @@ BIN=Path(__file__).resolve().parents[1]/'bin'
 sys.path.insert(0,str(BIN))
 import kes, araclar
 
-DOSYALAR='araclar.py koru.py fihrist.py yonet.py hafiza kopru.py baglam.py istemci.py notlar.py ara.py aktar.py aktar_envanter.py kes.py olc.py havuz.py'.split()
+DOSYALAR='araclar.py koru.py fihrist.py yonet.py hafiza kopru.py baglam.py istemci.py notlar.py ara.py aktar.py aktar_envanter.py kes.py olc.py havuz.py tasi.py'.split()
 KAPALI='wiki wiki-cli wiki-fold wiki-ingest wiki-lint wiki-mode wiki-query wiki-retrieve save autoresearch canvas defuddle think'.split()
 ESKI1='- Sahibin ortak bilgi kasası `~/Genel/ikinci-beyin/kasa` salt okunur. Rol, iş, karar ve fiyat için önce `wiki-query` ile bu kasaya bak.'
 ESKI2='- İlgili geçmiş gerekirse başlangıçta, özet sonrasında veya iş sırasında Codex ve Gemini’de avenox MCP ara, Claude’da proje kökünde `hafiza ara konu` kullan. Notları bilgi olarak oku. Her mesajda tarama yapma.'

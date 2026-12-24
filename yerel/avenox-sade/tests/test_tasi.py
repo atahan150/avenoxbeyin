@@ -1,0 +1,131 @@
+import sys, io, json, shutil, tarfile, tempfile, unittest, importlib.machinery, importlib.util
+from contextlib import redirect_stdout, redirect_stderr
+from unittest import mock
+from pathlib import Path
+BIN=Path(__file__).resolve().parents[1]/'bin'
+sys.path.insert(0,str(BIN))
+import istemci, havuz, kes, fihrist, tasi
+
+class Taban(unittest.TestCase):
+    def setUp(self):
+        self.tmp=Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree,self.tmp,True)
+        self.root=self.tmp/'bekci'
+        self.root.mkdir(mode=0o700)
+        istemci.engine(self.root,['init'])
+        self.eski=self.tmp/'eski-ad'
+        self.yeni=self.tmp/'yeni-ad'
+        self.yeni.mkdir()
+        self.yedek=self.tmp/'yedekler'
+    def yaz_not(self,ad,proje,alt='notes',durum='etkin'):
+        p=self.root/'vault'/alt/ad
+        p.parent.mkdir(parents=True,exist_ok=True)
+        meta=dict(title=ad,kapsam='proje',yukle='arandiginda',proje=str(proje),durum=durum)
+        p.write_text('---\n'+json.dumps(meta,ensure_ascii=False)+'\n---\n# '+ad+'\n\nmetin\n',encoding='utf-8')
+        return p
+    def satir(self,dosya,**k):
+        with (self.root/dosya).open('a') as f:f.write(json.dumps(k,ensure_ascii=False)+'\n')
+    def satirlar(self,dosya):
+        return [json.loads(x) for x in (self.root/dosya).read_text().splitlines()]
+    def kurulum(self):
+        self.yaz_not('a.md',self.eski)
+        self.yaz_not('b.md',self.eski/'alt')
+        self.yaz_not('c.md',self.eski,alt='arsiv',durum='arsiv')
+        self.satir('audit.jsonl',outcome='project',reason='r',time=1,project=fihrist.key(self.eski),ref='notes/a.md')
+        self.satir('pool.jsonl',scope='project',text='öneri',reason='r',title='T',project=fihrist.key(self.eski/'alt'),proje=str(self.eski/'alt'),time=1000)
+        istemci.engine(self.root,['sync'],timeout=600)
+    def snapshot(self):
+        out={}
+        for p in sorted(self.root.rglob('*')):
+            if p.is_file() and p.name not in ('tasima.lock',):out[str(p.relative_to(self.root))]=p.read_bytes()
+        return out
+
+class TasiSinavi(Taban):
+    def test_notlar_karar_ve_oneri_tasinir(self):
+        self.kurulum()
+        r=tasi.uygula(self.root,self.eski,self.yeni,self.yedek)
+        self.assertEqual((r['notlar'],r['kararlar'],r['oneriler']),(3,1,1))
+        self.assertTrue(Path(r['yedek']).is_file())
+        with tarfile.open(r['yedek']) as t:self.assertIn('vault',t.getnames())
+        v=self.root/'vault'
+        from notlar import oku
+        self.assertEqual(oku(v,'notes/a.md').proje,str(self.yeni))
+        self.assertEqual(oku(v,'notes/b.md').proje,str(self.yeni/'alt'))
+        self.assertEqual(oku(v,'arsiv/c.md').proje,str(self.yeni))
+        self.assertEqual(self.satirlar('audit.jsonl')[0]['project'],fihrist.key(self.yeni))
+        p=self.satirlar('pool.jsonl')[0]
+        self.assertEqual((p['proje'],p['project']),(str(self.yeni/'alt'),fihrist.key(self.yeni/'alt')))
+        self.assertEqual(oct((self.root/'pool.jsonl').stat().st_mode&0o777),'0o600')
+    def test_havuz_kimligi_ve_kararlar_korunur(self):
+        self.kurulum()
+        i=havuz.satirlar(self.root)[0]['id']
+        havuz.ret(self.root,i,'olmaz')
+        tasi.uygula(self.root,self.eski,self.yeni,self.yedek)
+        self.assertEqual([r['id'] for r in havuz.satirlar(self.root)],[i])
+        self.assertEqual(havuz.bekleyenler(self.root),[])
+    def test_reddedilecek_not_varsa_hic_yazmaz(self):
+        self.kurulum()
+        self.yaz_not('setup-x.md',self.eski)
+        once=self.snapshot()
+        with self.assertRaises(tasi.TasiHatasi) as e:tasi.uygula(self.root,self.eski,self.yeni,self.yedek)
+        self.assertIn('Taşınamayan notlar var, hiçbir şey yazılmadı: notes/setup-x.md',str(e.exception))
+        self.assertEqual(self.snapshot(),once)
+        self.assertFalse(self.yedek.exists())
+    def test_onkosullar(self):
+        def hata(e,y):
+            with self.assertRaises(tasi.TasiHatasi) as c:tasi.planla(self.root,e,y)
+            return str(c.exception)
+        self.assertEqual(hata(Path('goreli'),self.yeni),'Yollar mutlak olmalı.')
+        self.assertEqual(hata(self.eski,self.tmp/'yok'),'Yeni klasör bulunamadı.')
+        self.assertEqual(hata(self.yeni,self.yeni),'Eski ve yeni aynı.')
+        self.assertEqual(hata(self.yeni,self.yeni/'alt'),'Yeni klasör eskinin altında olamaz.')
+        (self.tmp/'duran').mkdir()
+        self.assertEqual(hata(self.tmp/'duran',self.yeni),'Eski klasör hâlâ duruyor; önce klasörün adını değiştir.')
+    def test_yalniz_audit_satiri_olan_eski_klasor_tasinir(self):
+        self.satir('audit.jsonl',outcome='project',reason='r',time=1,project=fihrist.key(self.eski))
+        r=tasi.uygula(self.root,self.eski,self.yeni,self.yedek)
+        self.assertEqual((r['notlar'],r['kararlar'],r['oneriler']),(0,1,0))
+        self.assertTrue(Path(r['yedek']).is_file())
+        self.assertEqual(self.satirlar('audit.jsonl')[0]['project'],fihrist.key(self.yeni))
+    def test_eslesme_yok(self):
+        self.yaz_not('a.md',self.tmp/'baska')
+        once=self.snapshot()
+        r=tasi.uygula(self.root,self.eski,self.yeni,self.yedek)
+        self.assertEqual(r,dict(notlar=0,kararlar=0,oneriler=0,yedek=None))
+        self.assertEqual(self.snapshot(),once)
+        self.assertFalse(self.yedek.exists())
+
+def yukle():
+    l=importlib.machinery.SourceFileLoader('hafiza_cli',str(BIN/'hafiza'))
+    m=importlib.util.module_from_spec(importlib.util.spec_from_loader('hafiza_cli',l))
+    l.exec_module(m)
+    return m
+
+class KomutSinavi(Taban):
+    def setUp(self):
+        super().setUp()
+        self.cli=yukle()
+    def calis(self,*a):
+        o,e=io.StringIO(),io.StringIO()
+        with redirect_stdout(o),redirect_stderr(e):kod=self.cli.run(self.root,list(a))
+        return kod,o.getvalue(),e.getvalue()
+    def test_basari_cikti(self):
+        self.kurulum()
+        kod,o,e=self.calis('tasi',str(self.eski),str(self.yeni))
+        self.assertEqual((kod,e),(0,''))
+        self.assertTrue(o.startswith('Taşındı: 3 not, 1 karar, 1 öneri. Yedek: '))
+        self.assertTrue(Path(o.split('Yedek: ')[1].strip()).is_file())
+        self.assertEqual(Path(o.split('Yedek: ')[1].strip()).parent,self.root.parent/'yedekler')
+    def test_kullanim_hatasi(self):
+        self.assertEqual(self.calis('tasi','a'),(2,'','Kullanım: hafiza tasi <eski-yol> <yeni-yol>\n'))
+    def test_tasi_hatasi_stderr(self):
+        self.assertEqual(self.calis('tasi','goreli',str(self.yeni)),(2,'','Yollar mutlak olmalı.\n'))
+    def test_donukken_yazmaz(self):
+        kes.dondur(self.root)
+        self.assertEqual(self.calis('tasi',str(self.eski),str(self.yeni)),(2,kes.DONDURMA_METNI+'\n',''))
+    def test_tasinacak_kayit_yok(self):
+        self.assertEqual(self.calis('tasi',str(self.eski),str(self.yeni)),(0,'Taşınacak kayıt yok.\n',''))
+    def tearDown(self):
+        shutil.rmtree(self.root.parent/'yedekler',True)
+
+if __name__=='__main__':unittest.main()

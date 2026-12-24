@@ -4,7 +4,7 @@ import sys, os, json, fcntl, time
 from pathlib import Path
 from datetime import datetime
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import ara,kes,havuz
+import ara,kes,havuz,tasi
 from yonet import manage,notes,project_key,require,Sensitive,safe
 
 ROOT=Path.home()/'Genel/ikinci-beyin/bekci'
@@ -69,6 +69,21 @@ def run(root,args):
                 except havuz.HavuzHatasi as e:
                     print(e,file=sys.stderr)
                     return 2
+    elif cmd=='tasi':
+        if kes.donuk(root):print(kes.DONDURMA_METNI);return 2
+        if len(args)!=3:
+            print('Kullanım: hafiza tasi <eski-yol> <yeni-yol>',file=sys.stderr)
+            return 2
+        with (root/'write.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with (root/'commit.lock').open('a') as lock2:
+                fcntl.flock(lock2,fcntl.LOCK_EX)
+                try:r=tasi.uygula(root,Path(args[1]),Path(args[2]),root.parent/'yedekler')
+                except tasi.TasiHatasi as e:
+                    print(e,file=sys.stderr)
+                    return 2
+        if not r['yedek']:print('Taşınacak kayıt yok.')
+        else:print(f"Taşındı: {r['notlar']} not, {r['kararlar']} karar, {r['oneriler']} öneri. Yedek: {r['yedek']}")
     elif cmd=='durdur':
         import baglam
         try:baglam.stop()
