@@ -1,4 +1,5 @@
-import sys, json, shutil, tempfile, unittest
+import sys, os, json, shutil, tempfile, unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 BIN=Path(__file__).resolve().parents[1]/'bin'
@@ -55,6 +56,7 @@ class Taban(unittest.TestCase):
     def yarat(self,**k):
         a=dict(scope='project',text='Kısa karar metni',reason='r',load='arandiginda',ozet='-')
         a.update(k)
+        a.setdefault('title',next(l for l in a['text'].splitlines() if l.strip()).strip().lstrip('#').strip())
         r=self.review();r.call('search',dict(query='',page='1'))
         return self.karar(r,'create',a)
 
@@ -80,9 +82,9 @@ class Olustur(Taban):
         r=self.review();r.call('search',dict(query='',page='1'))
         for load,ozet in (('her-zaman','-'),('her-zaman','   '),('her-zaman','a'*121),('arandiginda','gereksiz')):
             with self.assertRaises(ValueError):
-                r.call('create',dict(scope='project',text='x',reason='r',load=load,ozet=ozet))
+                r.call('create',dict(scope='project',text='x',reason='r',load=load,ozet=ozet,title='Başlık'))
     def test_create_portal_yolu(self):
-        a=dict(scope='project',text='x',reason='y',load='arandiginda',ozet='-')
+        a=dict(scope='project',text='x',reason='y',load='arandiginda',ozet='-',title='Başlık')
         self.assertEqual(portal.tool(dict(name='create',arguments=a))[0],'create')
     def test_create_baslik_cakismasi(self):
         self.yarat(text='Aynı başlık')
@@ -90,17 +92,46 @@ class Olustur(Taban):
         self.assertTrue((self.v/'notes/Aynı başlık.md').exists())
         self.assertTrue((self.v/'notes/Aynı başlık (2).md').exists())
         self.esitle()
-    def test_create_baslik_diyez_ve_kelime_sinirinda_kesilir(self):
-        self.yarat(text='## Başlıklı not\n\ngövde')
-        self.assertTrue((self.v/'notes/Başlıklı not.md').exists())
-        self.assertEqual(notlar.oku(self.v,'notes/Başlıklı not.md').baslik,'Başlıklı not')
-        uzun=' '.join(['kelime%02d'%i for i in range(30)])
-        self.yarat(text=uzun+'\n\nson')
-        beklenen=uzun[:80].rsplit(None,1)[0]
-        self.assertLessEqual(len(beklenen),80);self.assertIn(beklenen.split()[-1],uzun.split())
-        self.assertEqual(notlar.oku(self.v,'notes/%s.md'%beklenen).baslik,beklenen)
-        self.yarat(text='b'*79+' son kelime')
-        self.assertTrue((self.v/('notes/'+'b'*79+'.md')).exists())
+    def test_create_baslik_alanindan(self):
+        uzun='Bu çok uzun tek bir cümledir '*6
+        self.yarat(text=uzun,title='Tam başlık')
+        n=notlar.oku(self.v,'notes/Tam başlık.md')
+        self.assertEqual(n.baslik,'Tam başlık')
+        self.assertIn('# Tam başlık\n\n'+uzun.strip(),n.govde)
+    def test_gecersiz_baslik_oturumu_dusurmez(self):
+        a=dict(scope='project',text='x',reason='y',load='arandiginda',ozet='-',title='')
+        self.assertEqual(portal.tool(dict(name='create',arguments=a))[0],'create')
+        r=self.review();r.call('search',dict(query='',page='1'))
+        for t in ('','   ','a'*81,'iki\nsatır','###'):
+            res=r.call('create',dict(a,title=t))
+            self.assertEqual(res,dict(status='invalid_title',message=yonet.BASLIK_KURALI))
+            self.assertIsNone(r.decision)
+        self.assertEqual(r.call('create',dict(a,title='Doğru'))['status'],'staged')
+        self.assertEqual(r.commit(),'project')
+    def test_oneri_satiri_proje_ve_baslik(self):
+        self.yarat(scope='suggestion',text='Öneri metni',title='Öneri başlığı')
+        satir=json.loads((self.root/'pool.jsonl').read_text().splitlines()[-1])
+        self.assertEqual(satir['proje'],str(self.cwd))
+        self.assertEqual(satir['title'],'Öneri başlığı')
+        self.assertEqual(satir['project'],yonet.project_key())
+    def test_zaman_satiri(self):
+        t=datetime(2026,12,24,1,5,tzinfo=timezone(timedelta(hours=3)))
+        self.assertEqual(yonet.zaman_satiri(t),'Şimdiki yerel tarih ve saat: 2026-12-24 01:05 (+03:00, Perşembe)')
+    def test_policy_bes_mesaj(self):
+        self.assertIn("İlk olarak history aracında boş sorguyla tüm sayfaları oku. Sahibin bu oturumdaki son en çok 5 mesajını görürsün, öncesini görmezsin. Gerekçende tüm geçmişi okuduğunu söyleme; kararını yalnız gördüğüne dayandır. Gördüğün mesajlarda dayanak yoksa 'son 5 mesajda dayanak yok' de.",yonet.POLICY)
+        self.assertTrue(yonet.POLICY.endswith(CUMLE))
+        h=next(t for t in portal.TOOLS if t['name']=='history')
+        self.assertIn('son en çok 5 mesaj',h['description'])
+    def test_yerel_bolge(self):
+        with mock.patch.object(os,'readlink',return_value='/usr/share/zoneinfo/Europe/Istanbul'):
+            self.assertEqual(istemci.yerel_bolge(),'Europe/Istanbul')
+            (self.home/'.claude').mkdir()
+            (self.home/'.claude/settings.json').write_text('{}')
+            (self.home/'.local/bin').mkdir(parents=True)
+            (self.home/'.local/bin/claude').write_text('')
+            self.assertEqual(istemci.command('x')[1]['TZ'],'Europe/Istanbul')
+        with mock.patch.object(os,'readlink',side_effect=OSError):
+            self.assertIsNone(istemci.yerel_bolge())
     def test_today_tercih(self):
         self.yarat(scope='today',text='Bugünlük tercih')
         n=notlar.oku(self.v,'notes/Bugünlük tercih.md')
