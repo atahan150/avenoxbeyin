@@ -9,6 +9,10 @@ from yonet import manage,notes,project_key,require,Sensitive,safe
 
 ROOT=Path.home()/'Genel/ikinci-beyin/bekci'
 
+def _reddet(e):
+    print(f'Hafıza önerisi kaydedilmedi: {e} Başarılı sayma.',file=sys.stderr)
+    return 2
+
 def run(root,args):
     require(root.is_dir() and root.resolve()==root and root.stat().st_uid==os.getuid() and not root.stat().st_mode&0o077)
     cmd=args[0] if args else 'durum'
@@ -34,12 +38,14 @@ def run(root,args):
             print(datetime.fromtimestamp(r['time']).isoformat(timespec='minutes'),r.get('outcome','öneri'),r.get('text',''),r['reason'])
     elif cmd=='durdur':
         import baglam
-        baglam.stop()
+        try:baglam.stop()
+        except baglam.OturumHatasi as e:return _reddet(e)
         print('Bu oturum için kayıt kapalı.')
     elif cmd=='oner':
         if kes.donuk(root):print(kes.DONDURMA_METNI);return 2
         import baglam
-        sid,human=baglam.get()
+        try:sid,human=baglam.get()
+        except baglam.OturumHatasi as e:return _reddet(e)
         require(bool(sid) and bool(human))
         raw=sys.stdin.buffer.read(8193)
         require(0<len(raw)<=8192)

@@ -22,6 +22,19 @@ _SKIP = re.compile(
     r'|orca orchestration (?:check|send|reply|ask)\b', re.I)
 
 
+NEDEN = dict(
+    bag_yok='`hafiza oner` komutunu kabukta doğrudan çalıştır; başka araçla sarma (ör. `bash -c`, betik içi).',
+    zaman='Bağ zaman aşımına uğradı; komutu yeniden çalıştır.',
+    kapali='Bu oturumda kayıt kapalı.',
+    dokum='Oturum dökümü doğrulanamadı.',
+    mesaj_yok='Oturumda sahip mesajı bulunamadı.')
+_GENEL = 'Oturum doğrulanamadı.'
+
+
+class OturumHatasi(ValueError):
+    """str(e) kullanıcıya gidecek tek cümledir."""
+
+
 def _check(ok):
     if not ok:
         raise ValueError('Oturum doğrulanamadı')
@@ -173,7 +186,7 @@ def _message(kind, row, sid, cwd):
                 body = raw.removeprefix('<USER_REQUEST>').partition('</USER_REQUEST>')[0]
                 if '<ADDITIONAL_METADATA>' not in body:
                     return body
-    elif (row.get('type') == 'user' and row.get('sessionId') == sid and row.get('cwd') == cwd):
+    elif (row.get('type') == 'user' and row.get('sessionId') == sid):
         msg = row.get('message', {})
         origin = row.get('origin')
         if isinstance(origin, dict):
@@ -192,29 +205,47 @@ def _stop(sid):
     return _RUN / ('stop-'+hashlib.sha256(sid.encode()).hexdigest())
 
 
+def _record(key):
+    if not (key.is_file() and not key.is_symlink()):
+        raise OturumHatasi(NEDEN['bag_yok'])
+    stamp, cwd, sid, path, identity = _exchange(key)
+    if not 0 <= time.monotonic() - stamp < 90:
+        raise OturumHatasi(NEDEN['zaman'])
+    return cwd, sid, path, identity
+
+
 def stop():
-    kind, key = _key()
-    stamp,cwd,sid,path,identity = _exchange(key)
-    _check(os.getenv(_ENV[kind],sid)==sid)
-    source,current=_source(kind,sid,path)
-    _check(identity==current and str(source)==path)
-    if kind=='codex':verify_codex(source,sid,cwd)
-    _check(0<=time.monotonic()-stamp<90 and cwd==str(Path.cwd()))
-    _stop(sid).touch(mode=0o600)
+    try:
+        kind, key = _key()
+        cwd, sid, path, identity = _record(key)
+        _check(os.getenv(_ENV[kind], sid) == sid)
+        source, current = _source(kind, sid, path)
+        if identity != current or str(source) != path:
+            raise OturumHatasi(NEDEN['dokum'])
+        if kind == 'codex':
+            verify_codex(source, sid, cwd)
+        _stop(sid).touch(mode=0o600)
+    except OturumHatasi:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, RuntimeError):
+        raise OturumHatasi(_GENEL) from None
 
 
 def get() -> tuple[str, list[str]]:
     try:
         kind, key = _key()
-        stamp, cwd, sid, path, identity = _exchange(key)
-        _check(0 <= time.monotonic() - stamp < 90 and cwd == str(Path.cwd()))
-        _check(os.getenv(_ENV[kind],sid)==sid and not _stop(sid).exists())
+        cwd, sid, path, identity = _record(key)
+        _check(os.getenv(_ENV[kind], sid) == sid)
+        if _stop(sid).exists():
+            raise OturumHatasi(NEDEN['kapali'])
         source, current = _source(kind, sid, path)
-        _check(str(source) == path and current == identity)
+        if str(source) != path or current != identity:
+            raise OturumHatasi(NEDEN['dokum'])
         messages = deque(maxlen=5)
         with source.open('rb') as stream:
             info = os.fstat(stream.fileno())
-            _check([info.st_dev, info.st_ino] == identity)
+            if [info.st_dev, info.st_ino] != identity:
+                raise OturumHatasi(NEDEN['dokum'])
             if kind == 'codex':
                 first = json.loads(stream.readline())
                 meta = first['payload']
@@ -242,7 +273,10 @@ def get() -> tuple[str, list[str]]:
                             batch.append(text.strip())
                 messages.extendleft(reversed(batch))
                 end=boundary
-        _check(messages)
+        if not messages:
+            raise OturumHatasi(NEDEN['mesaj_yok'])
         return sid, list(messages)
+    except OturumHatasi:
+        raise
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, RuntimeError):
-        raise ValueError('Oturum doğrulanamadı') from None
+        raise OturumHatasi(_GENEL) from None

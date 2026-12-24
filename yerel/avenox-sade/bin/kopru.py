@@ -12,6 +12,8 @@ for _a in araclar.ARACLAR:
     if not _a.oturum_ister:TOOLS[-1]['annotations']={'readOnlyHint':True}
 
 class Donuk(Exception):pass
+class Sebep(Exception):pass
+_ONEK='Hafıza önerisi kaydedilmedi:'
 
 def call(params):
     name=params['name']
@@ -43,6 +45,8 @@ def call(params):
     if 'konu' in arac.alanlar:cmd.append(args['konu'])
     p=subprocess.run(cmd,input=json.dumps(args,ensure_ascii=False),text=True,capture_output=True,env=env,timeout=165)
     if p.returncode==2 and p.stdout.strip()==kes.DONDURMA_METNI:raise Donuk(kes.DONDURMA_METNI)
+    err=p.stderr.strip() if isinstance(p.stderr,str) else ''
+    if p.returncode==2 and err.startswith(_ONEK):raise Sebep(err.splitlines()[0])
     if p.returncode:raise ValueError
     return p.stdout.strip()
 
@@ -67,6 +71,9 @@ def main():
                 failed=False
             except Donuk:
                 text=kes.DONDURMA_METNI
+                failed=True
+            except Sebep as e:
+                text=str(e)
                 failed=True
             except Exception:
                 text='Hafıza işlemi doğrulanamadı. Başarılı sayma, kullanıcıya bildir.'

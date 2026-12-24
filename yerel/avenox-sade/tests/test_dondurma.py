@@ -50,14 +50,24 @@ class Dondurma(Taban):
         from datetime import datetime
         datetime.fromisoformat((self.root/'state/tasima.lock').read_text().strip())
 
+class OneriHatasi(Taban):
+    def test_oner_oturum_hatasi_stderr_ve_cikis_2(self):
+        import baglam
+        err=io.StringIO()
+        get=mock.Mock(side_effect=baglam.OturumHatasi(baglam.NEDEN['kapali']))
+        with mock.patch.object(sys,'stderr',err):
+            code,out=self.oner(get,mock.Mock(side_effect=AssertionError))
+        self.assertEqual((code,out),(2,''))
+        self.assertEqual(err.getvalue(),'Hafıza önerisi kaydedilmedi: Bu oturumda kayıt kapalı. Başarılı sayma.\n')
+
 class Kopru(unittest.TestCase):
     def patches(self):
         return [mock.patch.object(kopru.baglam,n,mock.Mock(return_value=r)) for n,r in
             (('_parent',('codex',1)),('_source',(None,None)),('verify_codex',None),('capture',None))]
-    def cagri(self,rc,out):
+    def cagri(self,rc,out,err=''):
         ps=self.patches()
         for p in ps:p.start();self.addCleanup(p.stop)
-        run=mock.Mock(return_value=mock.Mock(returncode=rc,stdout=out))
+        run=mock.Mock(return_value=mock.Mock(returncode=rc,stdout=out,stderr=err))
         with mock.patch.object(kopru.subprocess,'run',run):
             return kopru.call(dict(name='oner',arguments=dict(text='a',rationale='b'),_meta=dict(threadId='t')))
     def test_kopru_dondurma_metni(self):
@@ -71,5 +81,17 @@ class Kopru(unittest.TestCase):
             with redirect_stdout(out):kopru.main()
         r=json.loads(out.getvalue())['result']
         self.assertTrue(r['isError']);self.assertEqual(r['content'][0]['text'],kes.DONDURMA_METNI)
+    def test_kopru_sebebi_tasir(self):
+        satir='Hafıza önerisi kaydedilmedi: Bu oturumda kayıt kapalı. Başarılı sayma.'
+        with self.assertRaises(kopru.Sebep) as c:self.cagri(2,'',satir+'\n')
+        self.assertEqual(str(c.exception),satir)
+        with mock.patch.object(kopru,'call',side_effect=kopru.Sebep(satir)),\
+             mock.patch.object(kopru,'read',lambda r:json.loads(r)),\
+             mock.patch.object(sys,'stdin',mock.Mock(buffer=[b'{"method":"notifications/initialized"}\n',
+                 b'{"id":2,"method":"tools/call","params":{}}\n'])):
+            out=io.StringIO()
+            with redirect_stdout(out):kopru.main()
+        r=json.loads(out.getvalue())['result']
+        self.assertTrue(r['isError']);self.assertEqual(r['content'][0]['text'],satir)
     def test_baska_hata_degismez(self):
         with self.assertRaises(ValueError):self.cagri(2,'baska\n')
