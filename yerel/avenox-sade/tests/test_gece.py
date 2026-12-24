@@ -342,6 +342,111 @@ class Gece(Taban):
         self.assertEqual((s['durum'],s['karar']),('uygulandi','kisalt'))
         self.assertTrue(s['eski_dosya']);self.assertEqual(s['sonuc_sha'],self.sha(n))
 
+    # --- geri alma ---
+    def uygulanmis(self,ne,**kw):
+        n=self.gece_notu('notes/a.md','arandiginda',kw.pop('govde','# Eski başlık\n\nBirinci paragraf.\n\nİkinci paragraf.\n'))
+        eski=n.yol.read_bytes()
+        self.kos(self.karar(ne,**kw))
+        s,=self.satirlar()
+        return n,eski,s
+    def test_kisaltma_geri_alinir(self):
+        n,eski,s=self.uygulanmis('edit')
+        once=self.sha(n)
+        r=gece.geri_al(self.root,s['id'])
+        self.assertEqual(n.yol.read_bytes(),eski)
+        self.assertEqual(set(r),{'id','zaman','kosu','kimlik','karar','gerekce','eski_sha','sonuc_sha','eski_dosya','durum','ref'})
+        self.assertEqual((r['karar'],r['durum'],r['ref'],r['gerekce'],r['kosu'],r['eski_dosya']),('kisalt','geri_alindi',s['id'],'sahip geri aldı',None,None))
+        self.assertEqual((r['eski_sha'],r['sonuc_sha'],r['kimlik']),(once,self.sha(n),n.kimlik))
+        self.assertEqual(gece_kayit.satirlar(self.root)[-1],r)
+    def test_arsiv_geri_alinir(self):
+        n,eski,s=self.uygulanmis('archive')
+        r=gece.geri_al(self.root,s['id'])
+        self.assertFalse(notlar.arsivde(notlar.oku(self.v,'notes/a.md')))
+        self.assertEqual((r['karar'],r['durum'],r['ref']),('arsiv','geri_alindi',s['id']))
+        self.assertEqual(r['sonuc_sha'],self.sha(n))
+    def test_ikinci_geri_alma_reddedilir(self):
+        n,eski,s=self.uygulanmis('edit')
+        gece.geri_al(self.root,s['id'])
+        with self.assertRaises(gece.GeriHatasi) as c:gece.geri_al(self.root,s['id'])
+        self.assertEqual(str(c.exception),'Bu kayıt zaten geri alındı.')
+    def test_kayit_bulunamadi(self):
+        with self.assertRaises(gece.GeriHatasi) as c:gece.geri_al(self.root,'yok')
+        self.assertEqual(str(c.exception),'Kayıt bulunamadı.')
+    def test_sonradan_degisen_geri_alinmaz(self):
+        n,eski,s=self.uygulanmis('edit')
+        with n.yol.open('ab') as f:f.write(b'\nek\n')
+        degismis=n.yol.read_bytes()
+        with self.assertRaises(gece.GeriHatasi) as c:gece.geri_al(self.root,s['id'])
+        self.assertEqual(str(c.exception),'Not sonradan değişti; geri alınamaz.')
+        self.assertEqual(n.yol.read_bytes(),degismis)
+    def test_arsivden_cikan_not_geri_alinmaz(self):
+        n,eski,s=self.uygulanmis('archive')
+        yonet.flip(self.root,'restore',{n.kimlik:self.sha(n)})
+        with self.assertRaises(gece.GeriHatasi) as c:gece.geri_al(self.root,s['id'])
+        self.assertIn(str(c.exception),('Not arşivde değil; geri alınamaz.','Not sonradan değişti; geri alınamaz.'))
+    def test_arsivde_olmayan_ayni_sha_reddedilir(self):
+        n,eski,s=self.uygulanmis('archive')
+        with mock.patch.object(notlar,'arsivde',return_value=False):
+            with self.assertRaises(gece.GeriHatasi) as c:gece.geri_al(self.root,s['id'])
+        self.assertEqual(str(c.exception),'Not arşivde değil; geri alınamaz.')
+    def test_dokunma_geri_alinmaz(self):
+        n,eski,s=self.uygulanmis('keep')
+        with self.assertRaises(gece.GeriHatasi) as c:gece.geri_al(self.root,s['id'])
+        self.assertEqual(str(c.exception),'Yalnız uygulanmış kısaltma ve arşiv geri alınır.')
+    def test_hata_satiri_geri_alinir(self):
+        n=self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nBirinci paragraf.\n')
+        eski=n.yol.read_bytes()
+        with self._gercek_engine_sync_patlar():self.kos(self.karar('edit'))
+        s,=self.satirlar()
+        self.assertEqual(s['durum'],'hata')
+        r=gece.geri_al(self.root,s['id'])
+        self.assertEqual(n.yol.read_bytes(),eski)
+        self.assertEqual((r['karar'],r['durum'],r['ref']),('kisalt','geri_alindi',s['id']))
+    def test_yazimsiz_hata_satiri_geri_alinmaz(self):
+        self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nx\n')
+        def d(review,payload):raise RuntimeError('x')
+        self.kos(d)
+        s,=self.satirlar()
+        with self.assertRaises(gece.GeriHatasi) as c:gece.geri_al(self.root,s['id'])
+        self.assertEqual(str(c.exception),'Yalnız uygulanmış kısaltma ve arşiv geri alınır.')
+    def test_geri_alma_donukken_reddedilir(self):
+        n,eski,s=self.uygulanmis('edit')
+        kes.dondur(self.root)
+        with self.assertRaises(gece.GeriHatasi) as c:gece.geri_al(self.root,s['id'])
+        self.assertEqual(str(c.exception),kes.DONDURMA_METNI)
+        self.assertNotEqual(n.yol.read_bytes(),eski)
+    def test_geri_alinan_sonraki_gece_acilmaz(self):
+        n,eski,s=self.uygulanmis('edit')
+        self.simdi=self.simdi.replace(year=self.simdi.year+1)
+        gece.geri_al(self.root,s['id'])
+        self.assertEqual([x.kimlik for x in gece_kayit.adaylar(self.root,self.simdi)],[])
+    def _buyuk_geri_alinir(self,nl):
+        parcalar=[f'Paragraf {i} '+'a'*200 for i in range(200)]
+        govde=nl.join(['# Eski başlık','']+[x+nl for x in parcalar])
+        yol=self.v/'notes/a.md'
+        yol.parent.mkdir(parents=True,exist_ok=True)
+        meta=ob(title='Eski başlık',kapsam='proje',proje=str(self.cwd),yukle='arandiginda',durum='etkin').replace('\n',nl)
+        yol.write_bytes((meta+govde).encode())
+        n=notlar.oku(self.v,'notes/a.md')
+        eski=n.yol.read_bytes()
+        self.assertGreater(len(eski),32*1024)
+        def d(review,payload):
+            self.oku(review)
+            review.call('search',dict(query='',page='1'))
+            okunan=review.call('read',dict(id=review.hedef_ref,page='1'))['text']
+            review.call('edit',self.edit(old=parcalar[3]+nl.replace('\r\n','\n'),new='Kısa.\n'))
+            return 'ok'
+        self.kos(d)
+        s,=self.satirlar()
+        self.assertEqual((s['karar'],s['durum']),('kisalt','uygulandi'))
+        self.assertNotEqual(n.yol.read_bytes(),eski)
+        gece.geri_al(self.root,s['id'])
+        self.assertEqual(n.yol.read_bytes(),eski)
+    def test_buyuk_ve_crlf_not_geri_alinir(self):
+        self._buyuk_geri_alinir('\r\n')
+    def test_buyuk_lf_not_geri_alinir(self):
+        self._buyuk_geri_alinir('\n')
+
 def portal_tools():
     return yonet.portal.TOOLS
 

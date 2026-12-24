@@ -217,6 +217,45 @@ def uygula(root,review,kosu,simdi,*,kilit_bekle=KILIT_BEKLE,kilit_deneme=KILIT_D
             # Diske yazılmış değişikliğin kaydı dondurmayla bastırılmaz.
             return gece_kayit.ekle(root,satir('uygulandi',sonuc_sha=_sha(son),eski_dosya=eski))
 
+class GeriHatasi(ValueError):pass
+
+def geri_al(root,kayit_id):
+    """Uygulanmış kısaltma ya da arşivi geri alır; yeni geri_alindi satırını döndürür.
+    write.lock ve commit.lock'u çağıran tutar."""
+    root=Path(root)
+    if kes.donuk(root):raise GeriHatasi(kes.DONDURMA_METNI)
+    rows=[r for r in gece_kayit.satirlar(root) if r.get('tur')!='ozet']
+    r=next((x for x in rows if x.get('id')==kayit_id and x.get('durum')!='geri_alindi'),None)
+    if r is None:raise GeriHatasi('Kayıt bulunamadı.')
+    if any(x.get('ref')==kayit_id and x.get('durum')=='geri_alindi' for x in rows):
+        raise GeriHatasi('Bu kayıt zaten geri alındı.')
+    karar=r.get('karar')
+    if not (r.get('durum') in ('uygulandi','hata') and karar in ('kisalt','arsiv') and r.get('eski_dosya') and r.get('sonuc_sha')):
+        raise GeriHatasi('Yalnız uygulanmış kısaltma ve arşiv geri alınır.')
+    kimlik,sonuc=r['kimlik'],r['sonuc_sha']
+    try:
+        n=notlar.oku(root/'vault',kimlik)
+        raw=n.yol.read_bytes()
+        eski_yol=(root/r['eski_dosya']).resolve()
+        eski_yol.relative_to((root/'state/gece/eski').resolve())
+        eski=eski_yol.read_bytes()
+    except (OSError,ValueError) as e:raise GeriHatasi('Kayıt bulunamadı.') from e
+    once=_sha(raw)
+    if once!=sonuc:raise GeriHatasi('Not sonradan değişti; geri alınamaz.')
+    if karar=='arsiv':
+        if not notlar.arsivde(n):raise GeriHatasi('Not arşivde değil; geri alınamaz.')
+        yonet.flip(root,'restore',{kimlik:sonuc})
+    else:
+        res=engine(root,['note-edit','--file','-'],dict(source=kimlik,expected_sha256=sonuc,
+                   edits=[dict(old=raw.decode(),new=eski.decode())]))
+        require(res['status']=='written')
+        synced=engine(root,['sync'])
+        require(synced['status']=='succeeded' and not synced['conflicts'])
+        require(n.yol.read_bytes()==eski)
+    return gece_kayit.ekle(root,dict(id=secrets.token_hex(4),zaman=int(time.time()),kosu=None,kimlik=kimlik,karar=karar,
+        gerekce='sahip geri aldı',eski_sha=once,sonuc_sha=_sha(n.yol.read_bytes()),eski_dosya=None,
+        durum='geri_alindi',ref=kayit_id))
+
 SAYILAR=('taranan','dokunma','kisalt','arsiv','atlanan','kota','hata','private','durduruldu')
 DURUM_SAYAC=dict(atlandi='atlanan',kota='kota',hata='hata',private='private')
 

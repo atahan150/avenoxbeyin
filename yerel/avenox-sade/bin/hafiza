@@ -87,6 +87,27 @@ def run(root,args):
                     return 2
         if not r['yedek']:print('Taşınacak kayıt yok.')
         else:print(f"Taşındı: {r['notlar']} not, {r['kararlar']} karar, {r['oneriler']} öneri. Yedek: {r['yedek']}")
+    elif cmd=='gece':
+        if kes.donuk(root):print(kes.DONDURMA_METNI);return 2
+        import gece
+        k=gece.kos(root)
+        print(f"Gece bakımı: taranan {k['taranan']}, dokunma {k['dokunma']}, kısaltma {k['kisalt']}, arşiv {k['arsiv']}, "
+              f"atlanan {k['atlanan']}, kota {k['kota']}, hata {k['hata']}, gizli {k['private']}"+(' — durduruldu' if k['durduruldu'] else ''))
+    elif cmd=='gece-geri':
+        if kes.donuk(root):print(kes.DONDURMA_METNI);return 2
+        if len(args)!=2:
+            print('Kullanım: hafiza gece-geri <kayıt>',file=sys.stderr)
+            return 2
+        import gece
+        with (root/'write.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with (root/'commit.lock').open('a') as lock2:
+                fcntl.flock(lock2,fcntl.LOCK_EX)
+                try:gece.geri_al(root,args[1])
+                except gece.GeriHatasi as e:
+                    print(e,file=sys.stderr)
+                    return 2
+        print('Geri alındı:',args[1])
     elif cmd=='durdur':
         import baglam
         try:baglam.stop()
