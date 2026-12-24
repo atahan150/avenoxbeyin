@@ -76,6 +76,27 @@ class Gece(Taban):
         for k in eski_ob:
             if k not in('title','ozet'):self.assertEqual(ob_[k],eski_ob[k])
         self.assertEqual(set(ob_),set(eski_ob))
+    def test_bosluklu_tire_degismez_sayilir(self):
+        r,_=self.hazir(yukle='her-zaman')
+        with self.assertRaises(ValueError):r.call('edit',self.edit(title=' - ',ozet=' - '))
+        self.assertEqual(r.call('edit',self.edit(title=' - ',ozet='Yeni özet'))['status'],'staged')
+        ob_,_=notlar.parse(r.duzenleme())
+        self.assertEqual((ob_['title'],ob_['ozet']),('Eski başlık','Yeni özet'))
+        r,_=self.hazir(yukle='her-zaman')
+        self.assertEqual(r.call('edit',self.edit(title='Yeni b',ozet=' - '))['status'],'staged')
+        ob_,_=notlar.parse(r.duzenleme())
+        self.assertEqual((ob_['title'],ob_['ozet']),('Yeni b','Eski özet'))
+    def test_ozet_satir_sonu_reddedilir(self):
+        for ozet in ('bir\niki','bir\riki'):
+            r,_=self.hazir(yukle='her-zaman')
+            with self.assertRaises(ValueError):r.call('edit',self.edit(ozet=ozet))
+    def test_duzenleme_verilen_metinden_hesaplanir(self):
+        r,n=self.hazir()
+        r.call('edit',self.edit(old='Birinci paragraf.',new='Kısa.'))
+        metin=self.metin(n)
+        n.yol.write_text(metin+'\nek\n',encoding='utf-8')
+        self.assertIn('Kısa.',r.duzenleme(metin))
+        self.assertNotIn('\nek\n',r.duzenleme(metin))
     def test_edit_arandiginda_ozet_reddedilir(self):
         r,_=self.hazir()
         with self.assertRaises(ValueError):r.call('edit',self.edit(ozet='x'))
@@ -186,6 +207,12 @@ class Gece(Taban):
         self.assertEqual((self.root/s['eski_dosya']).read_bytes(),eski)
         self.assertEqual(oct((self.root/s['eski_dosya']).stat().st_mode&0o777),'0o600')
         self.assertEqual(s['sonuc_sha'],self.sha(n));self.assertEqual(s['eski_sha'],hashlib.sha256(eski).hexdigest())
+    def test_donukken_gece_dizini_acilmaz(self):
+        self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nx\n')
+        kes.dondur(self.root)
+        sayi=self.kos(self.karar('keep'))
+        self.assertEqual(sayi['durduruldu'],1)
+        self.assertFalse((self.root/'state/gece').exists())
     def test_kos_arsiv(self):
         n=self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nx\n')
         self.kos(self.karar('archive'))

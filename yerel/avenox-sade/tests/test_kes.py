@@ -319,6 +319,7 @@ class Kes(unittest.TestCase):
         with self.assertRaises(RuntimeError):self.kes()
         self.assertFalse((self.t/'systemd').exists())
         self.assertIn(['disable','--now',BIRIM],self.cagrilar)
+        self.assertEqual(self.cagrilar[-1],['daemon-reload'])
         sonra={k:v for k,v in agaci(self.t).items() if not k.startswith('yedek')}
         self.assertEqual(sonra,once)
 

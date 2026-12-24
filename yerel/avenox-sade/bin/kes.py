@@ -207,6 +207,7 @@ class _Defter:
         s.ekle(dict(tur='dosya',yol=str(yol),yedek=yedek))
 
 def _geri_al(girdiler,systemctl=None):
+    systemctl=systemctl or _gercek_systemctl
     for g in reversed(girdiler):
         t=g['tur']
         if t=='dosya':

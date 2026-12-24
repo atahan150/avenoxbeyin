@@ -18,17 +18,27 @@ def _sha(raw):return hashlib.sha256(raw).hexdigest()
 
 # --- veri ---
 def geceler(root):
-    """Özeti olan en yeni 7 gece, yeniden eskiye."""
-    out,gorulen=[],set()
+    """En yeni 7 gece, yeniden eskiye; özeti olmayan (yarıda kalmış) koşular satırlarından özetlenir."""
     def zaman(x):
         z=x.get('zaman')
         return z if isinstance(z,(int,float)) and not isinstance(z,bool) else 0
-    ozetler=[x for x in gece_kayit.satirlar(root) if isinstance(x,dict) and x.get('tur')=='ozet' and isinstance(x.get('kosu'),str) and x['kosu']]
-    for r in sorted(ozetler,key=zaman,reverse=True):
-        if r['kosu'] in gorulen:continue
-        gorulen.add(r['kosu']);out.append(r)
-        if len(out)==PANEL_GECE:break
-    return out
+    ozetler,karar={},{}
+    for x in gece_kayit.satirlar(root):
+        if not isinstance(x,dict) or not isinstance(x.get('kosu'),str) or not x['kosu']:continue
+        if x.get('tur')=='ozet':ozetler.setdefault(x['kosu'],[]).append(x)
+        else:karar.setdefault(x['kosu'],[]).append(x)
+    adaylar=[max(v,key=zaman) for v in ozetler.values()]
+    for kosu,v in karar.items():
+        if kosu in ozetler:continue
+        sayilar=dict.fromkeys(gece.SAYILAR,0)
+        sayilar['taranan']=len(v);sayilar['durduruldu']=1
+        for x in v:
+            durum=x.get('durum')
+            k=x.get('karar') if durum=='uygulandi' else gece.DURUM_SAYAC.get(durum)
+            if k in sayilar:sayilar[k]+=1
+        adaylar.append(dict(kosu=kosu,tur='ozet',zaman=max(zaman(x) for x in v),sayilar=sayilar,yarida=True))
+    adaylar.sort(key=zaman,reverse=True)
+    return adaylar[:PANEL_GECE]
 
 def _baslik(root,kimlik):
     try:return notlar.oku(Path(root)/'vault',kimlik).baslik
@@ -45,6 +55,22 @@ def _fark(root,r):
     if _sha(simdi)!=r.get('sonuc_sha'):return 'Not sonradan değişti.',False
     satirlar=difflib.unified_diff(eski.decode('utf-8','replace').splitlines(),simdi.decode('utf-8','replace').splitlines(),'eski','şimdiki',lineterm='')
     return '\n'.join(satirlar) or 'Fark yok.',True
+
+def _arsiv_notu(root,r):
+    """Arşiv kaydı için güncel durum ya da arşivlenen notun eski metni (katlanmış)."""
+    try:
+        n=notlar.oku(Path(root)/'vault',r['kimlik'])
+        arsivde=notlar.arsivde(n)
+        simdi=_sha(n.yol.read_bytes())
+    except Exception:return '<p>Not okunamadı.</p>'
+    if not arsivde:return '<p>Not arşivde değil.</p>'
+    if simdi!=r.get('sonuc_sha'):return '<p>Not sonradan değişti.</p>'
+    try:
+        yol=(Path(root)/r['eski_dosya']).resolve()
+        yol.relative_to((Path(root)/'state/gece/eski').resolve())
+        eski=yol.read_bytes().decode('utf-8','replace')
+    except Exception:return '<p>Eski metin okunamadı.</p>'
+    return f'<details><summary>Arşivlenen not</summary><pre>{ESC(eski)}</pre></details>'
 
 def _geri_alinabilir(r):
     return r.get('durum') in ('uygulandi','hata') and r.get('karar') in ('kisalt','arsiv') and r.get('eski_dosya') and r.get('sonuc_sha') and r.get('id')
@@ -78,7 +104,8 @@ def _sayfa(root,secili,ileti):
     for g in liste:
         sy=g.get('sayilar') if isinstance(g.get('sayilar'),dict) else {}
         ozet=', '.join(f'{ad} {sy.get(k,0)}' for k,ad in (('taranan','taranan'),('dokunma','dokunma'),('kisalt','kısaltma'),('arsiv','arşiv'),('atlanan','atlanan'),('kota','kota'),('hata','hata'),('private','gizli')))
-        if sy.get('durduruldu'):ozet+=', durduruldu'
+        if g.get('yarida'):ozet+=', yarıda kaldı'
+        elif sy.get('durduruldu'):ozet+=', durduruldu'
         ad='secili' if g['kosu']==secili else ''
         s.append(f'<li class="{ad}"><a href="/?gece={quote(str(g["kosu"]))}">{ESC(g["kosu"])}</a> <small>{ESC(ozet)}</small></li>')
     s.append('</ul>')
@@ -120,7 +147,8 @@ def _degisiklikler(root,kosu,donuk):
             if r.get('karar')=='kisalt' and r.get('eski_dosya'):
                 metin,_=_fark(root,r)
                 govde.append(f'<pre>{ESC(metin)}</pre>')
-            if _geri_alinabilir(r):govde.append(_form('/geri',dict(kayit=r['id']),'Geri al',donuk))
+            if r.get('karar')=='arsiv':govde.append(_arsiv_notu(root,r))
+            if _geri_alinabilir(r):govde.append(_form('/geri',dict(kayit=r['id'],gece=kosu),'Geri al',donuk))
         govde.append('</div>')
         s.append(''.join(govde))
     if not kartlar:s.append('<p>Bu gece kısaltma ya da arşiv yok.</p>')
@@ -213,7 +241,11 @@ class Isleyici(BaseHTTPRequestHandler):
             def islem():
                 havuz.ret(root,f.get('oneri',''),f.get('gerekce',''));return 'Reddedildi.'
         else:return self._red(404,'Yok.')
-        self._yonlendir('/?ileti='+quote(_yaz(root,islem)))
+        ileti=_yaz(root,islem)
+        kosu=f.get('gece','')
+        if yol=='/geri' and kosu and any(g['kosu']==kosu for g in geceler(root)):
+            return self._yonlendir('/?gece='+quote(kosu)+'&ileti='+quote(ileti))
+        self._yonlendir('/?ileti='+quote(ileti))
 
 class Panel(HTTPServer):
     timeout=0.5
