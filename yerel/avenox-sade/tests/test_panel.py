@@ -130,7 +130,7 @@ class Sayfa(PanelTaban):
     def test_kisaltma_farki_gorunur(self):
         self.kisalt_satiri();c=self.giris()
         _,_,b=self.istek('GET','/',cerez=c)
-        self.assertIn('tekrar vardı',b);self.assertIn('<del>Birinci paragraf.</del>',b);self.assertIn('<ins>Kısa.</ins>',b);self.assertIn('Geri al',b)
+        self.assertIn('tekrar vardı',b);self.assertIn('<del>Birinci paragraf.</del>',b);self.assertIn('<ins>Kısa.</ins>',b);self.assertIn('Notun önceki hâline dön',b)
     def test_sonradan_degisti(self):
         n,_,s=self.kisalt_satiri();n.yol.write_text(n.yol.read_text()+'\nek\n',encoding='utf-8')
         _,_,b=self.istek('GET','/',cerez=self.giris())
@@ -149,8 +149,8 @@ class Sayfa(PanelTaban):
         self.kisalt_satiri(kosu='k1')
         gece_kayit.ekle(self.root,dict(kosu='k2',tur='ozet',zaman=2**31,sayilar={}))
         c=self.giris()
-        self.assertNotIn('Geri al',self.istek('GET','/',cerez=c)[2])
-        self.assertIn('Geri al',self.istek('GET','/?gece=k1',cerez=c)[2])
+        self.assertNotIn('Notun önceki hâline dön',self.istek('GET','/',cerez=c)[2])
+        self.assertIn('Notun önceki hâline dön',self.istek('GET','/?gece=k1',cerez=c)[2])
     def test_garip_defter_satirlari_cokmez(self):
         n,_,s=self.kisalt_satiri()
         for r in (dict(tur='ozet',zaman=5,sayilar={}),dict(tur='ozet',kosu='g1',zaman=None,sayilar={}),
@@ -180,7 +180,7 @@ class Sayfa(PanelTaban):
         n,s=self.arsiv_satiri()
         _,_,b=self.istek('GET','/',cerez=self.giris())
         self.assertIn('<details class="eski">',b);self.assertIn('&lt;b&gt;eski&lt;/b&gt; metin',b);self.assertNotIn('<b>eski',b)
-        self.assertIn('Geri al',b)
+        self.assertIn('Arşivden çıkar',b)
     def test_arsiv_karti_arsivde_degil(self):
         import yonet
         n,s=self.arsiv_satiri()
@@ -197,9 +197,9 @@ class Sayfa(PanelTaban):
         gece_kayit.ekle(self.root,dict(kosu='ham-kosu-xyz',tur='ozet',zaman=z,sayilar={}))
         e=self.etiket(z)
         _,_,b=self.istek('GET','/',cerez=self.giris())
-        self.assertIn(f'>{e}</a>',b);self.assertIn(f'<h2>Gece {e}</h2>',b)
+        self.assertIn(f'>{e}</a>',b);self.assertIn(f'<p class="ozet-cumle">{e} — ',b)
         self.assertIn('href="/?gece=ham-kosu-xyz"',b)
-        self.assertNotIn('>ham-kosu-xyz<',b);self.assertNotIn('Gece ham-kosu-xyz',b)
+        self.assertNotIn('>ham-kosu-xyz<',b);self.assertNotIn('Gece ham-kosu-xyz',b);self.assertNotIn('Koşu',b)
     def test_turkce_etiketler(self):
         self.kisalt_satiri()
         _,_,b=self.istek('GET','/',cerez=self.giris())
@@ -237,6 +237,7 @@ class Okunur(PanelTaban):
         self.assertIn('Başlık düzeltildi',b);self.assertIn('Eski başlık',b);self.assertIn('Yeni başlık',b)
         self.assertNotIn('Metin',b.split('id="onceki"')[0].split('id="son-gece"')[1]);self.assertNotIn('Özet düzeltildi',b)
         gorunen=re.sub(r'<form.*?</form>','',b,flags=re.S)
+        gorunen=re.sub(r' id="kart-[^"]*"','',gorunen)  # bağlantı çıpası görünmez
         for yasak in ('@@','"title"',s['id'],'uygulandı'):self.assertNotIn(yasak,gorunen)
     def test_govde_kisaldi(self):
         n,s=self.satir('# Eski başlık\n\nSabit paragraf burada.\n\nBu cümle epey uzundu ve gereksizdi.\n',lambda m:m.replace('Bu cümle epey uzundu ve gereksizdi.','Bu cümle kısa.'));self.ozet(kisalt=1,taranan=1)
@@ -282,7 +283,7 @@ class Okunur(PanelTaban):
         yol=self.root/s['eski_dosya']
         yol.write_text('---\n{bozuk json\n---\n# T\n\nBirinci.\n',encoding='utf-8')
         b=self.sayfa()
-        self.assertIn('<pre>',b);self.assertIn('-Birinci.',b);self.assertIn('+Kısa.',b);self.assertIn('Geri al',b)
+        self.assertIn('<pre>',b);self.assertIn('-Birinci.',b);self.assertIn('+Kısa.',b);self.assertIn('Notun önceki hâline dön',b)
     def test_proje_gruplari(self):
         self.satir('# A\n\nuzun uzun metin.\n',lambda m:m.replace('uzun uzun','kısa'),yol='notes/a.md',proje='/x/zeta-proje')
         self.satir('# B\n\nuzun uzun metin.\n',lambda m:m.replace('uzun uzun','kısa'),yol='notes/b.md',proje='/x/alfa-proje')
@@ -326,24 +327,192 @@ class Okunur(PanelTaban):
     def test_crlf_paragraflari(self):
         self.assertEqual(panel._paragraflar('a\r\n\r\nb\r\n \r\nc'),['a','b','c'])
     def test_cumle_ekleri_ve_durumlar(self):
-        g=dict(sayilar=dict(taranan=9,dokunma=3,kisalt=1,arsiv=2,atlanan=1,kota=3,hata=1,private=1),yarida=True)
-        self.assertEqual(panel._cumle(g),"9 not gözden geçirildi: 3'üne dokunulmadı, 1'i düzeltildi, 2'si arşivlendi, 1'i atlandı, 3'ünde kota doldu, 1'inde hata, 1'i gizli olduğu için okunmadı. Koşu yarıda kaldı.")
+        g=dict(sayilar=dict(taranan=20,dokunma=3,kisalt=1,arsiv=2,atlanan=1,kota=3,hata=1,private=1),yarida=True)
+        self.assertEqual(panel._cumle(g),"20 not seçildi, 12'si gözden geçirildi: 3'üne dokunulmadı, 1'i düzeltildi, 2'si arşivlendi, 1'i atlandı, 3'ünde kota doldu, 1'inde hata, 1'i gizli olduğu için okunmadı. Kullanım sınırı dolduğu için bakım yarıda kaldı.")
         g=dict(sayilar=dict(taranan=100,dokunma=80,kisalt=10,durduruldu=1))
-        self.assertEqual(panel._cumle(g),"100 not gözden geçirildi: 80'ine dokunulmadı, 10'u düzeltildi. Koşu durduruldu.")
+        self.assertEqual(panel._cumle(g),"100 not seçildi, 90'ı gözden geçirildi: 80'ine dokunulmadı, 10'u düzeltildi. Bakım durduruldu.")
         self.assertEqual(panel._ek(5,'bulunma'),"5'inde");self.assertEqual(panel._ek(4,'yonelme'),"4'üne");self.assertEqual(panel._ek(9,'iyelik'),"9'u")
     def test_onceki_geceler_ozetli_ve_secili(self):
         self.ozet(kosu='k1',taranan=2,dokunma=2)
         gece_kayit.ekle(self.root,dict(kosu='k0',tur='ozet',zaman=1700000000,sayilar=dict(taranan=1,dokunma=1)))
         b=self.sayfa()
         self.assertIn('<li class="secili"><a href="/?gece=k1">',b);self.assertIn('2 not gözden geçirildi',b)
-        self.assertIn('Klasörsüz notlar (0)',b);self.assertIn('Bekleyen öneriler (0)',b)
+        self.assertIn('Klasörü bulunamayan projeler (0)',b);self.assertIn('Bekleyen öneriler (0)',b);self.assertIn('Son 7 gece',b)
     def test_oneri_karti_ve_klasorsuz_ipucu(self):
         self.oneri(title='Öneri A',proje='/yol/kisa-ad');self.oneri(title='Öneri B',proje=None,time=2000)
         self.gece_notu('notes/b.md','arandiginda','# B\n',proje='/yok/uzun/klasor-x')
         b=self.sayfa()
         self.assertIn('kisa-ad',b);self.assertNotIn('/yol/kisa-ad',b)
-        for d in ('Kabul (bu proje)','Kabul (genel)','>Ret<'):self.assertIn(d,b)
-        self.assertIn('title="/yok/uzun/klasor-x"',b);self.assertIn('>klasor-x<',b);self.assertIn('Bekleyen öneriler (2)',b)
+        for d in ('Hafızaya ekle','>Reddet<','Öneriyi reddet'):self.assertIn(d,b)
+        self.assertIn('<p class="yol">/yok/uzun/klasor-x</p>',b);self.assertIn('>klasor-x<',b);self.assertIn('Bekleyen öneriler (2)',b)
+
+class PanelV3(PanelTaban):
+    satir=Okunur.satir;ozet=Okunur.ozet;sayfa=Okunur.sayfa;arsiv_satiri=Sayfa.arsiv_satiri
+    GIRIS='Bekçi her gece notlarını gözden geçirir ve gereken değişiklikleri kendisi yapar. Onay vermen gerekmez, istemediğin değişiklikleri geri alabilirsin. Yeni öneriler sen kabul edene kadar hafızaya eklenmez.'
+    def kart_kirp(self,b):
+        return b.split('<main>')[1]
+    def test_giris_ve_durum_satiri(self):
+        c=self.giris();b=self.istek('GET','/',cerez=c)[2]
+        self.assertIn('<h1>Bekçi · Gece bakımı</h1>',b);self.assertIn(self.GIRIS,b)
+        self.assertIn('Kararını bekleyen öneri yok.',b);self.assertNotIn('Önerilere bak',b)
+        self.assertLess(b.index(self.GIRIS),b.index('id="oneriler"'))
+        self.oneri(title='A');self.oneri(title='B',time=2000)
+        b=self.istek('GET','/',cerez=c)[2]
+        self.assertIn('2 öneri kararını bekliyor',b);self.assertIn('<a href="#oneriler">Önerilere bak</a>',b)
+        self.assertNotIn('Kararını bekleyen öneri yok.',b)
+    def test_kabul_formu_projeli(self):
+        self.oneri(title='A',proje='/yol/ornek-uygulama')
+        b=self.sayfa()
+        self.assertIn('Nerede hatırlansın?',b);self.assertIn('Yalnızca ornek-uygulama projesinde',b);self.assertIn('Tüm projelerde',b)
+        self.assertIn('<input type="radio" name="kapsam" value="proje" checked>',b)
+        self.assertIn('<input type="radio" name="kapsam" value="genel">',b)
+        self.assertEqual(b.count('>Hafızaya ekle<'),1);self.assertIn('class="ana"',b)
+        self.assertNotIn('Proje belirtilmemiş',b)
+    def test_kabul_formu_projesiz(self):
+        self.oneri(title='A',proje=None)
+        b=self.sayfa()
+        self.assertIn('<input type="radio" name="kapsam" value="genel" checked>',b);self.assertNotIn('value="proje"',b)
+        self.assertIn('Proje belirtilmemiş. Bu öneriyi yalnızca tüm projeler için kaydedebilirsin.',b);self.assertIn('>Hafızaya ekle<',b)
+    def test_kabul_formu_basliksiz(self):
+        self.oneri(title='')
+        b=self.sayfa()
+        self.assertNotIn('action="/kabul"',b);self.assertNotIn('Hafızaya ekle',b)
+        self.assertIn('Başlıksız eski öneri yalnızca reddedilebilir.',b);self.assertIn('action="/ret"',b)
+    def test_ret_formu_zorunlu_gerekce(self):
+        self.oneri(title='A')
+        b=self.sayfa()
+        self.assertIn('<summary>Reddet</summary>',b);self.assertIn('Neden reddediyorsun? (zorunlu)',b)
+        self.assertRegex(b,r'<input type="text" id="ret-[^"]+" name="gerekce" required>')
+        self.assertIn('Öneri hafızaya eklenmez, gerekçen kaydedilir.',b);self.assertIn('>Öneriyi reddet<',b)
+        self.assertRegex(b,r'<label for="(ret-[^"]+)">Neden')
+    def test_oneri_formlari_secili_geceyi_tasir(self):
+        self.oneri(title='A');self.ozet(kosu='k1',taranan=1,dokunma=1)
+        b=self.istek('GET','/?gece=k1',cerez=self.giris())[2]
+        self.assertGreaterEqual(b.count('name="gece" value="k1"'),2)
+    def test_ozet_kota_durdu(self):
+        self.assertEqual(panel._cumle(dict(sayilar=dict(taranan=9,dokunma=4,kisalt=1,kota=2,durduruldu=1))),
+            "9 not seçildi, 7'si gözden geçirildi: 4'üne dokunulmadı, 1'i düzeltildi, 2'sinde kota doldu. Kullanım sınırı dolduğu için bakım yarıda kaldı.")
+        self.ozet(taranan=9,dokunma=4,kisalt=1,kota=2,durduruldu=1)
+        b=self.sayfa()
+        self.assertIn('9 not seçildi, 7&#x27;si gözden geçirildi',b);self.assertNotIn('9 not gözden geçirildi',b)
+    def test_ozet_durduruldu_ve_yarida(self):
+        self.assertEqual(panel._cumle(dict(sayilar=dict(taranan=5,dokunma=2,durduruldu=1))),"5 not seçildi, 2'si gözden geçirildi: 2'sine dokunulmadı. Bakım durduruldu.")
+        self.assertEqual(panel._cumle(dict(sayilar=dict(taranan=5,dokunma=1,kisalt=1),yarida=True)),"5 not seçildi, 2'si gözden geçirildi: 1'ine dokunulmadı, 1'i düzeltildi. Bakım yarıda kaldı.")
+        self.assertEqual(panel._cumle(dict(sayilar=dict(taranan=3,dokunma=1))),"3 not seçildi, 1'i gözden geçirildi: 1'ine dokunulmadı. Bakım yarıda kaldı.")
+        self.assertEqual(panel._cumle(dict(sayilar=dict(taranan=0),yarida=True)),'Gözden geçirilen not yok. Bakım yarıda kaldı.')
+        self.assertEqual(panel._cumle(dict(sayilar=dict(taranan=4,dokunma=4))),"4 not gözden geçirildi: 4'üne dokunulmadı.")
+    def test_kota_ve_hata_satiri_yapildi_gibi_gorunmez(self):
+        for i,d in enumerate(('kota','hata','atlandi','private')):
+            gece_kayit.ekle(self.root,dict(kosu='k1',kimlik=f'notes/n{i}.md',karar='kisalt',gerekce='g',durum=d))
+        gece_kayit.ekle(self.root,dict(kosu='k1',kimlik='notes/n9.md',karar='arsiv',gerekce='g',durum='kota'))
+        self.ozet(taranan=5,kota=2,hata=1,atlanan=1,private=1,durduruldu=1)
+        b=self.sayfa()
+        for m in ('Düzeltilemedi — kullanım sınırı doldu','Düzeltilemedi — hata','Atlandı','Okunmadı — gizli bilgi','Arşivlenemedi — kullanım sınırı doldu'):self.assertIn(f'>{m}<',b)
+        for yasak in ('>Düzeltildi<','>Arşivlendi<','>Düzeltme<','>Arşiv<'):self.assertNotIn(yasak,b)
+    def test_geri_dugmesi_metinleri(self):
+        n,s=self.satir('# T\n\nuzun uzun metin.\n',lambda m:m.replace('uzun uzun','kısa'));self.ozet(kisalt=1,taranan=1)
+        b=self.sayfa()
+        self.assertIn('>Notun önceki hâline dön<',b);self.assertNotIn('Geri al<',b)
+    def test_arsiv_geri_dugmesi_metni(self):
+        self.arsiv_satiri()
+        self.assertIn('>Arşivden çıkar<',self.sayfa())
+    def test_bayat_not_duzeltme_dugmesi_yok(self):
+        n,s=self.satir('# T\n\nuzun uzun metin.\n',lambda m:m.replace('uzun uzun','kısa'));self.ozet(kisalt=1,taranan=1)
+        n.yol.write_text(n.yol.read_text()+'\nek\n',encoding='utf-8')
+        b=self.sayfa()
+        self.assertIn('Bu not daha sonra değişti. Yeni değişiklikleri korumak için geri alınamıyor.',b)
+        self.assertNotIn('action="/geri"',b);self.assertNotIn('Notun önceki hâline dön',b)
+    def test_bayat_not_arsiv_dugmesi_yok(self):
+        n,s=self.arsiv_satiri()
+        n.yol.write_text(n.yol.read_text()+'\nek\n',encoding='utf-8')
+        b=self.sayfa()
+        self.assertIn('Bu not daha sonra değişti.',b);self.assertNotIn('Arşivden çıkar',b);self.assertNotIn('action="/geri"',b)
+    def test_okunamayan_not_dugmesi_yok(self):
+        n,s=self.satir('# T\n\nuzun uzun metin.\n',lambda m:m.replace('uzun uzun','kısa'));self.ozet(kisalt=1,taranan=1)
+        n.yol.unlink()
+        b=self.sayfa()
+        self.assertIn('Yeni değişiklikleri korumak için geri alınamıyor.',b);self.assertNotIn('action="/geri"',b)
+    def test_geri_sonrasi_yonlendirme(self):
+        n,s=self.satir('# T\n\nuzun uzun metin.\n',lambda m:m.replace('uzun uzun','kısa'));self.ozet(kisalt=1,taranan=1)
+        c=self.giris()
+        b=self.istek('GET','/',cerez=c)[2]
+        self.assertIn(f'id="kart-{s["id"]}"',b)
+        k,h,_=self.istek('POST','/geri',dict(kayit=s['id'],gece='k1'),c)
+        u=urlsplit(h['Location']);q=parse_qs(u.query)
+        self.assertEqual((k,q['gece'],q['ileti'],u.fragment),(303,['k1'],['Not önceki hâline döndü.'],f'kart-{s["id"]}'))
+        k,h,_=self.istek('POST','/geri',dict(kayit=s['id'],gece='k1'),c)
+        u=urlsplit(h['Location'])
+        self.assertEqual(parse_qs(u.query)['ileti'],['Bu kayıt zaten geri alındı.']);self.assertNotIn(s['id'],u.query)
+    def test_arsiv_geri_iletisi(self):
+        n,s=self.arsiv_satiri()
+        self.assertEqual(self.post(self.giris(),'/geri',kayit=s['id']),'Not arşivden çıkarıldı.')
+    def test_kabul_ret_yonlendirme_ve_iletiler(self):
+        a=self.oneri(title='A',proje='/yol/ornek-uygulama');b=self.oneri(title='B',time=2000);d=self.oneri(title='C',time=3000)
+        self.ozet(kosu='k1',taranan=1,dokunma=1)
+        c=self.giris()
+        sonuc={}
+        for ad,yol,f in (('proje','/kabul',dict(oneri=a,kapsam='proje',gece='k1')),('genel','/kabul',dict(oneri=b,kapsam='genel',gece='k1')),('ret','/ret',dict(oneri=d,gerekce='gereksiz',gece='k1'))):
+            k,h,_=self.istek('POST',yol,f,c);u=urlsplit(h['Location'])
+            sonuc[ad]=(k,parse_qs(u.query)['gece'],parse_qs(u.query)['ileti'][0],u.fragment)
+        self.assertEqual(sonuc['proje'],(303,['k1'],'Öneri yalnızca ornek-uygulama projesi için hafızaya eklendi.','oneriler'))
+        self.assertEqual(sonuc['genel'][2:],('Öneri tüm projeler için hafızaya eklendi.','oneriler'))
+        self.assertEqual(sonuc['ret'][2:],('Öneri reddedildi.','oneriler'))
+        k,h,_=self.istek('POST','/ret',dict(oneri=a,gerekce='x'),c)  # gece yok: yine çalışır
+        self.assertEqual(k,303);self.assertNotIn('gece',parse_qs(urlsplit(h['Location']).query))
+    def test_hata_iletisinde_kimlik_yok(self):
+        a=self.oneri(title='A');c=self.giris()
+        self.post(c,'/ret',oneri=a,gerekce='x')
+        m=self.post(c,'/kabul',oneri=a,kapsam='genel')
+        self.assertEqual(m,'Bu öneri için zaten karar verilmiş.');self.assertNotIn(a,m)
+        self.assertEqual(panel._kimliksiz('Kayıt 0123abcd9f bulunamadı.'),'Kayıt bulunamadı.')
+        self.assertEqual(self.post(c,'/ret',oneri=self.oneri(title='B',time=5),gerekce=' '),'Gerekçe boş olamaz.')
+    def test_uzun_silinti_katlanir(self):
+        uzun=' '.join(f'kelime{i}' for i in range(90))
+        n,s=self.satir(f'# T\n\n{uzun}\n',lambda m:m.replace(uzun,'Kısa yeni metin.'));self.ozet(kisalt=1,taranan=1)
+        b=self.sayfa()
+        self.assertIn('<summary>Eski metnin tamamını göster</summary>',b);self.assertIn('class="once uzun"',b)
+        ust,alt=b.split('<summary>Eski metnin tamamını göster</summary>')
+        self.assertNotIn('kelime80',ust.split('class="once uzun"')[1]);self.assertIn('kelime80',alt.split('</details>')[0])
+        self.assertIn('<ins>Kısa</ins>',b);self.assertIn('.once.uzun del{text-decoration:none}',b)
+    def test_kisa_silinti_katlanmaz(self):
+        n,s=self.satir('# T\n\nuzun uzun metin.\n',lambda m:m.replace('uzun uzun','kısa'));self.ozet(kisalt=1,taranan=1)
+        b=self.sayfa()
+        self.assertNotIn('Eski metnin tamamını göster',b);self.assertNotIn('class="once uzun"',b)
+    def test_klasoru_bulunamayan_projeler(self):
+        self.gece_notu('notes/b.md','arandiginda','# B\n',proje='/yok/uzun/klasor-x');self.gece_notu('notes/c.md','arandiginda','# C\n',proje='/yok/uzun/klasor-x')
+        self.gece_notu('notes/d.md','arandiginda','# D\n',proje='/yok/baska')
+        b=self.sayfa()
+        self.assertIn('Klasörü bulunamayan projeler (2)',b);self.assertEqual(b.count('Klasörü bulunamayan projeler (2)'),2)
+        self.assertIn('Bu projelerin klasörleri bulunamadı. Notlar hafızada duruyor.',b)
+        self.assertIn('<strong>klasor-x</strong> <small>2 not</small>',b);self.assertIn('<summary>Konumu göster</summary><p class="yol">/yok/uzun/klasor-x</p>',b)
+        self.assertNotIn('title="/yok',b);self.assertNotIn('Klasörsüz',b)
+    def test_bolum_sirasi(self):
+        self.oneri(title='A')
+        self.gece_notu('notes/d.md','arandiginda','# D\n',title='Dok',proje='/x/alfa')
+        gece_kayit.ekle(self.root,dict(kosu='k1',kimlik='notes/d.md',karar='dokunma',gerekce='iyi',durum='uygulandi'))
+        n,s=self.satir('# T\n\nuzun uzun metin.\n',lambda m:m.replace('uzun uzun','kısa'),yol='notes/e.md');self.ozet(dokunma=1,kisalt=1,taranan=2)
+        b=self.sayfa()
+        m=b.split('<main>')[1]
+        sira=[m.index(x) for x in ('Bekçi · Gece bakımı','id="oneriler"','id="son-gece"','class="kart" id="kart-','Dokunulmayan notlar (1)','id="onceki"','id="klasorsuz"')]
+        self.assertEqual(sira,sorted(sira))
+        nav=b.split('<nav>')[1].split('</nav>')[0]
+        self.assertEqual(re.findall(r'href="#([^"]+)"',nav),['oneriler','son-gece','onceki','klasorsuz'])
+    def test_gece_gezintisi(self):
+        self.ozet(kosu='k1',taranan=1,dokunma=1)
+        gece_kayit.ekle(self.root,dict(kosu='k2',tur='ozet',zaman=2**31,sayilar={}))
+        c=self.giris()
+        b=self.istek('GET','/',cerez=c)[2]
+        self.assertIn('<h2>Son 7 gece</h2>',b);self.assertEqual(b.count('Görüntülenen gece'),1);self.assertNotIn('Son geceye dön',b)
+        self.assertRegex(b,r'<li class="secili"><a href="/\?gece=k2">[^<]*</a> <span class="rozet dikkat">Görüntülenen gece</span>')
+        b=self.istek('GET','/?gece=k1',cerez=c)[2]
+        self.assertIn('<a href="/">Son geceye dön</a>',b)
+        self.assertRegex(b,r'<li class="secili"><a href="/\?gece=k1">[^<]*</a> <span class="rozet dikkat">Görüntülenen gece</span>')
+    def test_alt_bilgi_ve_boyutlar(self):
+        b=self.sayfa()
+        self.assertEqual(b.count('Panel 30 dakika işlem yapılmazsa kapanır. Gece bakımı devam eder.'),2)
+        self.assertIn('.yan-alt{margin-top:auto',b);self.assertIn('.sayfa-alt{display:none',b)
+        for ks in ('min-height:44px','.rozet{display:inline-block;font-family:var(--mono);font-size:13px'):self.assertIn(ks,b)
+        self.assertNotIn('<script',b);self.assertNotIn('onclick',b)
 
 class Yarida(PanelTaban):
     def test_ozetsiz_kosu_listelenir_ve_geri_alinir(self):
@@ -355,7 +524,7 @@ class Yarida(PanelTaban):
         c=self.giris()
         _,_,b=self.istek('GET','/',cerez=c)
         self.assertIn('yarıda kaldı',b);self.assertIn('<ins>Kısa.</ins>',b)
-        self.assertEqual(self.post(c,'/geri',kayit=s['id']),'Geri alındı.')
+        self.assertEqual(self.post(c,'/geri',kayit=s['id']),'Not önceki hâline döndü.')
         self.assertEqual(n.yol.read_bytes(),eski)
     def test_birlesik_siralama_ve_sinir(self):
         for i in range(7):
@@ -368,7 +537,7 @@ class Yarida(PanelTaban):
 class Islemler(PanelTaban):
     def test_geri_al_dugmesi(self):
         n,eski,s=self.kisalt_satiri();c=self.giris()
-        self.assertEqual(self.post(c,'/geri',kayit=s['id']),'Geri alındı.')
+        self.assertEqual(self.post(c,'/geri',kayit=s['id']),'Not önceki hâline döndü.')
         self.assertEqual(n.yol.read_bytes(),eski)
     def test_geri_sonrasi_secili_gece_korunur(self):
         n,eski,s=self.kisalt_satiri(kosu='k1')
@@ -378,7 +547,7 @@ class Islemler(PanelTaban):
         self.assertIn('name="gece" value="k1"',b)
         k,h,_=self.istek('POST','/geri',dict(kayit=s['id'],gece='k1'),c)
         q=parse_qs(urlsplit(h['Location']).query)
-        self.assertEqual((k,q['gece'],q['ileti']),(303,['k1'],['Geri alındı.']))
+        self.assertEqual((k,q['gece'],q['ileti']),(303,['k1'],['Not önceki hâline döndü.']))
         k,h,_=self.istek('POST','/geri',dict(kayit=s['id'],gece='yok'),c)
         self.assertNotIn('gece',parse_qs(urlsplit(h['Location']).query))
     def test_ikinci_geri_alma_iletisi(self):
@@ -388,9 +557,9 @@ class Islemler(PanelTaban):
     def test_kabul_ve_ret(self):
         a=self.oneri(title='Genel kural',text='Metin bir');b=self.oneri(title='Öteki',text='Metin iki',time=2000)
         c=self.giris()
-        self.assertTrue(self.post(c,'/kabul',oneri=a,kapsam='genel').startswith('Kabul edildi'))
+        self.assertEqual(self.post(c,'/kabul',oneri=a,kapsam='genel'),'Öneri tüm projeler için hafızaya eklendi.')
         self.assertTrue(any(n.baslik=='Genel kural' for n in notlar.tara(self.v)))
-        self.assertEqual(self.post(c,'/ret',oneri=b,gerekce='gereksiz'),'Reddedildi.')
+        self.assertEqual(self.post(c,'/ret',oneri=b,gerekce='gereksiz'),'Öneri reddedildi.')
         self.assertEqual(havuz.kararlar(self.root)[b]['outcome'],'ret')
         self.assertEqual(havuz.bekleyenler(self.root),[])
     def test_havuz_hatasi_gorunur(self):

@@ -77,6 +77,15 @@ def _arsiv_notu(root,r):
 def _geri_alinabilir(r):
     return r.get('durum') in ('uygulandi','hata') and r.get('karar') in ('kisalt','arsiv') and r.get('eski_dosya') and r.get('sonuc_sha') and r.get('id')
 
+def _geri_taze_mi(root,r):
+    """Geri alma düğmesi için salt okunur denetim (gece.geri_al ile aynı ölçüt): not sonradan değişmediyse True."""
+    try:
+        n=notlar.oku(Path(root)/'vault',r['kimlik'])
+        simdi=_sha(n.yol.read_bytes())
+        if r.get('karar')=='arsiv' and not notlar.arsivde(n):return False
+    except Exception:return False
+    return simdi==r.get('sonuc_sha')
+
 # --- okunur metinler ---
 def _proje_adi(proje,kapsam=None):
     """Projenin kısa adı: yolun son parçası; genel kapsam ya da proje yoksa 'Genel'."""
@@ -104,18 +113,27 @@ def _sayi(v):
     return v if isinstance(v,int) and not isinstance(v,bool) and v>0 else 0
 
 def _cumle(g):
-    """Gecenin tek cümlelik özeti (tarihsiz)."""
+    """Gecenin tek cümlelik özeti (tarihsiz); yarım kalan bakımı tamamlanmış gibi göstermez."""
     sy=g.get('sayilar') if isinstance(g.get('sayilar'),dict) else {}
     c=lambda k:_sayi(sy.get(k))
-    if c('taranan')==0:s='Gözden geçirilen not yok.'
-    else:
-        p=[f"{_ek(c('dokunma'),'yonelme')} dokunulmadı"]
-        if c('kisalt'):p.append(f"{_ek(c('kisalt'),'iyelik')} düzeltildi")
+    taranan=c('taranan')
+    bakilan=sum(c(k) for k in ('dokunma','kisalt','arsiv','atlanan','kota','hata','private'))
+    yarim=bool(g.get('yarida')) or bool(c('durduruldu')) or bakilan<taranan
+    parcalar=[]
+    if bakilan:
+        parcalar=[f"{_ek(c('dokunma'),'yonelme')} dokunulmadı"]
+        if c('kisalt'):parcalar.append(f"{_ek(c('kisalt'),'iyelik')} düzeltildi")
         for k,tur,m in (('arsiv','iyelik','arşivlendi'),('atlanan','iyelik','atlandı'),('kota','bulunma','kota doldu'),('hata','bulunma','hata'),('private','iyelik','gizli olduğu için okunmadı')):
-            if c(k):p.append(f'{_ek(c(k),tur)} {m}')
-        s=f"{c('taranan')} not gözden geçirildi: {', '.join(p)}."
-    if g.get('yarida'):s+=' Koşu yarıda kaldı.'
-    elif c('durduruldu'):s+=' Koşu durduruldu.'
+            if c(k):parcalar.append(f'{_ek(c(k),tur)} {m}')
+    ayrinti=f": {', '.join(parcalar)}" if parcalar else ''
+    if taranan==0 and not bakilan:s='Gözden geçirilen not yok.'
+    elif yarim:s=f"{taranan} not seçildi, {_ek(bakilan,'iyelik')} gözden geçirildi{ayrinti}."
+    else:s=f"{taranan} not gözden geçirildi{ayrinti}."
+    if yarim:
+        if c('kota'):s+=' Kullanım sınırı dolduğu için bakım yarıda kaldı.'
+        elif g.get('yarida'):s+=' Bakım yarıda kaldı.'
+        elif c('durduruldu'):s+=' Bakım durduruldu.'
+        else:s+=' Bakım yarıda kaldı.'
     return s
 
 # --- alan alan fark ---
@@ -136,16 +154,26 @@ def _kelime_farki(a,b):
 def _paragraflar(m):
     return [p for p in re.split(r'\r?\n[ \t]*\r?\n',m.strip()) if p.strip()]
 
-def _onsonra(once,sonra,sinif):
-    """Önce/Sonra blokları; boş taraf gösterilmez."""
+UZUN_SILINTI=400
+ONIZLEME=300
+
+def _onsonra(once,sonra,sinif,once_duz=None):
+    """Önce/Sonra blokları; boş taraf gösterilmez. once_duz: Önce'nin düz metni; 400 karakterden uzunsa özet + katlanmış tam metin."""
     bl=[]
-    if once:bl.append(f'<div class="once"><span class="et">Önce</span><div class="m">{once}</div></div>')
+    if once:
+        duz=(once_duz or '').strip()
+        if len(duz)>UZUN_SILINTI:
+            ilk=duz[:ONIZLEME]
+            if ' ' in ilk:ilk=ilk.rsplit(' ',1)[0]
+            ic=f'<div class="m">{ESC(ilk)}…</div><details class="tam"><summary>Eski metnin tamamını göster</summary><div class="m">{once}</div></details>'
+            bl.append(f'<div class="once uzun"><span class="et">Önce</span>{ic}</div>')
+        else:bl.append(f'<div class="once"><span class="et">Önce</span><div class="m">{once}</div></div>')
     if sonra:bl.append(f'<div class="sonra"><span class="et">Sonra</span><div class="m">{sonra}</div></div>')
     return f'<div class="degisim {sinif}">{"".join(bl)}</div>'
 
 def _alan_blogu(ad,eski,yeni):
     yok='<span class="soluk">(yok)</span>'
-    return f'<div class="alan"><h4>{ESC(ad)}</h4>{_onsonra(ESC(eski) if eski else yok,ESC(yeni) if yeni else yok,"satir")}</div>'
+    return f'<div class="alan"><h4>{ESC(ad)}</h4>{_onsonra(ESC(eski) if eski else yok,ESC(yeni) if yeni else yok,"satir",eski)}</div>'
 
 def _govde_blogu(eski,yeni):
     """Yalnız değişen paragraflar, kelime düzeyinde vurgulu."""
@@ -164,7 +192,7 @@ def _govde_blogu(eski,yeni):
                 else:p,q=p[:h],q[:h]
                 kesildi=True
             kalan-=len(p)+len(q)
-            bloklar.append(_onsonra(*_kelime_farki(p,q),'govde'))
+            bloklar.append(_onsonra(*_kelime_farki(p,q),'govde',p))
         if kesildi:break
     s=['<div class="alan"><h4>Metin</h4>']+bloklar
     if kesildi:s.append('<p class="soluk">(devamı kısaltıldı)</p>')
@@ -204,26 +232,27 @@ CSS="""
 html,body{margin:0;background:var(--zemin);color:var(--metin);font:14px/1.5 var(--yazi)}
 a{color:var(--limon)}
 button,input{font:inherit;color:inherit}
-button{background:var(--panel-2);color:var(--metin);border:1px solid var(--cizgi);border-radius:4px;padding:6px 12px;font-weight:600;cursor:pointer}
+button{background:var(--panel-2);color:var(--metin);border:1px solid var(--cizgi);border-radius:4px;padding:10px 16px;min-height:44px;font-weight:600;cursor:pointer}
 button:hover{border-color:var(--limon);color:var(--limon)}
 button.ana{background:var(--limon);border-color:var(--limon);color:var(--zemin)}
 button.ana:hover{background:var(--limon-koyu);border-color:var(--limon-koyu);color:var(--zemin)}
 button:disabled{opacity:.5;cursor:not-allowed}
-input{background:var(--zemin);border:1px solid var(--cizgi);border-radius:4px;padding:6px 8px}
-input:focus,button:focus-visible,summary:focus-visible{outline:2px solid var(--limon);outline-offset:1px}
+input[type=text]{background:var(--zemin);border:1px solid var(--cizgi);border-radius:4px;padding:10px;min-height:44px;width:100%}
+input:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid var(--limon);outline-offset:1px}
 .kabuk{display:grid;grid-template-columns:200px 1fr;min-height:100vh}
 .yan{background:var(--zemin);border-right:1px solid var(--cizgi);padding:16px 12px;display:flex;flex-direction:column;gap:16px;position:sticky;top:0;height:100vh;overflow-y:auto}
 .marka strong{font-size:18px;color:var(--limon);display:block}
-.marka small{display:block;color:var(--soluk);font-family:var(--mono);font-size:11px}
+.marka small{display:block;color:var(--soluk);font-family:var(--mono);font-size:13px}
 .yan nav{display:flex;flex-direction:column;gap:2px}
-.yan nav a{color:var(--metin);text-decoration:none;padding:7px 10px;border-radius:4px}
+.yan nav a{color:var(--metin);text-decoration:none;padding:10px;min-height:44px;display:flex;align-items:center;border-radius:4px}
+.yan-alt{margin-top:auto;color:var(--soluk);font-size:13px}.sayfa-alt{display:none;color:var(--soluk);font-size:13px;padding:0 14px 20px}
 .yan nav a:hover{background:var(--panel);color:var(--limon)}
 main{padding:20px 24px;min-width:0;max-width:60rem}
-h1{font-size:20px;margin:0 0 16px}
+h1{font-size:22px;margin:0 0 8px}
+.giris{margin:0 0 20px}.giris p{margin:4px 0}.durum{font-size:15px}.durum a{display:inline-block;padding:10px 0}
 h2{font-size:15px;margin:32px 0 10px;color:var(--limon)}
-#son-gece>h2{margin-top:0}
-h3{font-size:13px;margin:18px 0 8px;color:var(--soluk);font-family:var(--mono)}
-h4{font-size:12px;margin:10px 0 4px;color:var(--soluk)}
+h3{font-size:15px;margin:18px 0 8px;color:var(--soluk);font-family:var(--mono)}
+h4{font-size:14px;margin:10px 0 4px;color:var(--soluk)}
 .soluk,small{color:var(--soluk)}
 p{margin:6px 0}
 .ozet-cumle{font-size:15px;background:var(--panel);border:1px solid var(--cizgi);border-left:3px solid var(--limon);border-radius:6px;padding:10px 14px;margin:0 0 8px}
@@ -232,7 +261,7 @@ p{margin:6px 0}
 .kart{background:var(--panel);border:1px solid var(--cizgi);border-radius:6px;padding:12px 14px;margin:0 0 10px}
 .kart-ust{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center}
 .kart-ust strong{font-size:15px;overflow-wrap:anywhere}
-.rozet{display:inline-block;font-family:var(--mono);font-size:11px;padding:1px 8px;border-radius:10px;border:1px solid var(--cizgi);color:var(--soluk)}
+.rozet{display:inline-block;font-family:var(--mono);font-size:13px;padding:1px 8px;border-radius:10px;border:1px solid var(--cizgi);color:var(--soluk)}
 .rozet.dikkat{color:var(--limon);border-color:var(--limon)}
 .rozet.iyi{color:var(--yesil);border-color:var(--yesil)}
 .rozet.kotu{color:var(--kirmizi);border-color:var(--kirmizi)}
@@ -240,23 +269,31 @@ p{margin:6px 0}
 .degisim>div{border-radius:4px;padding:6px 10px;border-left:3px solid var(--cizgi)}
 .once{background:rgba(255,180,171,.08);border-left-color:var(--kirmizi)!important}
 .sonra{background:rgba(103,223,112,.08);border-left-color:var(--yesil)!important}
-.et{display:block;font-size:11px;color:var(--soluk);text-transform:uppercase;letter-spacing:.04em}
+.et{display:block;font-size:13px;color:var(--soluk);text-transform:uppercase;letter-spacing:.04em}
 .m{white-space:pre-wrap;overflow-wrap:anywhere}
 .satir .once .m{text-decoration:line-through;color:var(--kirmizi)}
+.once.uzun .m,.satir .once.uzun .m{text-decoration:none}.once.uzun del{text-decoration:none}
 .satir .sonra .m{color:var(--yesil)}
 del{background:rgba(255,180,171,.22);color:var(--kirmizi);text-decoration:line-through}
 ins{background:rgba(103,223,112,.22);color:var(--yesil);text-decoration:none}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--zemin);border:1px solid var(--cizgi);border-radius:6px;padding:10px;font:12px/1.5 var(--mono);margin:6px 0}
-details{margin:8px 0}summary{cursor:pointer;color:var(--soluk)}summary:hover{color:var(--limon)}
-.kart form,.satir-form{display:inline-flex;gap:6px;align-items:center;margin:4px 8px 0 0}
+details{margin:8px 0}summary{cursor:pointer;color:var(--soluk);display:list-item;padding:10px 0;min-height:44px}summary:hover{color:var(--limon)}
+.kart form{margin:4px 0 0}
+.kapsam{border:0;padding:0;margin:8px 0}.kapsam legend{color:var(--soluk);padding:0 0 2px}
+.secenek{display:flex;align-items:center;gap:10px;min-height:44px;cursor:pointer}.secenek input{width:22px;height:22px;margin:0;accent-color:var(--limon)}
+.ret{border-top:1px solid var(--cizgi);margin-top:10px}.ret label{display:block;margin:4px 0}.ret form{margin-top:0}.ret p{margin:4px 0 10px}
+.tam summary{color:var(--mavi)}
+.yol{overflow-wrap:anywhere;font:13px/1.5 var(--mono);color:var(--soluk)}
 .oneri-metin{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0}
 .liste{list-style:none;padding:0;margin:0;display:grid;gap:6px}
 .liste li{background:var(--panel);border:1px solid var(--cizgi);border-radius:6px;padding:8px 12px}
 .liste li.secili{background:var(--panel-2);border-color:var(--limon);box-shadow:inset 3px 0 0 var(--limon)}
-.liste li span{display:block;color:var(--soluk);font-size:13px}
+.liste li span.cumle{display:block;color:var(--soluk);font-size:13px}
+.liste a{display:inline-block;padding:10px 0}
+.klasorsuz li{margin:4px 0}
 .dokunma ul{margin:4px 0 8px;padding-left:18px}
 .dokunma li{margin:2px 0}
-@media(max-width:760px){.kabuk{grid-template-columns:1fr}.yan{position:static;height:auto;border-right:0;border-bottom:1px solid var(--cizgi)}.yan nav{flex-direction:row;flex-wrap:wrap}main{padding:14px}input[type=text]{width:100%}}
+@media(max-width:760px){.kabuk{grid-template-columns:1fr}.yan{position:static;height:auto;border-right:0;border-bottom:1px solid var(--cizgi)}.yan nav{flex-direction:row;flex-wrap:wrap}.yan-alt{display:none}.sayfa-alt{display:block}main{padding:14px}}
 """
 
 def _form(yol,alanlar,dugme,kapali,ek='',sinif=''):
@@ -279,6 +316,31 @@ def _gruplar(gruplar,ic,etiket='h3'):
     """{ad: [parça]} -> başlıklı gruplar; 'Genel' önce, ötekiler ada göre."""
     return ''.join(f'<section><{etiket}>{ESC(ad)}</{etiket}>{ic(gruplar[ad])}</section>' for ad in sorted(gruplar,key=lambda a:(a!='Genel',a.casefold())))
 
+INTRO='Bekçi her gece notlarını gözden geçirir ve gereken değişiklikleri kendisi yapar. Onay vermen gerekmez, istemediğin değişiklikleri geri alabilirsin. Yeni öneriler sen kabul edene kadar hafızaya eklenmez.'
+ALT_METIN='Panel 30 dakika işlem yapılmazsa kapanır. Gece bakımı devam eder.'
+
+def _oneri_karti(r,donuk,gece):
+    oid=r['id'];baslik=(r.get('title') or '').strip()
+    gizli=f'<input type="hidden" name="oneri" value="{ESC(oid)}">'+(f'<input type="hidden" name="gece" value="{ESC(gece)}">' if gece else '')
+    kapali=' disabled' if donuk else ''
+    s=[f'<div class="kart"><div class="kart-ust"><strong>{ESC(baslik or "(başlıksız)")}</strong><span class="rozet">{ESC(_proje_adi(r.get("proje")))}</span></div>'
+       f'<div class="oneri-metin">{ESC(r.get("text",""))}</div><p class="soluk">Neden: {ESC(r.get("reason",""))}</p>']
+    if not baslik:s.append('<p class="soluk">Başlıksız eski öneri yalnızca reddedilebilir.</p>')
+    else:
+        proje=r.get('proje')
+        secenek=lambda deger,metin,sec:f'<label class="secenek"><input type="radio" name="kapsam" value="{deger}"{" checked" if sec else ""}> <span>{metin}</span></label>'
+        if proje:
+            ikili=secenek('proje',f'Yalnızca {ESC(_proje_adi(proje))} projesinde',True)+secenek('genel','Tüm projelerde',False)
+            not_=''
+        else:
+            ikili=secenek('genel','Tüm projelerde',True)
+            not_='<p class="soluk">Proje belirtilmemiş. Bu öneriyi yalnızca tüm projeler için kaydedebilirsin.</p>'
+        s.append(f'<form method="post" action="/kabul">{gizli}<fieldset class="kapsam"><legend>Nerede hatırlansın?</legend>{ikili}</fieldset>{not_}<button type="submit" class="ana"{kapali}>Hafızaya ekle</button></form>')
+    rid=f'ret-{ESC(oid)}'
+    s.append(f'<details class="ret"><summary>Reddet</summary><form method="post" action="/ret">{gizli}<label for="{rid}">Neden reddediyorsun? (zorunlu)</label>'
+             f'<input type="text" id="{rid}" name="gerekce" required><p class="soluk">Öneri hafızaya eklenmez, gerekçen kaydedilir.</p><button type="submit" class="ikincil"{kapali}>Öneriyi reddet</button></form></details></div>')
+    return ''.join(s)
+
 def _sayfa(root,secili,ileti):
     root=Path(root)
     donuk=kes.donuk(root)
@@ -287,40 +349,55 @@ def _sayfa(root,secili,ileti):
     if secili not in kosular:secili=kosular[0] if kosular else None
     bek=havuz.bekleyenler(root)
     ks=havuz.klasorsuz(root)
-    s=[f'<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bekçi paneli</title><style>{CSS}</style></head><body><div class="kabuk">'
+    n=len(bek)
+    s=[f'<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bekçi · Gece bakımı</title><style>{CSS}</style></head><body><div class="kabuk">'
        '<aside class="yan"><div class="marka"><strong>Bekçi</strong><small>Gece bakımı</small></div><nav>'
-       f'<a href="#son-gece">Son gece</a><a href="#onceki">Önceki geceler</a><a href="#oneriler">Bekleyen öneriler ({len(bek)})</a><a href="#klasorsuz">Klasörsüz notlar ({len(ks)})</a>'
-       '</nav></aside><main><h1>Bekçi paneli</h1>']
+       f'<a href="#oneriler">Bekleyen öneriler ({n})</a><a href="#son-gece">Gece bakımı</a><a href="#onceki">Son 7 gece</a><a href="#klasorsuz">Klasörü bulunamayan projeler ({len(ks)})</a>'
+       f'</nav><p class="yan-alt">{ESC(ALT_METIN)}</p></aside><main>'
+       f'<header class="giris"><h1>Bekçi · Gece bakımı</h1><p>{ESC(INTRO)}</p>'
+       +(f'<p class="durum"><strong>{n} öneri kararını bekliyor</strong> · <a href="#oneriler">Önerilere bak</a></p>' if n else '<p class="durum">Kararını bekleyen öneri yok.</p>')+'</header>']
     if donuk:s.append(f'<p class="uyari">{ESC(kes.DONDURMA_METNI)}</p>')
-    if ileti:s.append(f'<p class="ileti">{ESC(ileti)}</p>')
-    s.append('<section id="son-gece">')
+    s.append('<section id="oneriler">')
+    if ileti:s.append(f'<p class="ileti" role="status">{ESC(ileti)}</p>')
+    s.append(f'<h2>Bekleyen öneriler ({n})</h2>')
+    if not bek:s.append('<p class="soluk">Bekleyen öneri yok.</p>')
+    for r in bek:s.append(_oneri_karti(r,donuk,secili))
+    s.append('</section><section id="son-gece">')
     if secili:
         g=next(g for g in liste if g['kosu']==secili)
-        s.append(_degisiklikler(root,secili,donuk,_etiket(g),_cumle(g)))
-    else:s.append('<h2>Son gece</h2><p class="soluk">Henüz gece bakımı yapılmadı.</p>')
-    s.append('</section><section id="onceki"><h2>Önceki geceler</h2><ul class="liste">')
+        s.append(_degisiklikler(root,secili,donuk,_etiket(g),_cumle(g),secili!=kosular[0]))
+    else:s.append('<h2>Gece bakımı</h2><p class="soluk">Henüz gece bakımı yapılmadı.</p>')
+    s.append('</section><section id="onceki"><h2>Son 7 gece</h2><ul class="liste">')
     for g in liste:
         ad=' class="secili"' if g['kosu']==secili else ''
-        s.append(f'<li{ad}><a href="/?gece={quote(str(g["kosu"]))}">{ESC(_etiket(g))}</a><span>{ESC(_cumle(g))}</span></li>')
-    s.append('</ul></section><section id="oneriler"><h2>Bekleyen öneriler</h2>')
-    if not bek:s.append('<p class="soluk">Bekleyen öneri yok.</p>')
-    for r in bek:
-        ek='<input type="text" name="gerekce" placeholder="Ret gerekçesi" aria-label="Ret gerekçesi"> '
-        s.append(f'<div class="kart"><div class="kart-ust"><strong>{ESC(r.get("title") or "(başlıksız)")}</strong><span class="rozet">{ESC(_proje_adi(r.get("proje")))}</span></div>'
-                 f'<div class="oneri-metin">{ESC(r.get("text",""))}</div><p class="soluk">Neden: {ESC(r.get("reason",""))}</p>'
-                 +_form('/kabul',dict(oneri=r['id'],kapsam='proje'),'Kabul (bu proje)',donuk,sinif='ana')
-                 +_form('/kabul',dict(oneri=r['id'],kapsam='genel'),'Kabul (genel)',donuk,sinif='ana')
-                 +_form('/ret',dict(oneri=r['id']),'Ret',donuk,ek,'ikincil')+'</div>')
-    s.append('</section><section id="klasorsuz"><h2>Klasörsüz notlar</h2>')
+        isaret=' <span class="rozet dikkat">Görüntülenen gece</span>' if g['kosu']==secili else ''
+        s.append(f'<li{ad}><a href="/?gece={quote(str(g["kosu"]))}">{ESC(_etiket(g))}</a>{isaret}<span class="cumle">{ESC(_cumle(g))}</span></li>')
+    s.append(f'</ul></section><section id="klasorsuz"><h2>Klasörü bulunamayan projeler ({len(ks)})</h2>')
     if not ks:s.append('<p class="soluk">Yok.</p>')
-    else:s.append('<ul>'+''.join(f'<li><span title="{ESC(y)}">{ESC(Path(y).name or y)}</span> <small>{n} not</small></li>' for y,n in sorted(ks.items()))+'</ul>')
-    s.append('</section></main></div></body></html>')
+    else:
+        s.append('<p class="soluk">Bu projelerin klasörleri bulunamadı. Notlar hafızada duruyor.</p><ul class="klasorsuz">'
+                 +''.join(f'<li><strong>{ESC(Path(y).name or y)}</strong> <small>{n} not</small><details><summary>Konumu göster</summary><p class="yol">{ESC(y)}</p></details></li>' for y,n in sorted(ks.items()))+'</ul>')
+    s.append(f'</section></main></div><footer class="sayfa-alt">{ESC(ALT_METIN)}</footer></body></html>')
     return '\n'.join(s)
 
-def _degisiklikler(root,kosu,donuk,etiket=None,cumle=''):
+GERI_METIN=dict(kisalt='Notun önceki hâline dön',arsiv='Arşivden çıkar')
+BAYAT='Bu not daha sonra değişti. Yeni değişiklikleri korumak için geri alınamıyor.'
+
+def _basarisiz_rozet(karar,durum):
+    """Uygulanmamış satırın rozeti; yapılmamış işi yapılmış gibi göstermez."""
+    if not isinstance(durum,str):return None
+    ek={'kota':'Düzeltilemedi — kullanım sınırı doldu','hata':'Düzeltilemedi — hata'}
+    if karar=='arsiv':ek={'kota':'Arşivlenemedi — kullanım sınırı doldu','hata':'Arşivlenemedi — hata'}
+    if durum in ek:return ('kotu',ek[durum])
+    if durum=='atlandi':return ('','Atlandı')
+    if durum=='private':return ('','Okunmadı — gizli bilgi')
+    return None
+
+def _degisiklikler(root,kosu,donuk,etiket=None,cumle='',eski_gece=False):
     satirlar=[r for r in gece_kayit.satirlar(root) if isinstance(r,dict) and r.get('tur')!='ozet']
     geri={x['ref'] for x in satirlar if x.get('durum')=='geri_alindi' and isinstance(x.get('ref'),str) and x['ref']}
-    s=[f'<h2>Gece {ESC(kosu if etiket is None else etiket)}</h2>']
+    s=['<h2>Gece bakımı</h2>']
+    if eski_gece:s.append('<p class="soluk">Eski bir geceyi görüntülüyorsun; bekleyen öneriler her zaman günceldir. <a href="/">Son geceye dön</a></p>')
     if cumle:s.append(f'<p class="ozet-cumle">{ESC(etiket)} — {ESC(cumle)}</p>')
     dokunma={}
     kartlar={}
@@ -342,11 +419,16 @@ def _degisiklikler(root,kosu,donuk,etiket=None,cumle=''):
             if durum=='uygulandi':
                 if r.get('karar')=='arsiv':rozet=[('dikkat','Arşivlendi')]
                 elif not rozet:rozet=[('dikkat','Düzeltildi')]
-            else:rozet=[(DURUM_SINIF.get(durum,'') if isinstance(durum,str) else '',str(_ad(DURUM_AD,durum)) if durum else 'Bilinmiyor')]
-            if _geri_alinabilir(r):icerik+=_form('/geri',dict(kayit=r['id'],gece=kosu),'Geri al',donuk,sinif='ikincil')
-            if durum!='uygulandi':rozet.insert(0,('',str(_ad(KARAR_AD,r.get('karar')))))
+            else:
+                b=_basarisiz_rozet(r.get('karar'),durum)
+                if b:rozet=[b]
+                else:rozet=[(DURUM_SINIF.get(durum,'') if isinstance(durum,str) else '',str(_ad(DURUM_AD,durum)) if durum else 'Bilinmiyor')];rozet.insert(0,('',str(_ad(KARAR_AD,r.get('karar')))))
+            if _geri_alinabilir(r):
+                if _geri_taze_mi(root,r):icerik+=_form('/geri',dict(kayit=r['id'],gece=kosu),GERI_METIN[r['karar']],donuk,sinif='ikincil')
+                else:icerik+=f'<p class="soluk">{ESC(BAYAT)}</p>'
         rz=''.join(f'<span class="rozet {ESC(c)}">{ESC(m)}</span>' for c,m in rozet)
-        kartlar.setdefault(grup,[]).append(f'<div class="kart"><div class="kart-ust"><strong>{ESC(baslik)}</strong>{rz}</div><p class="soluk">Neden: {ESC(r.get("gerekce",""))}</p>{icerik}</div>')
+        kid=f' id="kart-{ESC(r["id"])}"' if isinstance(r.get('id'),str) and r['id'] else ''
+        kartlar.setdefault(grup,[]).append(f'<div class="kart"{kid}><div class="kart-ust"><strong>{ESC(baslik)}</strong>{rz}</div><p class="soluk">Neden: {ESC(r.get("gerekce",""))}</p>{icerik}</div>')
     if kartlar:s.append(_gruplar(kartlar,''.join))
     else:s.append('<p class="soluk">Bu gece düzeltme ya da arşiv yok.</p>')
     if dokunma:
@@ -369,6 +451,10 @@ def _yaz(root,islem):
                 return islem()
     except (gece.GeriHatasi,havuz.HavuzHatasi) as e:return str(e)
     except Exception:return 'İşlem yapılamadı.'
+
+def _kimliksiz(ileti):
+    """İletideki kayıt kimliği benzeri onaltılık dizgileri (8+ hane) atar."""
+    return re.sub(r'\s*\b[0-9a-f]{8,}\b','',ileti)
 
 class Isleyici(BaseHTTPRequestHandler):
     timeout=10
@@ -430,19 +516,26 @@ class Isleyici(BaseHTTPRequestHandler):
         yol=urlsplit(self.path).path
         if yol=='/geri':
             def islem():
-                gece.geri_al(root,f.get('kayit',''));return 'Geri alındı.'
+                satir=gece.geri_al(root,f.get('kayit',''))
+                return 'Not arşivden çıkarıldı.' if satir.get('karar')=='arsiv' else 'Not önceki hâline döndü.'
         elif yol=='/kabul':
             def islem():
-                ref=havuz.kabul(root,f.get('oneri',''),f.get('kapsam',''));return f'Kabul edildi: {ref}'
+                oid,kapsam=f.get('oneri',''),f.get('kapsam','')
+                satir=next((r for r in havuz.satirlar(root) if r.get('id')==oid),None)
+                havuz.kabul(root,oid,kapsam)
+                if kapsam=='proje':return f'Öneri yalnızca {_proje_adi(satir.get("proje") if satir else None)} projesi için hafızaya eklendi.'
+                return 'Öneri tüm projeler için hafızaya eklendi.'
         elif yol=='/ret':
             def islem():
-                havuz.ret(root,f.get('oneri',''),f.get('gerekce',''));return 'Reddedildi.'
+                havuz.ret(root,f.get('oneri',''),f.get('gerekce',''));return 'Öneri reddedildi.'
         else:return self._red(404,'Yok.')
-        ileti=_yaz(root,islem)
+        ileti=_kimliksiz(_yaz(root,islem))
         kosu=f.get('gece','')
-        if yol=='/geri' and kosu and any(g['kosu']==kosu for g in geceler(root)):
-            return self._yonlendir('/?gece='+quote(kosu)+'&ileti='+quote(ileti))
-        self._yonlendir('/?ileti='+quote(ileti))
+        yer='/?'
+        if kosu and any(g['kosu']==kosu for g in geceler(root)):yer+='gece='+quote(kosu)+'&'
+        yer+='ileti='+quote(ileti)
+        yer+='#kart-'+quote(f.get('kayit',''),safe='') if yol=='/geri' and f.get('kayit') else '#oneriler'
+        self._yonlendir(yer)
 
 class Panel(HTTPServer):
     timeout=0.5
