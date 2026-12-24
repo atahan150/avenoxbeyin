@@ -10,7 +10,7 @@ kurulu kopyaları bu deponun aynı yollarıyla birebirdir.
 
 | Dosya | Görev |
 |---|---|
-| `bin/hafiza` | `durum`, `ara`, `arsiv`, `kararlar`, `oneriler`, `tasi`, `durdur`, `oner` komutları |
+| `bin/hafiza` | `durum`, `ara`, `arsiv`, `kararlar`, `oneriler`, `oneri-ret`, `oneri-kabul`, `tasi`, `durdur`, `oner` komutları |
 | `bin/yonet.py` | Bekçi oturumu (Opus), araçlar, kayıt/düzenleme/arşiv/birleştir/geri getir |
 | `bin/fihrist.py` | Salt okunur açılış fihristi (yakın seviye / üst seviyeler, 9.000 birim sınırı) |
 | `bin/baglam.py` | Oturumun son kullanıcı mesajları ve kayıt yasağı kilidi |

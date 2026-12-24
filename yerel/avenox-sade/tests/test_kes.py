@@ -234,8 +234,34 @@ class Kes(unittest.TestCase):
         for bozuk in (codex_json(iki,ORCA),codex_json(yalniz,ORCA)):
             (self.t/'orca-hooks.json').write_text(bozuk)
             once=agaci(self.t)
-            with self.assertRaises(ValueError):self.kes()
+            with self.assertRaises(ValueError) as e:self.kes()
+            self.assertEqual(str(e.exception),'Codex kancası beklenen biçimde değil: orca-hooks.json')
             self.assertEqual(agaci(self.t),once)
+
+    def test_codex_kancasi_bayraksiz_olmayan_komut_adli_hata(self):
+        g=json.loads(json.dumps(HAFIZA));g['hooks'][0]['command']+=' --extra'
+        with self.assertRaises(ValueError) as e:kes._kanca_codex_yeni(codex_json(g,ORCA).encode(),'x.json')
+        self.assertEqual(str(e.exception),'Codex kancası beklenen biçimde değil: x.json')
+        with self.assertRaises(ValueError) as e:kes._kanca_codex_yeni(b'{bozuk','y.json')
+        self.assertEqual(str(e.exception),'Codex kancası beklenen biçimde değil: y.json')
+        with self.assertRaises(ValueError) as e:kes._kanca_agy_yeni(b'\xff')
+        self.assertEqual(str(e.exception),'Antigravity kancası beklenen biçimde değil')
+
+    def test_baska_alanda_gecen_ad_hafiza_sayilmaz(self):
+        diger={"matcher":"x","hooks":[{"type":"command","command":"/ev/baska.sh","statusMessage":"claude-hafiza.py ile ilgisiz"}]}
+        raw=kes._kanca_codex_yeni(codex_json(HAFIZA,diger,ORCA).encode(),'x')
+        ss=json.loads(raw)['hooks']['SessionStart']
+        self.assertEqual(len(ss),4);self.assertEqual(ss[2],diger);self.assertEqual(ss[3],ORCA)
+        ag=dict(type='command',command='/ev/baska.sh',timeout=1,aciklama='claude-hafiza.py')
+        sd=json.loads(kes._kanca_agy_yeni(agy_json(AGY_KANCA,ag).encode()))['avenox-bekci']['SessionStart']
+        self.assertEqual(len(sd),3);self.assertEqual(sd[2],ag)
+
+    def test_iki_girdi_beklenmedik_cift_hata(self):
+        k=lambda e:dict(AGY_KANCA,command=AGY_KANCA['command']+e)
+        for cift in ((k(' --extra --near'),k(' --extra --above')),(k(' --near'),k(' --below'))):
+            with self.assertRaises(ValueError):kes._kanca_agy_yeni(agy_json(*cift).encode())
+        g=lambda e:dict(HAFIZA,hooks=[dict(HAFIZA['hooks'][0],command=HAFIZA['hooks'][0]['command']+e)])
+        with self.assertRaises(ValueError):kes._kanca_codex_yeni(codex_json(g(' --extra --near'),g(' --extra --above')).encode(),'x')
 
     def test_codex_kancasi_zaten_iki_parca_none(self):
         raw=kes._kanca_codex_yeni(codex_json(HAFIZA,ORCA).encode(),'x')

@@ -76,20 +76,24 @@ def _komutlu(oge,kanca,komut):
     c=copy.deepcopy(oge);kanca(c)['command']=komut
     return c
 
-def _iki_parca(liste,kanca,hata):
-    """Hafıza girdisini --near/--above ikiliye çevirir. (yeni_liste|None); beklenmedik biçimde ValueError."""
-    i=[k for k,o in enumerate(liste) if HAFIZA_KANCA in json.dumps(o)]
+class _Bicim(Exception):pass
+
+def _komutlu_mu(k):return isinstance(k,dict) and isinstance(k.get('command'),str) and HAFIZA_KANCA in k['command']
+
+def _iki_parca(liste,ilgili,kanca,hata):
+    """Hafıza girdisini --near/--above ikiliye çevirir. (yeni_liste|None); beklenmedik biçimde ValueError(hata)."""
     try:
+        i=[k for k,o in enumerate(liste) if ilgili(o)]
         if len(i)==1:
             o=liste[i[0]];komut=kanca(o)['command']
-            if not (isinstance(komut,str) and komut.endswith(HAFIZA_KANCA)):raise ValueError
-            return liste[:i[0]]+[_komutlu(o,kanca,komut+p) for p in PARCALAR]+liste[i[0]+1:]
-        if len(i)==2:
+            if komut.endswith(HAFIZA_KANCA):
+                return liste[:i[0]]+[_komutlu(o,kanca,komut+p) for p in PARCALAR]+liste[i[0]+1:]
+        elif len(i)==2:
             a,b=liste[i[0]],liste[i[1]];ka=kanca(a)['command']
-            if isinstance(ka,str) and ka.endswith(PARCALAR[0]):
+            if ka.endswith(PARCALAR[0]):
                 taban=ka[:-len(PARCALAR[0])]
-                if a==_komutlu(a,kanca,taban+PARCALAR[0]) and b==_komutlu(a,kanca,taban+PARCALAR[1]):return None
-    except (KeyError,IndexError,TypeError,AttributeError):pass
+                if taban.endswith(HAFIZA_KANCA) and b==_komutlu(a,kanca,taban+PARCALAR[1]):return None
+    except (_Bicim,KeyError,IndexError,TypeError,AttributeError):pass
     raise ValueError(hata)
 
 def _json_yaz(d):return (json.dumps(d,ensure_ascii=False,indent=2)+'\n').encode('utf-8')
@@ -97,14 +101,14 @@ def _json_yaz(d):return (json.dumps(d,ensure_ascii=False,indent=2)+'\n').encode(
 def _kanca_codex_yeni(raw,ad):
     """(yeni_bayt|None). Codex SessionStart hafıza grubunu ikiye böler; zaten iki parçalıysa None."""
     hata='Codex kancası beklenen biçimde değil: '+ad
-    d=json.loads(raw.decode('utf-8'))
-    def kanca(g):
-        if len(g['hooks'])!=1:raise ValueError(hata)
-        return g['hooks'][0]
-    try:liste=d['hooks']['SessionStart']
-    except (KeyError,TypeError):raise ValueError(hata)
+    try:d=json.loads(raw.decode('utf-8'));liste=d['hooks']['SessionStart']
+    except (ValueError,KeyError,TypeError):raise ValueError(hata)
     if not isinstance(liste,list):raise ValueError(hata)
-    yeni=_iki_parca(liste,kanca,hata)
+    def kanca(g):
+        if len(g['hooks'])!=1:raise _Bicim
+        return g['hooks'][0]
+    ilgili=lambda g:isinstance(g,dict) and isinstance(g.get('hooks'),list) and any(_komutlu_mu(k) for k in g['hooks'])
+    yeni=_iki_parca(liste,ilgili,kanca,hata)
     if yeni is None:return None
     d['hooks']['SessionStart']=yeni
     return _json_yaz(d)
@@ -112,13 +116,14 @@ def _kanca_codex_yeni(raw,ad):
 def _kanca_agy_yeni(raw):
     """(yeni_bayt|None). Antigravity avenox-bekci.SessionStart düz listesindeki hafıza girdisini ikiye böler."""
     hata='Antigravity kancası beklenen biçimde değil'
-    d=json.loads(raw.decode('utf-8'))
+    try:d=json.loads(raw.decode('utf-8'))
+    except ValueError:raise ValueError(hata)
     for ust in ('avenox-bekci','hooks'):
         if isinstance(d,dict) and isinstance(d.get(ust),dict) and 'SessionStart' in d[ust]:break
     else:raise ValueError(hata)
     liste=d[ust]['SessionStart']
     if not isinstance(liste,list):raise ValueError(hata)
-    yeni=_iki_parca(liste,lambda o:o,hata)
+    yeni=_iki_parca(liste,_komutlu_mu,lambda o:o,hata)
     if yeni is None:return None
     d[ust]['SessionStart']=yeni
     return _json_yaz(d)
