@@ -1,4 +1,4 @@
-import sys, io, json, socket, shutil, tempfile, threading, unittest, http.client, subprocess, importlib.util
+import sys, io, re, json, socket, shutil, tempfile, threading, unittest, http.client, subprocess, importlib.util
 from datetime import datetime
 from contextlib import redirect_stdout, redirect_stderr
 from importlib.machinery import SourceFileLoader
@@ -130,11 +130,11 @@ class Sayfa(PanelTaban):
     def test_kisaltma_farki_gorunur(self):
         self.kisalt_satiri();c=self.giris()
         _,_,b=self.istek('GET','/',cerez=c)
-        self.assertIn('tekrar vardı',b);self.assertIn('-Birinci paragraf.',b);self.assertIn('+Kısa.',b);self.assertIn('Geri al',b)
+        self.assertIn('tekrar vardı',b);self.assertIn('<del>Birinci paragraf.</del>',b);self.assertIn('<ins>Kısa.</ins>',b);self.assertIn('Geri al',b)
     def test_sonradan_degisti(self):
         n,_,s=self.kisalt_satiri();n.yol.write_text(n.yol.read_text()+'\nek\n',encoding='utf-8')
         _,_,b=self.istek('GET','/',cerez=self.giris())
-        self.assertIn('Not sonradan değişti.',b);self.assertNotIn('+Kısa.',b)
+        self.assertIn('Not sonradan değişti.',b);self.assertNotIn('<ins>',b)
     def test_not_yoksa_sayfa_cokmez(self):
         n,_,s=self.kisalt_satiri();n.yol.unlink()
         k,_,b=self.istek('GET','/',cerez=self.giris())
@@ -179,7 +179,7 @@ class Sayfa(PanelTaban):
     def test_arsiv_karti_eski_metni_gosterir(self):
         n,s=self.arsiv_satiri()
         _,_,b=self.istek('GET','/',cerez=self.giris())
-        self.assertIn('<details>',b);self.assertIn('&lt;b&gt;eski&lt;/b&gt; metin',b);self.assertNotIn('<b>eski',b)
+        self.assertIn('<details class="eski">',b);self.assertIn('&lt;b&gt;eski&lt;/b&gt; metin',b);self.assertNotIn('<b>eski',b)
         self.assertIn('Geri al',b)
     def test_arsiv_karti_arsivde_degil(self):
         import yonet
@@ -191,7 +191,7 @@ class Sayfa(PanelTaban):
         gece_kayit.ekle(self.root,dict(kosu='a1',kimlik='notes/a.md',karar='arsiv',gerekce='g',durum='atlandi'))
         gece_kayit.ekle(self.root,dict(kosu='a1',tur='ozet',sayilar={}))
         k,_,b=self.istek('GET','/',cerez=self.giris())
-        self.assertEqual(k,200);self.assertIn('arşiv',b);self.assertNotIn('Not arşivde değil.',b)
+        self.assertEqual(k,200);self.assertIn('Atlandı',b);self.assertNotIn('Not arşivde değil.',b)
     def test_gece_etiketi_tarih_saat(self):
         z=1798171200
         gece_kayit.ekle(self.root,dict(kosu='ham-kosu-xyz',tur='ozet',zaman=z,sayilar={}))
@@ -203,7 +203,7 @@ class Sayfa(PanelTaban):
     def test_turkce_etiketler(self):
         self.kisalt_satiri()
         _,_,b=self.istek('GET','/',cerez=self.giris())
-        self.assertIn('kısaltma · uygulandı',b);self.assertNotIn('kisalt ·',b);self.assertNotIn('uygulandi',b)
+        self.assertIn('Metin kısaldı',b);self.assertNotIn('kısaltma',b);self.assertNotIn('kisalt',b);self.assertNotIn('uygulandi',b);self.assertNotIn('uygulandı',b)
     def test_bilinmeyen_etiket_kacislanir(self):
         gece_kayit.ekle(self.root,dict(kosu='k9',kimlik='notes/a.md',karar='arsiv',gerekce='g',durum='<i>x</i>'))
         gece_kayit.ekle(self.root,dict(kosu='k9',tur='ozet',sayilar={}))
@@ -217,7 +217,93 @@ class Sayfa(PanelTaban):
     def test_geri_alinmis_kayit(self):
         n,_,s=self.kisalt_satiri();gece.geri_al(self.root,s['id'])
         _,_,b=self.istek('GET','/',cerez=self.giris())
-        self.assertIn('Geri alındı.',b);self.assertNotIn('action="/geri"',b)
+        self.assertIn('Geri alındı',b);self.assertNotIn('action="/geri"',b)
+
+class Okunur(PanelTaban):
+    def satir(self,govde,donustur,kosu='k1',yol='notes/a.md',**meta):
+        """Eski kopyası saklanmış, diskte donustur uygulanmış, motor eşitli düzeltme satırı."""
+        n=self.gece_notu(yol,'arandiginda',govde,**meta);self.esitle()
+        eski=gece_kayit.eski_sakla(self.root,n.yol.read_bytes(),self.simdi)
+        n.yol.write_text(donustur(n.yol.read_text()),encoding='utf-8');self.esitle()
+        s=gece_kayit.ekle(self.root,dict(kosu=kosu,kimlik=yol,karar='kisalt',gerekce='deneme sebebi',eski_sha='x',sonuc_sha=gece._sha(n.yol.read_bytes()),eski_dosya=eski,durum='uygulandi'))
+        return n,s
+    def ozet(self,kosu='k1',**sy):
+        gece_kayit.ekle(self.root,dict(kosu=kosu,tur='ozet',zaman=1798171200,sayilar=sy))
+    def sayfa(self):
+        k,_,b=self.istek('GET','/',cerez=self.giris());self.assertEqual(k,200);return b
+    def test_yalniz_baslik_degisti(self):
+        n,s=self.satir('# Eski başlık\n\nGövde.\n',lambda m:m.replace('Eski başlık','Yeni başlık',1));self.ozet(kisalt=1,taranan=1)
+        b=self.sayfa()
+        self.assertIn('Başlık düzeltildi',b);self.assertIn('Eski başlık',b);self.assertIn('Yeni başlık',b)
+        self.assertNotIn('Metin',b.split('id="onceki"')[0].split('id="son-gece"')[1]);self.assertNotIn('Özet düzeltildi',b)
+        gorunen=re.sub(r'<form.*?</form>','',b,flags=re.S)
+        for yasak in ('@@','"title"',s['id'],'uygulandı'):self.assertNotIn(yasak,gorunen)
+    def test_govde_kisaldi(self):
+        n,s=self.satir('# Eski başlık\n\nSabit paragraf burada.\n\nBu cümle epey uzundu ve gereksizdi.\n',lambda m:m.replace('Bu cümle epey uzundu ve gereksizdi.','Bu cümle kısa.'));self.ozet(kisalt=1,taranan=1)
+        b=self.sayfa()
+        self.assertIn('Metin kısaldı (−',b);self.assertIn('karakter)',b)
+        self.assertIn('<del>epey uzundu ve gereksizdi.</del>',b);self.assertIn('<ins>kısa.</ins>',b)
+        self.assertNotIn('Sabit paragraf burada.',b);self.assertIn('… 2 paragraf değişmedi',b)
+    def test_ozet_ve_govde_degisti_iki_rozet(self):
+        n,s=self.satir('# B\n\nUzun uzun uzun metin.\n',lambda m:m.replace('Uzun uzun uzun metin.','Kısa.'),ozet='eski özet')
+        p=n.yol;p.write_text(p.read_text().replace('eski özet','yeni özet'),encoding='utf-8');self.esitle()
+        # özet değişince sonuç sha'sı değişir: yeni bir satır yaz
+        gece_kayit.ekle(self.root,dict(kosu='k2',kimlik='notes/a.md',karar='kisalt',gerekce='g',eski_sha='x',sonuc_sha=gece._sha(p.read_bytes()),eski_dosya=s['eski_dosya'],durum='uygulandi'))
+        b=self.istek('GET','/?gece=k2',cerez=self.giris())[2]
+        self.assertIn('Özet düzeltildi',b);self.assertIn('Metin kısaldı',b);self.assertIn('eski özet',b);self.assertIn('yeni özet',b)
+    def test_html_her_blokta_kacislanir(self):
+        x='<b>x</b>'
+        n,s=self.satir(f'# T\n\nbir {x} iki\n',lambda m:m.replace(f'bir {x} iki',f'üç {x} dört').replace('"title": "Eski başlık"',f'"title": "{x} yeni"'),ozet=f'eski {x}')
+        p=n.yol;p.write_text(p.read_text().replace(f'eski {x}',f'yeni {x}'),encoding='utf-8');self.esitle()
+        gece_kayit.ekle(self.root,dict(kosu='k2',kimlik='notes/a.md',karar='kisalt',gerekce=x,eski_sha='x',sonuc_sha=gece._sha(p.read_bytes()),eski_dosya=s['eski_dosya'],durum='uygulandi'))
+        b=self.istek('GET','/?gece=k2',cerez=self.giris())[2]
+        self.assertIn('&lt;b&gt;x&lt;/b&gt;',b);self.assertNotIn('<b>',b);self.assertNotIn('x</b>',b)
+        self.assertIn('Başlık düzeltildi',b);self.assertIn('Özet düzeltildi',b);self.assertIn('Metin değişti',b)
+    def test_bozuk_on_bilgi_eski_dugun_duz_farka_doner(self):
+        n,s=self.satir('# T\n\nBirinci.\n',lambda m:m.replace('Birinci.','Kısa.'));self.ozet(kisalt=1,taranan=1)
+        yol=self.root/s['eski_dosya']
+        yol.write_text('---\n{bozuk json\n---\n# T\n\nBirinci.\n',encoding='utf-8')
+        b=self.sayfa()
+        self.assertIn('<pre>',b);self.assertIn('-Birinci.',b);self.assertIn('+Kısa.',b);self.assertIn('Geri al',b)
+    def test_proje_gruplari(self):
+        self.satir('# A\n\nuzun uzun metin.\n',lambda m:m.replace('uzun uzun','kısa'),yol='notes/a.md',proje='/x/zeta-proje')
+        self.satir('# B\n\nuzun uzun metin.\n',lambda m:m.replace('uzun uzun','kısa'),yol='notes/b.md',proje='/x/alfa-proje')
+        self.satir('# C\n\nuzun uzun metin.\n',lambda m:m.replace('uzun uzun','kısa'),yol='notes/c.md',kapsam='genel',proje=None)
+        self.ozet(kisalt=3,taranan=3)
+        b=self.sayfa()
+        i=[b.index(f'<h3>{a}</h3>') for a in ('Genel','alfa-proje','zeta-proje')]
+        self.assertEqual(i,sorted(i))
+        self.assertNotIn('/x/alfa-proje',b.split('id="onceki"')[0])
+    def test_dokunulmayanlar_gruplu_ve_katlanmis(self):
+        self.gece_notu('notes/d.md','arandiginda','# D\n',title='Dokunulan',proje='/x/alfa-proje')
+        gece_kayit.ekle(self.root,dict(kosu='k1',kimlik='notes/d.md',karar='dokunma',gerekce='iyi hâlde',durum='uygulandi'))
+        self.ozet(dokunma=1,taranan=1)
+        b=self.sayfa()
+        self.assertIn('Dokunulmayan notlar (1)',b);self.assertIn('<h4>alfa-proje</h4>',b);self.assertIn('Dokunulan',b)
+    def test_gece_cumlesi(self):
+        e=self.etiket(1798171200)
+        self.ozet(taranan=80,dokunma=64,kisalt=16)
+        b=self.sayfa()
+        self.assertIn(f"{e} — 80 not gözden geçirildi: 64&#x27;üne dokunulmadı, 16&#x27;sı düzeltildi.",b)
+    def test_cumle_ekleri_ve_durumlar(self):
+        g=dict(sayilar=dict(taranan=9,dokunma=3,kisalt=1,arsiv=2,atlanan=1,kota=3,hata=1,private=1),yarida=True)
+        self.assertEqual(panel._cumle(g),"9 not gözden geçirildi: 3'üne dokunulmadı, 1'i düzeltildi, 2'si arşivlendi, 1'i atlandı, 3'ünde kota doldu, 1'inde hata, 1'i gizli olduğu için okunmadı. Koşu yarıda kaldı.")
+        g=dict(sayilar=dict(taranan=100,dokunma=80,kisalt=10,durduruldu=1))
+        self.assertEqual(panel._cumle(g),"100 not gözden geçirildi: 80'ine dokunulmadı, 10'u düzeltildi. Koşu durduruldu.")
+        self.assertEqual(panel._ek(5,'bulunma'),"5'inde");self.assertEqual(panel._ek(4,'yonelme'),"4'üne");self.assertEqual(panel._ek(9,'iyelik'),"9'u")
+    def test_onceki_geceler_ozetli_ve_secili(self):
+        self.ozet(kosu='k1',taranan=2,dokunma=2)
+        gece_kayit.ekle(self.root,dict(kosu='k0',tur='ozet',zaman=1700000000,sayilar=dict(taranan=1,dokunma=1)))
+        b=self.sayfa()
+        self.assertIn('<li class="secili"><a href="/?gece=k1">',b);self.assertIn('2 not gözden geçirildi',b)
+        self.assertIn('Klasörsüz notlar (0)',b);self.assertIn('Bekleyen öneriler (0)',b)
+    def test_oneri_karti_ve_klasorsuz_ipucu(self):
+        self.oneri(title='Öneri A',proje='/yol/kisa-ad');self.oneri(title='Öneri B',proje=None,time=2000)
+        self.gece_notu('notes/b.md','arandiginda','# B\n',proje='/yok/uzun/klasor-x')
+        b=self.sayfa()
+        self.assertIn('kisa-ad',b);self.assertNotIn('/yol/kisa-ad',b)
+        for d in ('Kabul (bu proje)','Kabul (genel)','>Ret<'):self.assertIn(d,b)
+        self.assertIn('title="/yok/uzun/klasor-x"',b);self.assertIn('>klasor-x<',b);self.assertIn('Bekleyen öneriler (2)',b)
 
 class Yarida(PanelTaban):
     def test_ozetsiz_kosu_listelenir_ve_geri_alinir(self):
@@ -228,7 +314,7 @@ class Yarida(PanelTaban):
         self.assertEqual((g['kosu'],g['sayilar']['kisalt'],g['sayilar']['taranan'],g['sayilar']['durduruldu']),('yarim',1,1,1))
         c=self.giris()
         _,_,b=self.istek('GET','/',cerez=c)
-        self.assertIn('yarıda kaldı',b);self.assertIn('+Kısa.',b)
+        self.assertIn('yarıda kaldı',b);self.assertIn('<ins>Kısa.</ins>',b)
         self.assertEqual(self.post(c,'/geri',kayit=s['id']),'Geri alındı.')
         self.assertEqual(n.yol.read_bytes(),eski)
     def test_birlesik_siralama_ve_sinir(self):
@@ -295,7 +381,7 @@ class Baslat(unittest.TestCase):
         self.root.chmod(0o700)
     def test_baslat_komut_dizisi(self):
         cagri,acilan,soketler=[],[],[]
-        def sahte(args):
+        def sahte(args,**kw):
             cagri.append(args)
             if args[0]=='systemd-run':
                 port=json.loads((self.root/'state/panel/baslat.json').read_text())['port']
@@ -311,10 +397,19 @@ class Baslat(unittest.TestCase):
         self.assertEqual(acilan,[f"http://127.0.0.1:{b['port']}/?k={b['anahtar']}"])
         self.assertNotIn(b['anahtar'],o.getvalue()+e.getvalue())
     def test_baslat_kapi_acilmazsa_hata(self):
-        with self.assertRaises(RuntimeError):panel.baslat(self.root,systemd_run=lambda a:None,ac=lambda u:self.fail(),bekle=0.2)
+        with self.assertRaises(RuntimeError):panel.baslat(self.root,systemd_run=lambda a,**k:None,ac=lambda u:self.fail(),bekle=0.2)
         self.assertFalse((self.root/'state/panel/baslat.json').exists())
+    def test_durdur_sessiz_cagirir(self):
+        cagri=[]
+        panel.durdur(lambda a,**k:cagri.append((a,k)))
+        self.assertEqual(cagri,[(['systemctl','--user','stop','avenox-panel.service'],dict(sessiz=True))])
+    def test_calistir_sessiz_stderr_gizler(self):
+        with mock.patch.object(panel.subprocess,'run') as m:
+            panel.calistir(['x'],sessiz=True);panel.calistir(['y'])
+        self.assertEqual(m.call_args_list[0].kwargs['stderr'],subprocess.DEVNULL)
+        self.assertIsNone(m.call_args_list[1].kwargs['stderr'])
     def test_durdurma_hatasi_yok_sayilir(self):
-        def sahte(a):
+        def sahte(a,**k):
             if a[0]=='systemctl':raise OSError
             raise RuntimeError('dur')
         with self.assertRaises(RuntimeError):panel.baslat(self.root,systemd_run=sahte,ac=lambda u:None,bekle=0.1)
@@ -327,6 +422,6 @@ class Baslat(unittest.TestCase):
             o=io.StringIO()
             with redirect_stdout(o):self.assertEqual(hafiza.run(self.root,['panel-kapat']),0)
             self.assertEqual(o.getvalue(),'Panel kapatıldı\n')
-            c.assert_called_once_with(['systemctl','--user','stop','avenox-panel.service'])
+            c.assert_called_once_with(['systemctl','--user','stop','avenox-panel.service'],sessiz=True)
 
 if __name__=='__main__':unittest.main()
