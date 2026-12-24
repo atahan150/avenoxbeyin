@@ -40,10 +40,6 @@ def geceler(root):
     adaylar.sort(key=zaman,reverse=True)
     return adaylar[:PANEL_GECE]
 
-def _baslik(root,kimlik):
-    try:return notlar.oku(Path(root)/'vault',kimlik).baslik
-    except Exception:return kimlik
-
 def _fark(root,r):
     """Kısaltma kaydı için eski/şimdiki fark metni ya da açıklama; (metin, fark_mi)."""
     try:
@@ -113,7 +109,8 @@ def _cumle(g):
     c=lambda k:_sayi(sy.get(k))
     if c('taranan')==0:s='Gözden geçirilen not yok.'
     else:
-        p=[f"{_ek(c('dokunma'),'yonelme')} dokunulmadı",f"{_ek(c('kisalt'),'iyelik')} düzeltildi"]
+        p=[f"{_ek(c('dokunma'),'yonelme')} dokunulmadı"]
+        if c('kisalt'):p.append(f"{_ek(c('kisalt'),'iyelik')} düzeltildi")
         for k,tur,m in (('arsiv','iyelik','arşivlendi'),('atlanan','iyelik','atlandı'),('kota','bulunma','kota doldu'),('hata','bulunma','hata'),('private','iyelik','gizli olduğu için okunmadı')):
             if c(k):p.append(f'{_ek(c(k),tur)} {m}')
         s=f"{c('taranan')} not gözden geçirildi: {', '.join(p)}."
@@ -137,7 +134,7 @@ def _kelime_farki(a,b):
     return ''.join(o),''.join(s)
 
 def _paragraflar(m):
-    return [p for p in re.split(r'\n[ \t]*\n',m.strip()) if p.strip()]
+    return [p for p in re.split(r'\r?\n[ \t]*\r?\n',m.strip()) if p.strip()]
 
 def _onsonra(once,sonra,sinif):
     """Önce/Sonra blokları; boş taraf gösterilmez."""
@@ -161,7 +158,11 @@ def _govde_blogu(eski,yeni):
         for p,q in ciftler:
             if kalan<=0:kesildi=True;break
             if len(p)+len(q)>kalan:
-                h=max(kalan//2,1);p,q=p[:h],q[:h];kesildi=True
+                h=max(kalan//2,1)
+                if not p:q=q[:kalan]
+                elif not q:p=p[:kalan]
+                else:p,q=p[:h],q[:h]
+                kesildi=True
             kalan-=len(p)+len(q)
             bloklar.append(_onsonra(*_kelime_farki(p,q),'govde'))
         if kesildi:break
@@ -179,16 +180,18 @@ def _duzeltme(root,r):
         ob,eg=notlar.parse(eski)
         if not isinstance(ob,dict):raise ValueError('ön bilgi sözlük değil')
         n=notlar.oku(Path(root)/'vault',r['kimlik'])
+        yob,ygovde=notlar.parse(n.yol.read_text(encoding='utf-8'))
+        if not isinstance(yob,dict):raise ValueError('ön bilgi sözlük değil')
         s=lambda d,k:d.get(k) if isinstance(d.get(k),str) else ''
         rozet,kutu=[],[]
-        if s(ob,'title')!=s(n.on_bilgi,'title'):
-            rozet.append(('dikkat','Başlık düzeltildi'));kutu.append(_alan_blogu('Başlık',s(ob,'title'),s(n.on_bilgi,'title')))
-        if s(ob,'ozet')!=s(n.on_bilgi,'ozet'):
-            rozet.append(('dikkat','Özet düzeltildi'));kutu.append(_alan_blogu('Özet',s(ob,'ozet'),s(n.on_bilgi,'ozet')))
-        if eg!=n.govde:
-            d=len(n.govde)-len(eg)
+        if s(ob,'title')!=s(yob,'title'):
+            rozet.append(('dikkat','Başlık düzeltildi'));kutu.append(_alan_blogu('Başlık',s(ob,'title'),s(yob,'title')))
+        if s(ob,'ozet')!=s(yob,'ozet'):
+            rozet.append(('dikkat','Özet düzeltildi'));kutu.append(_alan_blogu('Özet',s(ob,'ozet'),s(yob,'ozet')))
+        if eg!=ygovde:
+            d=len(ygovde)-len(eg)
             rozet.append(('dikkat',f'Metin kısaldı (−{-d} karakter)' if d<0 else f'Metin değişti (+{d} karakter)' if d>0 else 'Metin değişti'))
-            kutu.append(_govde_blogu(eg,n.govde))
+            kutu.append(_govde_blogu(eg,ygovde))
     except Exception:return [],f'<pre>{ESC(metin)}</pre>'
     if not rozet:return [],'<p class="soluk">Fark yok.</p>'
     return rozet,''.join(kutu)
@@ -339,7 +342,7 @@ def _degisiklikler(root,kosu,donuk,etiket=None,cumle=''):
             if durum=='uygulandi':
                 if r.get('karar')=='arsiv':rozet=[('dikkat','Arşivlendi')]
                 elif not rozet:rozet=[('dikkat','Düzeltildi')]
-            else:rozet=[(DURUM_SINIF.get(durum,''),str(_ad(DURUM_AD,durum)) if durum else 'Bilinmiyor')]
+            else:rozet=[(DURUM_SINIF.get(durum,'') if isinstance(durum,str) else '',str(_ad(DURUM_AD,durum)) if durum else 'Bilinmiyor')]
             if _geri_alinabilir(r):icerik+=_form('/geri',dict(kayit=r['id'],gece=kosu),'Geri al',donuk,sinif='ikincil')
             if durum!='uygulandi':rozet.insert(0,('',str(_ad(KARAR_AD,r.get('karar')))))
         rz=''.join(f'<span class="rozet {ESC(c)}">{ESC(m)}</span>' for c,m in rozet)

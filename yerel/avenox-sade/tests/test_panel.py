@@ -285,6 +285,28 @@ class Okunur(PanelTaban):
         self.ozet(taranan=80,dokunma=64,kisalt=16)
         b=self.sayfa()
         self.assertIn(f"{e} — 80 not gözden geçirildi: 64&#x27;üne dokunulmadı, 16&#x27;sı düzeltildi.",b)
+    def test_cumle_duzeltme_sifirsa_yok(self):
+        self.assertEqual(panel._cumle(dict(sayilar=dict(taranan=5,dokunma=5))),"5 not gözden geçirildi: 5'ine dokunulmadı.")
+    def test_bozuk_simdiki_on_bilgi_duz_farka_doner(self):
+        n,s=self.satir('# T\n\nBirinci.\n',lambda m:m.replace('Birinci.','Kısa.'));self.ozet(kisalt=1,taranan=1)
+        n.yol.write_text('---\n{"title": "Sızıntı JSON", bozuk\n---\n# T\n\nKısa.\n',encoding='utf-8')
+        gece_kayit.ekle(self.root,dict(kosu='k1',kimlik='notes/a.md',karar='kisalt',gerekce='g',eski_sha='x',sonuc_sha=gece._sha(n.yol.read_bytes()),eski_dosya=s['eski_dosya'],durum='uygulandi'))
+        b=self.sayfa()
+        self.assertIn('<pre>',b);self.assertNotIn('class="once"',b)
+    def test_garip_durum_degerleri_cokmez(self):
+        for d in ([1],{'a':1}):
+            gece_kayit.ekle(self.root,dict(kosu='k1',kimlik='notes/a.md',karar='kisalt',gerekce='g',durum=d))
+        self.ozet()
+        self.sayfa()
+    def test_govde_siniri_ve_tek_tarafli_blok(self):
+        uzun='kelime '*1500
+        n,s=self.satir('# T\n\nbaşlangıç.\n',lambda m:m.replace('başlangıç.','başlangıç.\n\n'+uzun))
+        self.ozet(kisalt=1,taranan=1)
+        b=self.sayfa()
+        self.assertIn('(devamı kısaltıldı)',b)
+        self.assertGreaterEqual(b.count('kelime'),570)  # 4000 karakterin tamamı eklenen tarafa gider
+    def test_crlf_paragraflari(self):
+        self.assertEqual(panel._paragraflar('a\r\n\r\nb\r\n \r\nc'),['a','b','c'])
     def test_cumle_ekleri_ve_durumlar(self):
         g=dict(sayilar=dict(taranan=9,dokunma=3,kisalt=1,arsiv=2,atlanan=1,kota=3,hata=1,private=1),yarida=True)
         self.assertEqual(panel._cumle(g),"9 not gözden geçirildi: 3'üne dokunulmadı, 1'i düzeltildi, 2'si arşivlendi, 1'i atlandı, 3'ünde kota doldu, 1'inde hata, 1'i gizli olduğu için okunmadı. Koşu yarıda kaldı.")
