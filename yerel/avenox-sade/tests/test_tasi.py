@@ -4,7 +4,6 @@ from unittest import mock
 from pathlib import Path
 BIN=Path(__file__).resolve().parents[1]/'bin'
 sys.path.insert(0,str(BIN))
-import os
 import istemci, havuz, kes, fihrist, tasi
 
 class Taban(unittest.TestCase):
@@ -102,29 +101,34 @@ class TasiSinavi(Taban):
         return d
     def geri_sinavi(self,mock_ctx):
         self.kurulum()
+        (self.root/'state/isaret.txt').write_text('eski')
         once=self.dosyalar()
         with mock_ctx:
             with self.assertRaises(tasi.TasiHatasi) as e:tasi.uygula(self.root,self.eski,self.yeni,self.yedek)
         self.assertIn('her şey yedekten geri yüklendi. Yedek: '+str(self.yedek),str(e.exception))
         self.assertEqual(self.dosyalar(),once)
+        self.assertEqual((self.root/'state/isaret.txt').read_text(),'eski')
+        for ad in ('vault','state'):self.assertTrue(list(self.root.glob(ad+'.tasi-geri-*')))
+    def bozar(self):
+        (self.root/'state/isaret.txt').write_text('bozuk')
     def test_geri_not_dongusu_ortasinda(self):
         gercek=istemci.engine;sayac=[0]
         def f(root,args,payload=None,timeout=25):
             if args[0]=='note-edit':
                 sayac[0]+=1
-                if sayac[0]==2:raise RuntimeError('x')
+                if sayac[0]==2:self.bozar();raise RuntimeError('x')
             return gercek(root,args,payload,timeout)
         self.geri_sinavi(mock.patch.object(istemci,'engine',f))
     def test_geri_sync_basarisiz(self):
         gercek=istemci.engine
         def f(root,args,payload=None,timeout=25):
-            if args[0]=='sync':raise RuntimeError('x')
+            if args[0]=='sync':self.bozar();raise RuntimeError('x')
             return gercek(root,args,payload,timeout)
         self.geri_sinavi(mock.patch.object(istemci,'engine',f))
     def test_geri_havuz_yazimi_basarisiz(self):
         gercek=tasi._yeniden_yaz
         def f(path,rows):
-            if path.name=='pool.jsonl':raise OSError('x')
+            if path.name=='pool.jsonl':self.bozar();raise OSError('x')
             return gercek(path,rows)
         self.geri_sinavi(mock.patch.object(tasi,'_yeniden_yaz',f))
     def test_kardes_oneki_dokunulmaz(self):
@@ -140,9 +144,23 @@ class TasiSinavi(Taban):
         self.assertEqual(oku(self.root/'vault','notes/d.md').proje,str(k))
         self.assertEqual(self.satirlar('audit.jsonl')[-1]['project'],fihrist.key(k))
         self.assertEqual(self.satirlar('pool.jsonl')[-1]['proje'],str(k))
+    def test_sembolik_ust_klasor(self):
+        gercek=self.tmp/'real';gercek.mkdir()
+        (self.tmp/'link').symlink_to(gercek)
+        eski=self.tmp/'link'/'eski-ad'
+        self.yaz_not('a.md',gercek/'eski-ad')
+        istemci.engine(self.root,['sync'],timeout=600)
+        r=tasi.uygula(self.root,eski,self.yeni,self.yedek)
+        self.assertEqual(r['notlar'],1)
+        from notlar import oku
+        self.assertEqual(oku(self.root/'vault','notes/a.md').proje,str(self.yeni))
+        (gercek/'eski2'/'alt').mkdir(parents=True)
+        with self.assertRaises(tasi.TasiHatasi) as e:tasi.planla(self.root,gercek/'eski2',self.tmp/'link'/'eski2'/'alt')
+        self.assertEqual(str(e.exception),'Yeni klasör eskinin altında olamaz.')
     def test_yol_normallestirme(self):
         self.yaz_not('a.md',self.eski)
         istemci.engine(self.root,['sync'],timeout=600)
+        (self.tmp/'x').mkdir()
         r=tasi.uygula(self.root,self.eski,self.tmp/'x'/'..'/'yeni-ad',self.yedek)
         self.assertEqual(r['notlar'],1)
         from notlar import oku
