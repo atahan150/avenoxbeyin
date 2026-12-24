@@ -214,12 +214,19 @@ def _record(key):
     return cwd, sid, path, identity
 
 
+def _dokum(kind, sid, path):
+    try:
+        return _source(kind, sid, path)
+    except (OSError, ValueError):
+        raise OturumHatasi(NEDEN['dokum']) from None
+
+
 def stop():
     try:
         kind, key = _key()
         cwd, sid, path, identity = _record(key)
         _check(os.getenv(_ENV[kind], sid) == sid)
-        source, current = _source(kind, sid, path)
+        source, current = _dokum(kind, sid, path)
         if identity != current or str(source) != path:
             raise OturumHatasi(NEDEN['dokum'])
         if kind == 'codex':
@@ -238,11 +245,15 @@ def get() -> tuple[str, list[str]]:
         _check(os.getenv(_ENV[kind], sid) == sid)
         if _stop(sid).exists():
             raise OturumHatasi(NEDEN['kapali'])
-        source, current = _source(kind, sid, path)
+        source, current = _dokum(kind, sid, path)
         if str(source) != path or current != identity:
             raise OturumHatasi(NEDEN['dokum'])
         messages = deque(maxlen=5)
-        with source.open('rb') as stream:
+        try:
+            stream = source.open('rb')
+        except OSError:
+            raise OturumHatasi(NEDEN['dokum']) from None
+        with stream:
             info = os.fstat(stream.fileno())
             if [info.st_dev, info.st_ino] != identity:
                 raise OturumHatasi(NEDEN['dokum'])

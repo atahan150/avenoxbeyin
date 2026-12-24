@@ -100,6 +100,12 @@ class Okuma(Taban):
         self.bagla()
         self.assertEqual(baglam.get()[1], ['bir'])
 
+    def test_dokum_silindi_mesaji(self):
+        self.yaz([self.sahip('bir')])
+        self.bagla()
+        self.dokum.unlink()
+        self.assertEqual(self.hata(), baglam.NEDEN['dokum'])
+
     def test_bag_tek_kullanimlik(self):
         self.yaz([self.sahip('bir')])
         self.bagla()
@@ -114,6 +120,14 @@ class Durdur(Taban):
         with mock.patch.object(Path, 'cwd', return_value=self.b):
             baglam.stop()
         self.assertTrue(baglam._stop(SID).exists())
+
+    def test_durdur_dokum_silindi(self):
+        self.yaz([self.sahip('bir')])
+        self.bagla()
+        self.dokum.unlink()
+        with self.assertRaises(baglam.OturumHatasi) as c:
+            baglam.stop()
+        self.assertEqual(str(c.exception), baglam.NEDEN['dokum'])
 
     def test_durdur_bag_yok(self):
         with self.assertRaises(baglam.OturumHatasi) as c:
