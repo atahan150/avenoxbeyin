@@ -56,6 +56,17 @@ class HavuzSinavi(Taban):
         son=json.loads((self.root/'audit.jsonl').read_text().splitlines()[-1])
         self.assertEqual(son['outcome'],'oneri-kabul')
         self.assertEqual(havuz.kararlar(self.root)[i]['ref'],ref)
+    def test_kabul_yarim_kalan_tekrar(self):
+        i=self.satir(title='Yarım başlık')
+        with mock.patch.object(havuz,'_ekle',side_effect=OSError):
+            with self.assertRaises(OSError):havuz.kabul(self.root,i,'genel')
+        self.assertEqual(len(havuz.bekleyenler(self.root)),1)
+        ref=havuz.kabul(self.root,i,'genel')
+        self.assertEqual(ref,'notes/Yarım başlık.md')
+        self.assertEqual(sorted(p.name for p in (self.root/'vault/notes').glob('*.md')),['Yarım başlık.md'])
+        satirlar=[json.loads(x) for x in (self.root/'audit.jsonl').read_text().splitlines()]
+        self.assertEqual(len([a for a in satirlar if a['outcome']=='oneri-kabul']),1)
+        self.assertEqual(havuz.kararlar(self.root)[i]['ref'],ref)
     def test_kabul_proje(self):
         yol=str(self.tmp/'p1')
         i=self.satir(proje=yol)
@@ -81,7 +92,7 @@ class HavuzSinavi(Taban):
         var=self.tmp/'var';var.mkdir()
         yok=str(self.tmp/'yok')
         self.yaz_not('a.md',str(var));self.yaz_not('b.md',yok);self.yaz_not('c.md',yok)
-        self.yaz_not('d.md',yok,durum='arsiv',alt='archive')
+        self.yaz_not('d.md',yok,durum='arsiv')
         self.assertEqual(havuz.klasorsuz(self.root),{yok:2})
 
 def yukle():

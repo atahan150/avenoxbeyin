@@ -48,11 +48,13 @@ def kabul(root,oid,kapsam):
     title=(row.get('title') or '').strip()
     if not title:raise HavuzHatasi('Başlıksız eski öneri kabul edilemez; yalnız reddedilebilir.')
     if kapsam=='proje' and not row.get('proje'):raise HavuzHatasi('Proje yolu bilinmeyen öneri proje kapsamıyla kabul edilemez.')
-    try:yonet.safe(root,row)
-    except yonet.Sensitive:raise HavuzHatasi('Öneri hassas bilgi içeriyor; kabul edilmedi.') from None
-    ref=yonet.yaz_not(root,'project' if kapsam=='proje' else 'global',row['text'],title,'arandiginda','-',row['proje'] if kapsam=='proje' else None)
+    ref=next((a['ref'] for a in _oku(Path(root)/'audit.jsonl') if a.get('outcome')=='oneri-kabul' and a.get('reason')==f'öneri {oid}'),None)
     now=int(time.time())
-    yonet.audit(root,dict(outcome='oneri-kabul',ref=ref,reason=f'öneri {oid}',time=now,project=row.get('project')))
+    if ref is None:
+        try:yonet.safe(root,row)
+        except yonet.Sensitive:raise HavuzHatasi('Öneri hassas bilgi içeriyor; kabul edilmedi.') from None
+        ref=yonet.yaz_not(root,'project' if kapsam=='proje' else 'global',row['text'],title,'arandiginda','-',row['proje'] if kapsam=='proje' else None)
+        yonet.audit(root,dict(outcome='oneri-kabul',ref=ref,reason=f'öneri {oid}',time=now,project=row.get('project')))
     _ekle(root,dict(id=oid,outcome='kabul',reason=kapsam,time=now,ref=ref))
     return ref
 
