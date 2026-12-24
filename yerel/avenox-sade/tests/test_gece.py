@@ -303,6 +303,45 @@ class Gece(Taban):
         self.kos(self.karar('keep'))
         self.assertEqual((Path.cwd(),os.getcwd()),(once,onceos))
 
+    def _gercek_engine_sync_patlar(self,modul=None):
+        modul=modul or gece
+        gercek=modul.engine
+        def sahte(root,args,payload=None,**k):
+            if args[0]=='sync':raise RuntimeError('sync')
+            return gercek(root,args,payload,**k)
+        return mock.patch.object(modul,'engine',sahte)
+    def test_yazimdan_sonra_hata_geri_alinabilir_satir_birakir(self):
+        n=self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nBirinci paragraf.\n')
+        eski=n.yol.read_bytes()
+        with self._gercek_engine_sync_patlar():sayi=self.kos(self.karar('edit'))
+        self.assertEqual(sayi['hata'],1)
+        s,=self.satirlar()
+        self.assertEqual((s['karar'],s['durum'],s['gerekce']),('kisalt','hata','RuntimeError'))
+        self.assertEqual((self.root/s['eski_dosya']).read_bytes(),eski)
+        self.assertNotEqual(n.yol.read_bytes(),eski)
+        self.assertEqual(s['sonuc_sha'],self.sha(n))
+    def test_arsiv_flip_sync_hatasi_satir_birakir(self):
+        n=self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nx\n')
+        eski=n.yol.read_bytes()
+        with self._gercek_engine_sync_patlar(yonet):self.kos(self.karar('archive'))
+        s,=self.satirlar()
+        self.assertEqual((s['karar'],s['durum']),('arsiv','hata'))
+        self.assertEqual((self.root/s['eski_dosya']).read_bytes(),eski)
+        self.assertEqual(s['sonuc_sha'],self.sha(n))
+    def test_yazim_sirasinda_dondurma_kaydi_bastirmaz(self):
+        n=self.gece_notu('notes/a.md','arandiginda','# Eski başlık\n\nBirinci paragraf.\n')
+        self.gece_notu('notes/b.md','arandiginda','# Başka\n\ny\n',title='Başka')
+        gercek=gece.engine
+        def sahte(root,args,payload=None,**k):
+            r=gercek(root,args,payload,**k)
+            if args[0]=='note-edit':kes.dondur(root)
+            return r
+        with mock.patch.object(gece,'engine',sahte):sayi=self.kos(self.karar('edit'))
+        self.assertEqual((sayi['durduruldu'],len(self.cagrilar)),(1,1))
+        s,=self.satirlar()
+        self.assertEqual((s['durum'],s['karar']),('uygulandi','kisalt'))
+        self.assertTrue(s['eski_dosya']);self.assertEqual(s['sonuc_sha'],self.sha(n))
+
 def portal_tools():
     return yonet.portal.TOOLS
 

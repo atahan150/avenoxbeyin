@@ -1,5 +1,5 @@
 """Gece bakımı: tek bir notu gözden geçiren, araçları sınırlı Opus oturumu."""
-import sys, os, json, hashlib, time, fcntl, secrets
+import sys, json, hashlib, time, fcntl, secrets
 from datetime import datetime
 from pathlib import Path
 
@@ -195,20 +195,27 @@ def uygula(root,review,kosu,simdi,*,kilit_bekle=KILIT_BEKLE,kilit_deneme=KILIT_D
             raw=n.yol.read_bytes()
             if _sha(raw)!=okunan:return _yaz(root,satir('atlandi','not okunduktan sonra değişti'))
             eski=gece_kayit.eski_sakla(root,raw,simdi)
-            if karar=='kisalt':
-                res=engine(root,['note-edit','--file','-'],dict(source=n.kimlik,expected_sha256=okunan,
-                           edits=[dict(old=raw.decode(),new=yeni)]))
+            try:
+                if karar=='kisalt':
+                    res=engine(root,['note-edit','--file','-'],dict(source=n.kimlik,expected_sha256=okunan,
+                               edits=[dict(old=raw.decode(),new=yeni)]))
+                    son=n.yol.read_bytes()
+                    require(res['status']=='written' and res['sha256']==_sha(son))
+                    synced=engine(root,['sync'])
+                    require(synced['status']=='succeeded' and not synced['conflicts'])
+                    son=n.yol.read_bytes()
+                    if son!=yeni.encode():
+                        return gece_kayit.ekle(root,satir('hata','yeni metin doğrulanamadı',sonuc_sha=_sha(son),eski_dosya=eski))
+                else:
+                    yonet.flip(root,'archive',{n.kimlik:okunan})
+                    son=n.yol.read_bytes()
+            except Exception as e:
                 son=n.yol.read_bytes()
-                require(res['status']=='written' and res['sha256']==_sha(son))
-                synced=engine(root,['sync'])
-                require(synced['status']=='succeeded' and not synced['conflicts'])
-                son=n.yol.read_bytes()
-                if son!=yeni.encode():
-                    return _yaz(root,satir('hata','yeni metin doğrulanamadı',sonuc_sha=_sha(son),eski_dosya=eski))
-            else:
-                yonet.flip(root,'archive',{n.kimlik:okunan})
-                son=n.yol.read_bytes()
-            return _yaz(root,satir('uygulandi',sonuc_sha=_sha(son),eski_dosya=eski))
+                if _sha(son)!=okunan:
+                    return gece_kayit.ekle(root,satir('hata',type(e).__name__,sonuc_sha=_sha(son),eski_dosya=eski))
+                return _yaz(root,satir('hata',type(e).__name__,eski_dosya=eski))
+            # Diske yazılmış değişikliğin kaydı dondurmayla bastırılmaz.
+            return gece_kayit.ekle(root,satir('uygulandi',sonuc_sha=_sha(son),eski_dosya=eski))
 
 SAYILAR=('taranan','dokunma','kisalt','arsiv','atlanan','kota','hata','private','durduruldu')
 DURUM_SAYAC=dict(atlandi='atlanan',kota='kota',hata='hata',private='private')
@@ -254,6 +261,8 @@ def kos(root,simdi=None,*,danis=None,sinir=GECE_SINIR,kilit_bekle=KILIT_BEKLE,ki
             if durum=='durduruldu':
                 sayilar['durduruldu']=1;break
             sayilar[satir['karar'] if durum=='uygulandi' else DURUM_SAYAC[durum]]+=1
+            if kes.donuk(root):
+                sayilar['durduruldu']=1;break
             if durum=='kota':break
         _yaz(root,dict(id=secrets.token_hex(4),zaman=int(simdi.timestamp()),kosu=kosu,tur='ozet',sayilar=sayilar))
     return sayilar

@@ -38,11 +38,17 @@ def eski_sakla(root,raw,simdi):
     d=dizin(root)/'eski'
     d.mkdir(mode=0o700,exist_ok=True)
     p=d/f"{simdi:%Y%m%d-%H%M%S-%f}-{hashlib.sha256(raw).hexdigest()[:12]}.md"
-    fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-    with os.fdopen(fd,'wb') as f:
-        os.fchmod(f.fileno(),0o600)
-        f.write(raw);f.flush();os.fsync(f.fileno())
-    return p.relative_to(Path(root)).as_posix()
+    taban=p
+    for k in range(1,1000):
+        try:fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        except FileExistsError:
+            if p.read_bytes()==raw:return p.relative_to(Path(root)).as_posix()
+            p=taban.with_name(f"{taban.stem}-{k}.md");continue
+        with os.fdopen(fd,'wb') as f:
+            os.fchmod(f.fileno(),0o600)
+            f.write(raw);f.flush();os.fsync(f.fileno())
+        return p.relative_to(Path(root)).as_posix()
+    raise FileExistsError(taban)
 
 def gecmis(root,kimlik,simdi):
     esik=simdi.timestamp()-GECMIS_GUN*GUN

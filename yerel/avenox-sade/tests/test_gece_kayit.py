@@ -45,6 +45,13 @@ class Kayit(Taban):
         self.assertNotIn('gizli',yol)
         p=self.root/yol
         self.assertEqual((p.read_bytes(),p.stat().st_mode&0o777),(raw,0o600))
+    def test_eski_sakla_ayni_bayt_iki_kez(self):
+        raw=b'ayni\n'
+        a=gece_kayit.eski_sakla(self.root,raw,self.simdi)
+        b=gece_kayit.eski_sakla(self.root,raw,self.simdi)
+        self.assertEqual(a,b)
+        c=gece_kayit.eski_sakla(self.root,b'baska\n',self.simdi)
+        self.assertEqual((self.root/c).read_bytes(),b'baska\n')
     def test_atlama_bes_gun(self):
         a=self.not_('a');self.satir(a,'uygulandi',4)
         self.assertEqual(self.adlar(),[])
