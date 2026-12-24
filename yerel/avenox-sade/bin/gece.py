@@ -236,16 +236,19 @@ def geri_al(root,kayit_id):
     try:
         n=notlar.oku(root/'vault',kimlik)
         raw=n.yol.read_bytes()
-        eski_yol=(root/r['eski_dosya']).resolve()
-        eski_yol.relative_to((root/'state/gece/eski').resolve())
-        eski=eski_yol.read_bytes()
+        eski=None
+        if karar=='kisalt':
+            eski_yol=(root/r['eski_dosya']).resolve()
+            eski_yol.relative_to((root/'state/gece/eski').resolve())
+            eski=eski_yol.read_bytes()
     except (OSError,ValueError) as e:raise GeriHatasi('Kayıt bulunamadı.') from e
     once=_sha(raw)
-    if once!=sonuc:raise GeriHatasi('Not sonradan değişti; geri alınamaz.')
     if karar=='arsiv':
         if not notlar.arsivde(n):raise GeriHatasi('Not arşivde değil; geri alınamaz.')
+        if once!=sonuc:raise GeriHatasi('Not sonradan değişti; geri alınamaz.')
         yonet.flip(root,'restore',{kimlik:sonuc})
     else:
+        if once!=sonuc:raise GeriHatasi('Not sonradan değişti; geri alınamaz.')
         res=engine(root,['note-edit','--file','-'],dict(source=kimlik,expected_sha256=sonuc,
                    edits=[dict(old=raw.decode(),new=eski.decode())]))
         require(res['status']=='written')

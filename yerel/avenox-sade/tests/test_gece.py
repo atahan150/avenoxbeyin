@@ -383,7 +383,7 @@ class Gece(Taban):
         n,eski,s=self.uygulanmis('archive')
         yonet.flip(self.root,'restore',{n.kimlik:self.sha(n)})
         with self.assertRaises(gece.GeriHatasi) as c:gece.geri_al(self.root,s['id'])
-        self.assertIn(str(c.exception),('Not arşivde değil; geri alınamaz.','Not sonradan değişti; geri alınamaz.'))
+        self.assertEqual(str(c.exception),'Not arşivde değil; geri alınamaz.')
     def test_arsivde_olmayan_ayni_sha_reddedilir(self):
         n,eski,s=self.uygulanmis('archive')
         with mock.patch.object(notlar,'arsivde',return_value=False):
@@ -433,7 +433,6 @@ class Gece(Taban):
         def d(review,payload):
             self.oku(review)
             review.call('search',dict(query='',page='1'))
-            okunan=review.call('read',dict(id=review.hedef_ref,page='1'))['text']
             review.call('edit',self.edit(old=parcalar[3]+nl.replace('\r\n','\n'),new='Kısa.\n'))
             return 'ok'
         self.kos(d)
