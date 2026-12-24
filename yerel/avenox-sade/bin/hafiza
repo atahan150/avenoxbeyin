@@ -4,7 +4,7 @@ import sys, os, json, fcntl, time
 from pathlib import Path
 from datetime import datetime
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import ara,kes
+import ara,kes,havuz
 from yonet import manage,notes,project_key,require,Sensitive,safe
 
 ROOT=Path.home()/'Genel/ikinci-beyin/bekci'
@@ -19,6 +19,10 @@ def run(root,args):
     key=project_key()
     if cmd=='durum':
         print('Avenox | Opus | proje',key,'| erişilen not',sum(1 for _ in notes(root)))
+        yok=havuz.klasorsuz(root)
+        if yok:
+            print('Klasörü bulunamayan notlar:')
+            for yol,say in sorted(yok.items()):print(f'  {yol}: {say}')
     elif cmd in ('ara','arsiv'):
         rest=args[1:]
         arsiv=cmd=='arsiv'
@@ -31,11 +35,41 @@ def run(root,args):
         hits=ara.ara(root,sorgu,Path.cwd(),arsiv=arsiv)
         for h in hits:print(json.dumps(h,ensure_ascii=False))
         if not hits:print('Eşleşen not yok.')
-    elif cmd in ('kararlar','oneriler'):
-        path=root/('audit.jsonl' if cmd=='kararlar' else 'pool.jsonl')
+    elif cmd=='kararlar':
+        path=root/'audit.jsonl'
         rows=[json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
         for r in [r for r in rows if r['project']==key][-20:]:
             print(datetime.fromtimestamp(r['time']).isoformat(timespec='minutes'),r.get('outcome','öneri'),r.get('text',''),r['reason'])
+    elif cmd=='oneriler':
+        hepsi=args[1:]==['--hepsi']
+        if args[1:] and not hepsi:raise ValueError
+        kar=havuz.kararlar(root)
+        rows=[r for r in havuz.satirlar(root) if hepsi or r['id'] not in kar]
+        for r in rows:
+            durum=kar[r['id']]['outcome'] if r['id'] in kar else 'bekliyor'
+            ad=(r.get('title') or r['text']).replace('\n',' ')[:80]
+            print(r['id'],datetime.fromtimestamp(r['time']).isoformat(timespec='minutes'),r.get('proje') or 'proje bilinmiyor',durum,ad,'—',r['reason'])
+        if not rows:print('Bekleyen öneri yok.')
+    elif cmd in ('oneri-ret','oneri-kabul'):
+        if kes.donuk(root):print(kes.DONDURMA_METNI);return 2
+        if cmd=='oneri-ret':
+            require(len(args)>=3)
+        else:
+            require(len(args)==3)
+        with (root/'write.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with (root/'commit.lock').open('a') as lock2:
+                fcntl.flock(lock2,fcntl.LOCK_EX)
+                try:
+                    if cmd=='oneri-ret':
+                        havuz.ret(root,args[1],' '.join(args[2:]))
+                        print('Reddedildi:',args[1])
+                    else:
+                        ref=havuz.kabul(root,args[1],args[2])
+                        print('Kabul edildi:',args[1],'→',ref)
+                except havuz.HavuzHatasi as e:
+                    print(e,file=sys.stderr)
+                    return 2
     elif cmd=='durdur':
         import baglam
         try:baglam.stop()

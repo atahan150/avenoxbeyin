@@ -22,7 +22,7 @@ def coz(root):_lock(root).unlink(missing_ok=True)
 def donuk(root):return _lock(root).exists()
 
 
-DOSYALAR='araclar.py koru.py fihrist.py yonet.py hafiza kopru.py baglam.py istemci.py notlar.py ara.py aktar.py aktar_envanter.py kes.py olc.py'.split()
+DOSYALAR='araclar.py koru.py fihrist.py yonet.py hafiza kopru.py baglam.py istemci.py notlar.py ara.py aktar.py aktar_envanter.py kes.py olc.py havuz.py'.split()
 BECERILER='wiki wiki-cli wiki-fold wiki-ingest wiki-lint wiki-mode wiki-query wiki-retrieve save autoresearch canvas defuddle think'.split()
 KASA_ONEK='- Sahibin ortak bilgi kasası'
 GECMIS_ONEK='- İlgili geçmiş gerekirse'
