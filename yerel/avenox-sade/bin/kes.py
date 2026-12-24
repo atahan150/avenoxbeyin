@@ -5,7 +5,7 @@ kes: kod dosyalarını kurulu konuma kopyalar, AGENTS.md ve Codex/Antigravity iz
   eski vault becerilerini (dizin ya da sembolik bağlantı) skills-kapali/ altına taşır; her adım
   yedek.json defterine yazılır, hata olursa yapılanlar geri alınır.
 geri <yedek>: defterdeki adımları tersten geri alır (dondurmayı yeniden açmaz)."""
-import sys, os, json, shutil, tomllib, importlib.util
+import sys, os, json, copy, shutil, tomllib, importlib.util
 from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime
@@ -39,6 +39,8 @@ class Yerler:
     beceri_baglari:list
     codex_tomller:list
     agy_ayarlari:list
+    codex_kancalar:list
+    agy_kancalar:list
     root:Path
     yedek_kok:Path
     @classmethod
@@ -49,7 +51,9 @@ class Yerler:
             agents_md=h/'.agents/AGENTS.md',beceri_kok=h/'.agents/skills',
             beceri_baglari=[h/'.claude/skills',h/'.gemini/config/skills'],
             codex_tomller=[h/'.codex/config.toml',*sorted((h/'.config/orca/codex-accounts').glob('*/home/config.toml'))],
-            agy_ayarlari=[h/'.gemini/antigravity-cli/settings.json'],root=root,yedek_kok=root/'state/kes-yedek')
+            agy_ayarlari=[h/'.gemini/antigravity-cli/settings.json'],
+            codex_kancalar=[h/'.codex/hooks.json',*sorted((h/'.config/orca/codex-accounts').glob('*/home/hooks.json'))],
+            agy_kancalar=[h/'.gemini/config/hooks.json'],root=root,yedek_kok=root/'state/kes-yedek')
 
 def _adlar(y):
     spec=importlib.util.spec_from_file_location('kes_araclar',y.kaynak_bin/'araclar.py')
@@ -57,12 +61,67 @@ def _adlar(y):
     return m.adlar()
 
 def _agents_yeni(raw):
+    """Eski önekle başlayan satırı yenisiyle değiştirir; zaten yeni satırsa dokunmaz."""
     satirlar=raw.decode('utf-8').split('\n')
     for onek,yeni in ((KASA_ONEK,KASA_YENI),(GECMIS_ONEK,GECMIS_YENI)):
-        i=[k for k,l in enumerate(satirlar) if l.startswith(onek)]
+        i=[k for k,l in enumerate(satirlar) if l.startswith(onek) or l==yeni]
         if len(i)!=1:raise ValueError(f'AGENTS.md: "{onek}" satırı bulunamadı ya da birden çok')
         satirlar[i[0]]=yeni
     return '\n'.join(satirlar).encode('utf-8')
+
+HAFIZA_KANCA='claude-hafiza.py'
+PARCALAR=(' --near',' --above')
+
+def _komutlu(oge,kanca,komut):
+    c=copy.deepcopy(oge);kanca(c)['command']=komut
+    return c
+
+def _iki_parca(liste,kanca,hata):
+    """Hafıza girdisini --near/--above ikiliye çevirir. (yeni_liste|None); beklenmedik biçimde ValueError."""
+    i=[k for k,o in enumerate(liste) if HAFIZA_KANCA in json.dumps(o)]
+    try:
+        if len(i)==1:
+            o=liste[i[0]];komut=kanca(o)['command']
+            if not (isinstance(komut,str) and komut.endswith(HAFIZA_KANCA)):raise ValueError
+            return liste[:i[0]]+[_komutlu(o,kanca,komut+p) for p in PARCALAR]+liste[i[0]+1:]
+        if len(i)==2:
+            a,b=liste[i[0]],liste[i[1]];ka=kanca(a)['command']
+            if isinstance(ka,str) and ka.endswith(PARCALAR[0]):
+                taban=ka[:-len(PARCALAR[0])]
+                if a==_komutlu(a,kanca,taban+PARCALAR[0]) and b==_komutlu(a,kanca,taban+PARCALAR[1]):return None
+    except (KeyError,IndexError,TypeError,AttributeError):pass
+    raise ValueError(hata)
+
+def _json_yaz(d):return (json.dumps(d,ensure_ascii=False,indent=2)+'\n').encode('utf-8')
+
+def _kanca_codex_yeni(raw,ad):
+    """(yeni_bayt|None). Codex SessionStart hafıza grubunu ikiye böler; zaten iki parçalıysa None."""
+    hata='Codex kancası beklenen biçimde değil: '+ad
+    d=json.loads(raw.decode('utf-8'))
+    def kanca(g):
+        if len(g['hooks'])!=1:raise ValueError(hata)
+        return g['hooks'][0]
+    try:liste=d['hooks']['SessionStart']
+    except (KeyError,TypeError):raise ValueError(hata)
+    if not isinstance(liste,list):raise ValueError(hata)
+    yeni=_iki_parca(liste,kanca,hata)
+    if yeni is None:return None
+    d['hooks']['SessionStart']=yeni
+    return _json_yaz(d)
+
+def _kanca_agy_yeni(raw):
+    """(yeni_bayt|None). Antigravity avenox-bekci.SessionStart düz listesindeki hafıza girdisini ikiye böler."""
+    hata='Antigravity kancası beklenen biçimde değil'
+    d=json.loads(raw.decode('utf-8'))
+    for ust in ('avenox-bekci','hooks'):
+        if isinstance(d,dict) and isinstance(d.get(ust),dict) and 'SessionStart' in d[ust]:break
+    else:raise ValueError(hata)
+    liste=d[ust]['SessionStart']
+    if not isinstance(liste,list):raise ValueError(hata)
+    yeni=_iki_parca(liste,lambda o:o,hata)
+    if yeni is None:return None
+    d[ust]['SessionStart']=yeni
+    return _json_yaz(d)
 
 def _toml_yeni(raw,adlar):
     """(yeni_bayt|None). avenox yoksa None; blok beklenen biçimde değilse hata."""
@@ -95,11 +154,17 @@ def _kuru(y):
     for d in DOSYALAR:
         if not (y.kaynak_bin/d).is_file():raise FileNotFoundError(f'kaynak yok: {d}')
     if not y.kurulu_bin.is_dir():raise FileNotFoundError('kurulu bin yok')
-    plan=dict(agents=_agents_yeni(y.agents_md.read_bytes()),toml={},agy={},beceri=[])
+    plan=dict(agents=_agents_yeni(y.agents_md.read_bytes()),toml={},agy={},kanca_codex={},kanca_agy={},beceri=[])
     for f in y.codex_tomller:
         n=_toml_yeni(f.read_bytes(),adlar)
         if n is not None:plan['toml'][f]=n
     for f in y.agy_ayarlari:plan['agy'][f]=_agy_yeni(f.read_bytes(),adlar)
+    for f in y.codex_kancalar:
+        n=_kanca_codex_yeni(f.read_bytes(),f.name)
+        if n is not None:plan['kanca_codex'][f]=n
+    for f in y.agy_kancalar:
+        n=_kanca_agy_yeni(f.read_bytes())
+        if n is not None:plan['kanca_agy'][f]=n
     kapali=y.beceri_kok.parent/'skills-kapali'
     for b in BECERILER:
         k=y.beceri_kok/b
@@ -173,6 +238,10 @@ def _agy(y,d,plan):
     for f,yeni in plan.items():
         d.dosya(f);f.write_bytes(yeni)
 
+def _kancalar(y,d,plan):
+    for f,yeni in plan.items():
+        d.dosya(f);f.write_bytes(yeni)
+
 def kes(y):
     plan=_kuru(y)
     dizin=y.yedek_kok/datetime.now().strftime('%Y%m%d-%H%M%S-%f')
@@ -184,6 +253,8 @@ def kes(y):
         _beceriler(y,d,plan['beceri'])
         _codex(y,d,plan['toml'])
         _agy(y,d,plan['agy'])
+        _kancalar(y,d,plan['kanca_codex'])
+        _kancalar(y,d,plan['kanca_agy'])
         coz(y.root)
     except BaseException:
         _geri_al(d.girdiler)

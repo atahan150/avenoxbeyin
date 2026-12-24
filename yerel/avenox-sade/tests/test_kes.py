@@ -15,6 +15,12 @@ BLOK='[mcp_servers.avenox]\ncommand = "/usr/bin/python3"\nargs = ["-IB", "/x/kop
 UC='tools.ara.approval_mode = "approve"\ntools.oner.approval_mode = "approve"\ntools.durdur.approval_mode = "approve"\n'
 TOML='model = "x"\n\n'+BLOK+'\n[other]\na = 1\n'
 
+ORCA={"hooks":[{"type":"command","command":"/ev/.orca/durum.sh","timeout":5}]}
+HAFIZA={"matcher":"startup|resume|clear|compact|fork","hooks":[{"type":"command","command":"/usr/bin/python3 -I /ev/.codex/kancalar/claude-hafiza.py","timeout":10,"statusMessage":"Claude hafizasi yukleniyor","additionalContextLimit":10000}]}
+def codex_json(*gruplar):return json.dumps({"hooks":{"SessionStart":list(gruplar),"Stop":[ORCA]}},indent=2)+'\n'
+AGY_KANCA={"type":"command","command":"python3 -I -B /ev/.codex/kancalar/claude-hafiza.py","timeout":5}
+def agy_json(*girdiler):return json.dumps({"orca-status":{"Stop":[ORCA]},"avenox-bekci":{"SessionStart":list(girdiler)},"takilmayan-koruma":{"PreToolUse":[]}},indent=2)+'\n'
+
 def agaci(p):
     out={}
     for q in sorted(Path(p).rglob('*')):
@@ -50,10 +56,13 @@ class Kes(unittest.TestCase):
         (t/'orca.toml').write_text('x = 1\n')
         (t/'agy.json').write_text(json.dumps(dict(permissions=dict(allow=['mcp(avenox/ara)','mcp(avenox/oner)','mcp(avenox/durdur)','Read'])),indent=2)+'\n')
         for n in ('settings.json','hooks.json','mcp_config.json'):(t/n).write_text('{"a": 1}\n')
+        (t/'codex-hooks.json').write_text(codex_json(HAFIZA,ORCA))
+        (t/'orca-hooks.json').write_text(codex_json(HAFIZA,ORCA))
+        (t/'agy-hooks.json').write_text(agy_json(AGY_KANCA))
         (t/'root/state').mkdir(parents=True)
         kes.dondur(t/'root')
         self.y=kes.Yerler(kaynak_bin=t/'kaynak',kurulu_bin=t/'kurulu',agents_md=t/'AGENTS.md',beceri_kok=t/'agents/skills',
-            beceri_baglari=self.baglar,codex_tomller=[t/'codex.toml',t/'orca.toml'],agy_ayarlari=[t/'agy.json'],root=t/'root',yedek_kok=t/'yedek')
+            beceri_baglari=self.baglar,codex_tomller=[t/'codex.toml',t/'orca.toml'],agy_ayarlari=[t/'agy.json'],codex_kancalar=[t/'codex-hooks.json',t/'orca-hooks.json'],agy_kancalar=[t/'agy-hooks.json'],root=t/'root',yedek_kok=t/'yedek')
     def kes(self):return kes.kes(self.y)
 
     def test_kes_geri_bayt_esit(self):
@@ -187,5 +196,71 @@ class Kes(unittest.TestCase):
         once=list(sys.path)
         self.kes()
         self.assertEqual(sys.path,once)
+
+    KANCALAR=('codex-hooks.json','orca-hooks.json','agy-hooks.json')
+    def test_kes_ikinci_kosu_dokunmaz(self):
+        self.kes()
+        (self.t/'root/state').mkdir(exist_ok=True);kes.dondur(self.t/'root')
+        # ikinci koşuda beceriler zaten kapalı; kapalı klasör çakışması yok (taşınacak bir şey kalmadı)
+        izle=['AGENTS.md','codex.toml','agy.json',*self.KANCALAR]
+        once={n:(self.t/n).read_bytes() for n in izle}
+        self.kes()
+        self.assertEqual({n:(self.t/n).read_bytes() for n in izle},once)
+
+    def test_agents_yeni_hal_kabul(self):
+        yeni=('# K\n'+YENI1+'\n- x\n'+YENI2+'\n').encode()
+        self.assertEqual(kes._agents_yeni(yeni),yeni)
+        with self.assertRaises(ValueError):kes._agents_yeni(AGENTS.replace(ESKI1,'- a').encode())
+        with self.assertRaises(ValueError):kes._agents_yeni(AGENTS.replace(ESKI2,'- a').encode())
+        with self.assertRaises(ValueError):kes._agents_yeni((AGENTS+YENI1+'\n').encode())
+
+    def test_codex_kancasi_iki_parca(self):
+        self.kes()
+        for n in ('codex-hooks.json','orca-hooks.json'):
+            ss=json.loads((self.t/n).read_text())['hooks']['SessionStart']
+            self.assertEqual(len(ss),3)
+            self.assertTrue(ss[0]['hooks'][0]['command'].endswith('claude-hafiza.py --near'))
+            self.assertTrue(ss[1]['hooks'][0]['command'].endswith('claude-hafiza.py --above'))
+            for g in ss[:2]:
+                self.assertEqual(g['hooks'][0]['additionalContextLimit'],10000)
+                self.assertEqual(g['matcher'],HAFIZA['matcher'])
+                self.assertEqual(g['hooks'][0]['statusMessage'],'Claude hafizasi yukleniyor')
+            self.assertEqual(ss[2],ORCA)
+            self.assertEqual(json.loads((self.t/n).read_text())['hooks']['Stop'],[ORCA])
+
+    def test_codex_kancasi_beklenmedik_bicim_dokunmaz(self):
+        iki=json.loads(json.dumps(HAFIZA));iki['hooks'].append(iki['hooks'][0])
+        yalniz=json.loads(json.dumps(HAFIZA));yalniz['hooks'][0]['command']+=' --near'
+        for bozuk in (codex_json(iki,ORCA),codex_json(yalniz,ORCA)):
+            (self.t/'orca-hooks.json').write_text(bozuk)
+            once=agaci(self.t)
+            with self.assertRaises(ValueError):self.kes()
+            self.assertEqual(agaci(self.t),once)
+
+    def test_codex_kancasi_zaten_iki_parca_none(self):
+        raw=kes._kanca_codex_yeni(codex_json(HAFIZA,ORCA).encode(),'x')
+        self.assertIsNotNone(raw)
+        self.assertIsNone(kes._kanca_codex_yeni(raw,'x'))
+
+    def test_agy_kancasi_iki_parca(self):
+        self.kes()
+        d=json.loads((self.t/'agy-hooks.json').read_text())
+        self.assertEqual(d['avenox-bekci']['SessionStart'],[
+            dict(AGY_KANCA,command=AGY_KANCA['command']+' --near'),dict(AGY_KANCA,command=AGY_KANCA['command']+' --above')])
+        self.assertEqual(d['orca-status'],{"Stop":[ORCA]})
+        self.assertEqual(list(d),['orca-status','avenox-bekci','takilmayan-koruma'])
+
+    def test_agy_ikinci_kosu_none(self):
+        raw=kes._kanca_agy_yeni(agy_json(AGY_KANCA).encode())
+        self.assertIsNone(kes._kanca_agy_yeni(raw))
+        with self.assertRaises(ValueError):kes._kanca_agy_yeni(agy_json(dict(AGY_KANCA,command=AGY_KANCA['command']+' --near')).encode())
+        with self.assertRaises(ValueError):kes._kanca_agy_yeni(b'{"a": 1}')
+
+    def test_kes_geri_kancalari_geri_alir(self):
+        once={n:(self.t/n).read_bytes() for n in self.KANCALAR}
+        yedek=self.kes()
+        self.assertNotEqual({n:(self.t/n).read_bytes() for n in self.KANCALAR},once)
+        kes.geri(yedek)
+        self.assertEqual({n:(self.t/n).read_bytes() for n in self.KANCALAR},once)
 
 if __name__=='__main__':unittest.main()
