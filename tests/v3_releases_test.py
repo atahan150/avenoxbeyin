@@ -179,8 +179,10 @@ class ReleasesTest(unittest.TestCase):
         self.assertTrue(releases.claim_worker(self.state, now=900))
 
     def test_single_worker_claim_and_crash_expiration(self):
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        from v3_selection_helpers import max_active
+        with ThreadPoolExecutor(max_workers=max_active(4)) as pool:
             claims = list(pool.map(lambda _: releases.claim_worker(self.state, now=1000), range(4)))
+        self.assertEqual(len(claims), 4)
         self.assertEqual(sum(claims), 1)
         self.assertFalse(releases.claim_worker(self.state, now=1059))
         self.assertTrue(releases.claim_worker(self.state, now=1060))
@@ -192,8 +194,10 @@ class ReleasesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             releases.dismiss(self.vault, self.state, 'invalid-version')
         self.assertFalse((self.state / 'releases.db').exists())
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        from v3_selection_helpers import max_active
+        with ThreadPoolExecutor(max_workers=max_active(4)) as pool:
             notices = list(pool.map(lambda _: releases.notification(self.vault, self.state, now=1001), range(4)))
+        self.assertEqual(len(notices), 4)
         self.assertEqual(sum(bool(x) for x in notices), 1)
         self.assertNotIn('UNTRUSTED', ''.join(notices))
         self.seed_cache(v='3.2.0')

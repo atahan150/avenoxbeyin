@@ -298,8 +298,10 @@ class PreferencesTest(unittest.TestCase):
         settings = prefs.PROFILES['economical']
         self.assertTrue(prefs.claim_check(self.state, settings, 'Stop', now=1000))
         self.assertFalse(prefs.claim_check(self.state, settings, 'Stop', now=1899))
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        from v3_selection_helpers import max_active
+        with ThreadPoolExecutor(max_workers=max_active(4)) as pool:
             claimed = list(pool.map(lambda _: prefs.claim_check(self.state, settings, 'Stop', now=1900), range(4)))
+        self.assertEqual(len(claimed), 4)
         self.assertEqual(sum(claimed), 1)
         self.assertTrue(prefs.claim_check(self.state, settings, 'SessionStart', now=1901))
         (self.state / 'hook-error.json').write_text('{}')
@@ -658,7 +660,8 @@ class EnvOverrideAllowlistTest(unittest.TestCase):
     """#961: doctor and preferences name every BEYIN_V3_* toggle the runtime reads, and only those."""
 
     # Read by the runtime yet never shown: a session identity and a file marker, not behavior toggles.
-    NOT_TOGGLES = frozenset(('BEYIN_V3_SESSION_ID', 'BEYIN_V3_LEGACY_RETIRED'))
+    # The test runner's local concurrency budget is read only by scripts/run_v3_tests.py and tests.
+    NOT_TOGGLES = frozenset(('BEYIN_V3_SESSION_ID', 'BEYIN_V3_LEGACY_RETIRED', 'BEYIN_V3_TEST_MAX_ACTIVE'))
 
     def test_allowlist_equals_the_toggle_names_the_runtime_reads(self):
         spec = importlib.util.spec_from_file_location('v3_env_allowlist_cli', ROOT / 'scripts/beyin_v3.py')

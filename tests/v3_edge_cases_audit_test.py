@@ -189,20 +189,26 @@ class TestV3EdgeCasesAndResilience(unittest.TestCase):
 
         results, errors = [], []
 
-        def worker(idx):
-            try:
-                res = compact(self.vault, self.state, dry_run=False)
-                results.append((idx, res.get('status')))
-            except Exception as e:
-                errors.append((idx, type(e).__name__, str(e)))
+        from v3_selection_helpers import max_active, shares
 
-        threads = [threading.Thread(target=worker, args=(i,)) for i in range(10)]
+        def worker(idx, calls):
+            for _ in range(calls):
+                try:
+                    res = compact(self.vault, self.state, dry_run=False)
+                    results.append((idx, res.get('status')))
+                except Exception as e:
+                    errors.append((idx, type(e).__name__, str(e)))
+
+        # Ten compactions, at most the active budget at once (ten threads by default).
+        threads = [threading.Thread(target=worker, args=(i, calls))
+                   for i, calls in enumerate(shares(10, max_active(10)))]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
 
         self.assertEqual(len(errors), 0, f"Concurrent compact produced unhandled errors: {errors}")
+        self.assertEqual(len(results), 10)
         final_len = len(last_session.read_text(encoding='utf-8'))
         self.assertLessEqual(final_len, 2500)
         archive = companion / 'Arşiv'

@@ -117,6 +117,10 @@ def record_prompt(vault, state, harness, payload, opt_out_only=False):
 
     opt_out_only: a first prompt that a client sends with SessionStart (OpenCode, Hermes) can only opt out.
     """
+    from beyin_v3_selection_state import legacy_allowed, legacy_write
+
+    if not legacy_allowed(vault, state):
+        return
     raw = payload.get('session_id')
     if not isinstance(raw, str) or raw in ('', 'unknown') or not re.fullmatch(r'[a-z]+', harness):
         return
@@ -134,13 +138,16 @@ def record_prompt(vault, state, harness, payload, opt_out_only=False):
     cue, marker = folder / (name + '.json'), folder / (name + '.optout')
     for path in (folder, cue, marker):
         _unlinked(path)  # never write or delete through a link or junction
-    if opt_out:
-        atomic(marker, {})
-        cue.unlink(missing_ok=True)
-    elif not marker.exists() and not _receipt_opt_out(state, raw):
-        rules = rule_signature(vault)
-        if rules is not None:
-            atomic(cue, {'last': time.time(), 'rules': rules})
+    with legacy_write(vault, state, timeout=0.3) as allowed:
+        if not allowed:
+            return
+        if opt_out:
+            atomic(marker, {})
+            cue.unlink(missing_ok=True)
+        elif not marker.exists() and not _receipt_opt_out(state, raw):
+            rules = rule_signature(vault)
+            if rules is not None:
+                atomic(cue, {'last': time.time(), 'rules': rules})
 
 
 def _read(path):
@@ -202,6 +209,10 @@ def unsaved_sessions(vault, state, current=None, now=None):
 
 def session_notice(vault, state, current=None):
     """current is the opening session's (harness, 24-hex session) pair."""
+    from beyin_v3_selection_state import legacy_allowed
+
+    if not legacy_allowed(vault, state):
+        return ''
     found = unsaved_sessions(vault, state, current)
     if not found:
         return ''

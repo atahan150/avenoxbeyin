@@ -13,3 +13,6 @@ release/
 
 # Geçici yerel ajan çalışma çıktıları
 /.agent-work/
+
+# Kişisel yerel belgeler (herkese açık forka girmez)
+yerel/avenox-sade/ozel/

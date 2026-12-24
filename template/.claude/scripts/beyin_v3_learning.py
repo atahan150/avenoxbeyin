@@ -535,6 +535,10 @@ def _check_source_trust(state: Path, source: str, *, vault=None) -> None:
 def stage_candidate(state: Path, session: str, candidate: str, source: str = "", scope: str = "global",
                     *, deduplicate: bool = False, vault: Path | None = None) -> dict:
     """Stage a learning candidate into learning-state.jsonl."""
+    from beyin_v3_selection_state import legacy_allowed, legacy_refusal, legacy_write
+
+    if not legacy_allowed(vault, state):
+        return legacy_refusal(vault, state)
     state = Path(state)
     source = str(source).strip()
     _check_source_trust(state, source, vault=vault)
@@ -565,13 +569,16 @@ def stage_candidate(state: Path, session: str, candidate: str, source: str = "",
         "status": "candidate"
     }
     ledger = state / LEARNING_STATE_FILE
-    result = _atomic_append(ledger, record, deduplicate=deduplicate)
-    if count > 0 and not result.get("idempotent"):
-        try:
-            record_redactions(state, count)
-        except Exception:
-            pass
-    return result
+    with legacy_write(vault, state) as allowed:
+        if not allowed:
+            return legacy_refusal(vault, state)
+        result = _atomic_append(ledger, record, deduplicate=deduplicate)
+        if count > 0 and not result.get("idempotent"):
+            try:
+                record_redactions(state, count)
+            except Exception:
+                pass
+        return result
 
 
 def _created_at(item: dict) -> float | None:
@@ -789,6 +796,8 @@ def resolve_candidates(state: Path, session: str | None = None, target_status: s
     A scope is exact here: a project decision cannot also resolve global rows.
     Without a scope, receipts update only sources with unambiguous ownership.
     """
+    from beyin_v3_selection_state import legacy_allowed, legacy_write
+
     if scope is not None:
         scope = scope.strip()
         if not scope:
@@ -807,39 +816,48 @@ def resolve_candidates(state: Path, session: str | None = None, target_status: s
             return 0
     elif not ledger.is_file():
         return 0
-    count = 0
+    if not legacy_allowed(vault, state):
+        return 0
     target_session = _normalize_session(session) if session else None
     source_keys = {_source_key(source) for source in sources} if sources is not None else None
     try:
-        with _ledger_lock(ledger.parent):
-            with open(ledger, "r", encoding="utf-8", newline="") as f:
-                selected = _resolution_rows(f, target_session, source_keys, scope, state=state, vault=vault,
-                                            automatic=not strict and source_keys is not None and scope is None)
-                if not selected and not strict:
-                    return 0  # Explicit CLI requests still probe writes on a miss.
-                f.seek(0)
-                records = list(f)
-            for position in selected:
-                item = _resolution_match(records[position], target_session, source_keys, scope)
-                if item is None:
-                    continue
-                item["status"] = target_status
-                item["resolved_at"] = datetime.now(timezone.utc).isoformat()
-                try:
-                    records[position] = json.dumps(item, ensure_ascii=False) + "\n"
-                except (ValueError, TypeError):
-                    continue  # Preserve a malformed entry verbatim.
-                count += 1
-            # Same byte-preserving resolver contract as the independent #493 fix.
-            temp = ledger.parent / (ledger.name + ".tmp")
-            with open(temp, "w", encoding="utf-8", newline="") as out:
-                out.writelines(records)
-                out.flush()
-                os.fsync(out.fileno())
-            os.replace(temp, ledger)
+        with legacy_write(vault, state) as allowed:
+            if not allowed:
+                return 0
+            with _ledger_lock(ledger.parent):
+                return _resolve_locked(ledger, target_session, target_status, source_keys, scope, state, vault,
+                                       strict=strict, automatic=not strict and sources is not None and scope is None)
     except (OSError, UnicodeDecodeError) as exc:
         if strict:
-            # Exception messages can contain private paths or ledger contents.
             raise OSError('learning candidate resolution failed') from exc
         return 0
+
+
+def _resolve_locked(ledger, target_session, target_status, source_keys, scope, state, vault, *, strict, automatic):
+    with open(ledger, "r", encoding="utf-8", newline="") as f:
+        selected = _resolution_rows(f, target_session, source_keys, scope, state=state, vault=vault,
+                                    automatic=automatic)
+        if not selected and not strict:
+            return 0  # Explicit CLI requests still probe writes on a miss.
+        f.seek(0)
+        records = list(f)
+    count = 0
+    for position in selected:
+        item = _resolution_match(records[position], target_session, source_keys, scope)
+        if item is None:
+            continue
+        item["status"] = target_status
+        item["resolved_at"] = datetime.now(timezone.utc).isoformat()
+        try:
+            records[position] = json.dumps(item, ensure_ascii=False) + "\n"
+        except (ValueError, TypeError):
+            continue  # Preserve a malformed entry verbatim.
+        count += 1
+    # Same byte-preserving resolver contract as the independent #493 fix.
+    temp = ledger.parent / (ledger.name + ".tmp")
+    with open(temp, "w", encoding="utf-8", newline="") as out:
+        out.writelines(records)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(temp, ledger)
     return count

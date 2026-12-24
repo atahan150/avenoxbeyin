@@ -517,6 +517,8 @@ def read(engine, source):
 
 
 def apply(engine, request, *, finalize=None):
+    if engine._legacy_writes_blocked():
+        raise NoteConflict('legacy source publication blocked by selective recording')
     committed = {}
     try:
         return _apply(engine, request, committed, finalize)
@@ -1012,6 +1014,8 @@ def _apply(engine, request, committed, finalize=None):
     idempotency_key = check_idempotency_key(request.get('idempotency_key'))
     refs = evidence_refs(engine, request.get('evidence_refs'), existing=False)
     with locked(engine) as folder:
+        if engine._legacy_writes_blocked():
+            raise NoteConflict('legacy source publication blocked by selective recording')
         path = source_path(engine, source)  # Revalidate after waiting for the lock.
         source = path.relative_to(engine.root).as_posix()
         _refuse_tracked_view(engine, source)
@@ -1074,6 +1078,16 @@ def _apply(engine, request, committed, finalize=None):
                 if new != old:  # An exact no-op leaves the matched bytes, line endings included.
                     start, end = matches[0]
                     text = _replace_anchor(text, start, end, new, crlf)
+        # The final text must keep a valid timed contract. An unparseable note keeps today's
+        # behaviour: _human below raises the same refusal as before.
+        try:
+            from beyin_v3_sync import parse
+            final_metadata, _ = parse(text)
+        except ValueError:
+            final_metadata = None
+        if final_metadata is not None:
+            from beyin_v3 import check_timed_write
+            check_timed_write(dict(final_metadata, source=source))
         _human(text)  # Do not create a managed source or convert a human note into one.
         updated = text.encode('utf-8')  # Keeps BOM and untouched CRLF bytes exactly.
         if updated == raw:

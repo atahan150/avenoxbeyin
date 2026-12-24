@@ -21,7 +21,8 @@ Katkı akışı ve test kuralları için tek kaynak [CONTRIBUTING.md](../../CONT
 | [`beyin_v3_hook.py`](../../template/.claude/scripts/beyin_v3_hook.py) | Hook protokolü, bağlam/receipt hatırlatması, kuyruk | Gecikme bütçesi, fail-open ve no-memory davranışı; `beyin_v3_hook_done.py` ile mevcut ayrım. |
 
 `beyin_v3_notes.py`, `beyin_v3_passage.py`, `beyin_v3_index.py`,
-`beyin_v3_references.py`, `beyin_v3_preferences.py`, `beyin_v3_exclusions.py`
+`beyin_v3_references.py`, `beyin_v3_preferences.py`, `beyin_v3_exclusions.py`,
+`beyin_v3_timed.py` (süreli tercih zaman ve bağ sözleşmesi; yalnız stdlib, G/Ç yok)
 ve istemci adaptörleri zaten ayrı sorumluluk taşır. Yeni yardımcılar bunları
 kopyalamadan kullanmalı. Benzer `default_state` veya atomik yazma kodu,
 bağımsız çalıştırma ve güven sınırları incelenmeden tekleştirilmemeli.

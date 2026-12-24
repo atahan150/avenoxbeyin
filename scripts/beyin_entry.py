@@ -308,6 +308,34 @@ def privacy_frontmatter_lines(result):
     return lines
 
 
+def timed_preference_lines(issues, count=0):
+    """Owner diagnostics only. Never print arbitrary reason text or the invalid value."""
+    issues = [item for item in issues if isinstance(item, dict) and isinstance(item.get('source'), str)]
+    count = max(count if type(count) is int else 0, len(issues))
+    if not count:
+        return []
+    import beyin_v3_timed as timed
+    reasons = {
+        timed.REASON_KIND: 'süre yalnızca tercih notlarında kullanılabilir',
+        timed.REASON_UNTIL: 'bitiş zamanı geçersiz',
+        timed.REASON_OVERRIDE: 'geçici olarak değiştirilecek notun yolu geçersiz',
+        timed.REASON_OVERRIDE_UNTIMED: 'geçici değişiklik için bitiş zamanı gerekiyor',
+        timed.REASON_SELF: 'not kendisine işaret ediyor',
+    }
+    lines = [f'Süreli tercihler (bilgi) — {count} not bağlama alınmadı.']
+    for issue in issues[:3]:
+        source = plain_text(issue['source'])
+        if len(source) > 160:
+            source = source[:157] + '...'
+        reason = issue.get('reason')
+        label = reasons.get(reason) if isinstance(reason, str) else None
+        lines.append('  - ' + source + ' (' + (label or 'süre bilgisi geçersiz') + ')')
+    more = count - min(len(issues), 3)
+    if more:
+        lines.append(f'+{more} not daha.')
+    return lines
+
+
 def supersedes_lines(issues, count):
     """Present existing sync/doctor findings only; do not guess or remember a target."""
     issues = issues or []
@@ -320,6 +348,7 @@ def supersedes_lines(issues, count):
         return text[:157] + '...' if len(text) > 160 else text
 
     reasons = {'ambiguous supersedes reference': 'birden fazla notla eşleşiyor',
+               'a timed preference cannot supersede another note': 'süreli tercih başka bir notu emekli edemez',
                'unresolved supersedes reference': 'hedef bulunamadı',
                'supersedes reference points to the note itself': 'notun kendisine işaret ediyor',
                'supersedes reference is part of a cycle': 'döngünün parçası'}
@@ -866,7 +895,8 @@ def unreadable_notes_lines(result):
             w for w in (raw or [])
             if isinstance(w, dict)
             and not str(w.get('reason', '')).startswith('possible file sync copy')
-            and w.get('kind') not in ('missing_receipt_source', 'receipt_view', 'privacy_frontmatter')
+            and w.get('kind') not in ('missing_receipt_source', 'receipt_view', 'privacy_frontmatter',
+                                      'timed_preference')
             and w.get('reason') not in ('manual receipt view edit preserved', 'untracked receipt view preserved')
         ]
         count = len(items)
@@ -942,6 +972,10 @@ def learning_review_line(review):
 
 def human_result(result, command, installed_version=None):
     status = result.get('status', '')
+    if 'target_kind' in result and 'notify' in result:
+        from beyin_v3_selection_result import notice
+
+        return notice(result)
     if command == 'scheduled-check' and 'status' in result:
         # Exit 4 (needs attention) prints here like a finished check: the check ran and found something.
         texts = {'ok': 'Zamanlanmis denetim: saglikli.',
@@ -1268,10 +1302,14 @@ def human_result(result, command, installed_version=None):
         return '\n'.join(lines)
 
     if command == 'mutation-queue':
+        if 'reason' in result or 'legacy_count' in result:
+            from beyin_v3_selection import queue_human
+            return queue_human(result)
         if isinstance(result.get('enabled'), bool):
             return ('Cevrimdisi mutasyon kuyrugu: ' + ('acik' if result['enabled'] else 'kapali (acmak icin: beyin.py mutation-queue --enable)') +
                     '; ' + str(result.get('pending_count', 0)) + ' bekleyen, ' + str(result.get('conflict_count', 0)) +
-                    ' cakisma, ' + str(result.get('failed_count', 0)) + ' basarisiz.')
+                    ' cakisma, ' + str(result.get('failed_count', 0)) + ' basarisiz.' +
+                    (' Eski kuyruk yeniden çalışabilir.' if result.get('legacy_queue_may_replay') else ''))
         if 'replayed' in result:
             text = ('Kuyruk yeniden oynatildi: ' + str(result.get('applied', 0)) + ' uygulandi, ' +
                     str(result.get('conflicts', 0)) + ' cakisma, ' + str(result.get('failed', 0)) + ' basarisiz.')
@@ -1552,6 +1590,11 @@ def human_result(result, command, installed_version=None):
                          (' ve ' + str(more) + ' tane daha' if more > 0 else '') + '.')
         supersedes = result.get('supersedes') or {}
         lines += supersedes_lines(supersedes.get('dead'), supersedes.get('dead_count'))
+        timed = result.get('timed_preferences') or {}
+        if timed.get('status') == 'unavailable':
+            lines.append('Süreli tercihler denetlenemedi (bilgi).')
+        else:
+            lines += timed_preference_lines(timed.get('invalid') or [], timed.get('invalid_count'))
         boundary_report = result.get('boundary') or {}
         boundary_lines = {
             'parent_obsidian_index': 'Kök sınırı (bilgi): üst klasörde de bir .obsidian var; Obsidian üst klasörü açıp bu kasayı alt klasör sayabilir.',
@@ -1627,23 +1670,29 @@ def human_result(result, command, installed_version=None):
             )
 
         queue = result.get('mutation_queue') or {}
-        if queue.get('valid') is False:
-            lines.append('mutation-queue-settings.json geçersiz; çevrimdışı kuyruk kapalı sayılıyor, dosyayı kontrol edin.')
-        if queue.get('enabled') or queue.get('queue_exists'):
-            steps = []
-            if queue.get('status') != 'invalid':
-                if queue.get('pending_count'):
-                    steps.append('kasaya uygulamak için: ' + py_cmd + ' beyin.py mutation-queue --replay')
-                reviewed = [name for name, key in (('conflict', 'conflict_count'), ('failed', 'failed_count')) if queue.get(key)]
-                if reviewed:
-                    steps.append('incelemek için: ' + py_cmd + ' beyin.py mutation-queue --list' +
-                                 (' --status ' + reviewed[0] if len(reviewed) == 1 else '') +
-                                 '; inceledikten sonra kayıt kimliğiyle --retry ya da --dismiss')
-            lines.append('Çevrimdışı işlem kuyruğu: ' + ('açık' if queue.get('enabled') else 'kapalı') +
-                         (' (kuyruk dosyası okunamadı)' if queue.get('status') == 'invalid' else
-                          ' (' + str(queue.get('pending_count', 0)) + ' bekleyen, ' + str(queue.get('conflict_count', 0)) +
-                          ' çakışma, ' + str(queue.get('failed_count', 0)) + ' başarısız)') +
-                         ''.join('; ' + step for step in steps))
+        if 'legacy_count' in queue:
+            from beyin_v3_selection import queue_human
+            lines.append(queue_human(queue))
+        else:
+            if queue.get('valid') is False:
+                lines.append('mutation-queue-settings.json geçersiz; çevrimdışı kuyruk kapalı sayılıyor, dosyayı kontrol edin.')
+            if queue.get('enabled') or queue.get('queue_exists'):
+                steps = []
+                if queue.get('status') != 'invalid':
+                    if queue.get('pending_count'):
+                        steps.append('kasaya uygulamak için: ' + py_cmd + ' beyin.py mutation-queue --replay')
+                    reviewed = [name for name, key in (('conflict', 'conflict_count'), ('failed', 'failed_count')) if queue.get(key)]
+                    if reviewed:
+                        steps.append('incelemek için: ' + py_cmd + ' beyin.py mutation-queue --list' +
+                                     (' --status ' + reviewed[0] if len(reviewed) == 1 else '') +
+                                     '; inceledikten sonra kayıt kimliğiyle --retry ya da --dismiss')
+                lines.append('Çevrimdışı işlem kuyruğu: ' + ('açık' if queue.get('enabled') else 'kapalı') +
+                             (' (kuyruk dosyası okunamadı)' if queue.get('status') == 'invalid' else
+                              ' (' + str(queue.get('pending_count', 0)) + ' bekleyen, ' + str(queue.get('conflict_count', 0)) +
+                              ' çakışma, ' + str(queue.get('failed_count', 0)) + ' başarısız)') +
+                             ''.join('; ' + step for step in steps))
+        if queue.get('legacy_queue_may_replay'):
+            lines.append('Seçici kayıt kapalı. Eski kuyruk yeniden çalışabilir.')
         devices = result.get('devices') or {}
         if devices.get('valid') is False:
             lines.append('devices.json geçersiz; çoklu cihaz düzeni kapalı sayılıyor, dosyayı kontrol edin.')
@@ -1949,6 +1998,9 @@ def human_result(result, command, installed_version=None):
             message = '\n'.join([message] + index_exclusion_lines(result.get('index_exclusions'), pruned=True) +
                                 (sync_copy_lines(result) if command == 'sync' else []) +
                                 (privacy_frontmatter_lines(result) if command == 'sync' else []) +
+                                (timed_preference_lines(w for w in result.get('warnings') or []
+                                                        if isinstance(w, dict) and w.get('kind') == 'timed_preference')
+                                 if command == 'sync' else []) +
                                 supersedes_lines(result.get('supersedes_issues'), result.get('supersedes_issue_count')))
     if isinstance(result.get('evidence'), dict):
         # Receipt evidence (#967): the status word, so a terminal does not hide a partial or claim-only receipt.
@@ -2092,7 +2144,7 @@ def load_cli(directory):
 
 _GLOBAL_VALUE_FLAGS = frozenset(('--vault', '--state'))
 _ALWAYS_JSON_COMMANDS = frozenset(('note-read', 'note-edit', 'homepage-create', 'session-writes', 'session-undo', 'receipt-forget-preview',
-                                   'receipt-forget', 'observation'))  # observation: the id, reading, quote and code stay together
+                                   'receipt-forget', 'observation', 'selective-write'))
 
 
 def _scan_leading_argv(argv):
@@ -2153,10 +2205,181 @@ def _print_version(as_json):
     return 0
 
 
+def _unused_installation(vault, directory, local, marker):
+    """True only while neither selective half exists for this vault's pinned state."""
+    import os
+    import stat
+
+    def found(path, follow=False):
+        # Only a missing entry is absence; an access error raises and proves nothing.
+        try:
+            return os.stat(path) if follow else os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+
+    try:
+        entry = found(local)
+        if entry is not None and stat.S_ISLNK(entry.st_mode) or found(marker) is not None:
+            return False
+        _guard_scripts_folder(directory)
+        cli = load_cli(directory)
+        raw_state = read_runtime_pin(vault).get('state')
+        if isinstance(raw_state, str) and raw_state.strip() and Path(raw_state).expanduser().is_absolute():
+            state = cli.resolve_state(vault, Path(raw_state))
+        else:
+            state = cli.default_state(vault)
+        # Same proof as beyin_v3_selection_state.never_configured, which a
+        # standalone legacy runtime may not ship.
+        state = Path(state)
+        if state.is_relative_to(vault) or not stat.S_ISDIR(os.stat(vault).st_mode):
+            return False
+        root = found(state, follow=True)
+        return root is None or not stat.S_ISDIR(root.st_mode) or found(state / 'selective') is None
+    except Exception:
+        return False
+
+
+def _human_streams():
+    # A piped or redirected Windows console uses a legacy code page (cp1252 has no s-cedilla);
+    # write redirected human output as UTF-8 so stored text and paths survive intact.
+    # Keep the interactive terminal's encoding and replacement behavior.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            try:
+                if stream.isatty():
+                    stream.reconfigure(errors='replace')
+                else:
+                    stream.reconfigure(encoding='utf-8', errors='replace')
+            except (OSError, ValueError):
+                pass
+
+
+def _human_message(result, code, command, installed_version=None):
+    try:
+        return human_result(result, command, installed_version)
+    except (ValueError, TypeError, AttributeError):
+        # A result human_result cannot shape (history returns a list) prints as the JSON
+        # the captured path below shows, not as a failed command.
+        return ('Islem tamamlanamadi; ayrinti icin ayni komutu --json ile calistir.' if code
+                else json.dumps(result, ensure_ascii=True, indent=2))
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    vault = Path(__file__).resolve().parent
+    directory = vault / '.claude/scripts'
+    config_path = vault / '.beyin-runtime.json'
+    local = vault / '.beyin-note-write'
+    marker = local / 'selective.json'
+    cli = config = None
+    selected_argv = [arg for arg in argv if arg not in ('--human', '--json')]
+    if selected_argv == ['--version']:
+        return _print_version('--json' in argv)
+    found, can_default = _scan_leading_argv(selected_argv)
+    selected = found == 'selective-write'
+    queue_human = '--json' not in argv and ('--human' in argv or sys.stdout.isatty())
+    try:
+        probe_runtime = (selected or config_path.exists() or config_path.is_symlink()
+                         or marker.exists() or marker.is_symlink() or local.is_symlink())
+    except OSError:
+        probe_runtime = True
+    if probe_runtime:
+        try:
+            import stat
+            info = config_path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or getattr(info, 'st_reparse_tag', 0)
+                    or directory.resolve() != directory or vault != Path(__file__).absolute().parent):
+                raise ValueError
+            _guard_scripts_folder(directory)
+            import beyin_v3_selection as selection
+            if Path(selection.__file__).parent != directory:
+                raise ValueError
+            cli = load_cli(directory)
+            try:
+                config = selection.runtime_pin(config_path, info, RUNTIME_PIN_BYTES)
+            except json.JSONDecodeError as exc:
+                if selected_argv and selected_argv != ['doctor']:
+                    raise
+                # Only a bare diagnostic gets a parse position. Never render the exception or its document.
+                reason = 'Expecting value' if exc.msg == 'Expecting value' else 'Invalid JSON'
+                error = {'error': 'ValueError', 'message': (
+                    'Kurulum ayari okunamadi: .beyin-runtime.json gecerli JSON degil '
+                    f'({reason}: line {exc.lineno} column {exc.colno} (char {exc.pos})).')}
+                if '--json' not in argv and ('--human' in argv or sys.stdout.isatty()):
+                    print_human(human_result(error, 'doctor'), sys.stderr)
+                else:
+                    print_error(error)
+                return 1
+            raw_state = config.get('state') if isinstance(config, dict) else None
+            if not isinstance(raw_state, str) or not raw_state.strip():
+                raise ValueError
+            if Path(raw_state).expanduser().is_absolute():
+                pinned = selection.safe_root(raw_state)
+                state = cli.resolve_state(vault, pinned)
+            else:
+                pinned = None
+                state = selection.safe_root(str(cli.default_state(vault)))
+            if cli.state_inside_vault(state, vault):
+                raise ValueError
+            ctx = selection.cli_context(vault, state)
+            selection_view = selection.inspect_state(ctx)
+            mode = selection_view['mode']
+            restricted = mode not in ('legacy', 'off')
+            if (restricted or selected) and (pinned is None or pinned != state
+                    or config.keys() != {'state', 'schema'}
+                    or type(config['schema']) is not int or config['schema'] != 1):
+                raise ValueError
+            if selected:
+                if argv != ['selective-write']:
+                    return selection.cli_response(selection.cli_error())
+                return selection.cli_response(selection.cli_stdin(ctx, sys.stdin))
+            # The installed web entry guards its own HTTP reads and writes, including settings recovery.
+            if restricted and selected_argv[:1] != ['web']:
+                leading = selected_argv if selected_argv or not can_default else ['doctor']
+                if leading[:1] == ['mutation-queue']:
+                    queue_args, display = selection.queue_display_args(argv)
+                    result = (selection.queue_cli(ctx, mode, queue_args[1:], sys.stdin)
+                              if queue_args[:1] == ['mutation-queue'] and len(display) == len(set(display))
+                              else selection._queue_result('invalid_request'))
+                    if queue_human:
+                        print_human(human_result(result, 'mutation-queue'))
+                        return selection.queue_cli_response(result, embedded=True)[1]
+                    return selection.queue_cli_response(result)
+                managed = selection.managed_json_command(leading) if mode == 'on' else None
+                if managed:
+                    return selection.cli_response(selection.managed_cli_stdin(
+                        ctx, managed, sys.stdin, dry_run='--dry-run' in leading[1:]))
+                refused = selection.cli_gate(mode, leading, view=selection_view)
+                if refused is not None:
+                    return selection.cli_response(refused)
+                # Use the same safe doctor result when the user requests terminal output.
+                if leading[:1] == ['doctor'] and queue_human:
+                    result, code = cli.main(['--vault', str(vault), '--state', str(state), '--json', *leading],
+                                            return_result=True, force_read_only=True)
+                    print_human(human_result(result, 'doctor'))
+                    return code
+                # Other permitted reads keep the legacy terminal output: recap and journey shape
+                # their own --human text, the rest goes through human_result.
+                if (queue_human and '--print-config' not in argv and leading
+                        and leading[0] not in _ALWAYS_JSON_COMMANDS):
+                    _human_streams()
+                    human_args = ['--vault', str(vault), '--state', str(state), *leading]
+                    if leading[0] in ('recap', 'journey'):
+                        human_args.append('--human')
+                    result, code = cli.main(human_args, return_result=True, force_read_only=True)
+                    print_human(_human_message(result, code, leading[0]), sys.stderr if code else sys.stdout)
+                    return code
+                return cli.main(['--vault', str(vault), '--state', str(state), '--json', *leading],
+                                force_read_only=True)
+        except Exception:
+            if selected or not _unused_installation(vault, directory, local, marker):
+                result = {'status': 'error', 'reason': 'config_error', 'notify': False, 'target_kind': 'none'}
+                print(json.dumps(result))
+                return 1
+            # A path spelling without selective identity keeps the old entry path.
+            cli = config = None
     if argv[:1] in (['launcher'], ['user-launch']):
-        vault = Path(__file__).resolve().parent
         module_path = vault / '.claude/scripts/beyin_v3_user_launcher.py'
         spec = importlib.util.spec_from_file_location('beyin_user_launcher', module_path)
         module = importlib.util.module_from_spec(spec)
@@ -2165,26 +2388,12 @@ def main(argv=None):
     force_json = '--json' in argv or '--print-config' in argv
     human = ('--human' in argv or sys.stdout.isatty()) and not force_json
     argv = [arg for arg in argv if arg not in ('--human', '--json')]
-    if argv == ['--version']:
-        return _print_version(force_json)
     found_command, default_doctor = _scan_leading_argv(argv)
     command = found_command if found_command is not None else 'doctor'
     if command in _ALWAYS_JSON_COMMANDS:
         human = False  # These commands have a JSON contract, including on a terminal.
     if human:
-        # A piped or redirected Windows console uses a legacy code page (cp1252 has no s-cedilla);
-        # write redirected human output as UTF-8 so stored text and paths survive intact.
-        # Keep the interactive terminal's encoding and replacement behavior.
-        for stream in (sys.stdout, sys.stderr):
-            if hasattr(stream, 'reconfigure'):
-                try:
-                    if stream.isatty():
-                        stream.reconfigure(errors='replace')
-                    else:
-                        stream.reconfigure(encoding='utf-8', errors='replace')
-                except (OSError, ValueError):
-                    pass
-    vault = Path(__file__).resolve().parent
+        _human_streams()
     stamp = vault / '.beyin-version'
     installed_version = None
     try:
@@ -2192,19 +2401,17 @@ def main(argv=None):
             installed_version = stamp.read_text(encoding='utf-8').strip() if stamp.is_file() else None
         except (OSError, UnicodeError):
             installed_version = None
-        config_path = vault / '.beyin-runtime.json'
         if not config_path.is_file():
             raise ValueError('Kurulum ayari eksik; resmi V3 installer ile bu vault kurulumunu tamamlayin.')
         try:
-            config = read_runtime_pin(vault)
+            if config is None:
+                config = read_runtime_pin(vault)
         except ValueError as exc:  # JSONDecodeError, UnicodeDecodeError or too large: name the file (#587)
             raise ValueError('Kurulum ayari okunamadi: .beyin-runtime.json gecerli JSON degil (' + str(exc) + ').') from None
-        directory = vault / '.claude/scripts'
         _guard_scripts_folder(directory)
-        cli = None
         raw_state = config.get('state') if isinstance(config, dict) else None
         if isinstance(raw_state, str) and raw_state and Path(raw_state).expanduser().is_absolute():
-            cli = load_cli(directory)
+            cli = cli or load_cli(directory)
             state = cli.resolve_state(vault, Path(raw_state))
             try:
                 pinned_state = Path(raw_state).expanduser().resolve()
@@ -2222,7 +2429,7 @@ def main(argv=None):
             # would put the state under the working directory, so this machine's default
             # state is used instead; doctor reports the pin it could not use, and every command says
             # so on stderr (#205): stdout stays the command's own result, JSON included.
-            cli = load_cli(directory)
+            cli = cli or load_cli(directory)
             state = cli.default_state(vault)
             if command in ('receipt-forget-preview', 'receipt-forget'):
                 print("Receipt preview uses this machine's default state directory.", file=sys.stderr)
@@ -2290,13 +2497,7 @@ def main(argv=None):
             return cli.main(cli_args)
         if hasattr(cli, 'main') and 'return_result' in getattr(getattr(cli, 'main'), '__code__', {}).co_varnames:
             result, code = cli.main(cli_args, return_result=True)
-            try:
-                message = human_result(result, command, installed_version)
-            except (ValueError, TypeError, AttributeError):
-                # A result human_result cannot shape (history returns a list) prints as the JSON
-                # the captured path below shows, not as a failed command.
-                message = ('Islem tamamlanamadi; ayrinti icin ayni komutu --json ile calistir.' if code
-                           else json.dumps(result, ensure_ascii=True, indent=2))
+            message = _human_message(result, code, command, installed_version)
         else:
             from contextlib import redirect_stdout, redirect_stderr
             import io

@@ -12,7 +12,9 @@ import tempfile
 import time
 import unicodedata
 
-from beyin_v3 import HARNESSES, STOPWORDS, CONTEXT_MARKER, _tokens, pack_context
+from beyin_v3 import HARNESSES, STOPWORDS, CONTEXT_MARKER, MANUAL_READ, _tokens, pack_context
+from beyin_v3_projects import timed_read_options
+from beyin_v3_timed import OVERRIDE_KEY, is_timed
 
 TTL_SECONDS = 1200
 MAX_SESSIONS = 128
@@ -101,7 +103,7 @@ def _read(path, now):
         return None
 
 
-def _current(store, saved):
+def _current(store, saved, timed_now=None, timed_project=MANUAL_READ):
     if any(not isinstance(ref, dict) or not isinstance(ref.get('id'), str)
            or not ref['id'] for ref in saved['refs']):
         return []
@@ -112,19 +114,23 @@ def _current(store, saved):
         indexed = None  # Older installed component.
     else:
         indexed = topic_records(store, ids)
-    if indexed is None:
-        indexed = store._records()
+    all_records = store._records() if indexed is None else None
+    if all_records is not None:
+        indexed = all_records
     # Verify only the saved refs, through the same gates _retrieve applies to an empty
     # snapshot query: visibility, trust, rejection, project scope and source freshness
     # (_eligible), supersession checked against the entire index, so a hidden trusted
     # superseder still retires its target, and the default retired-status filter. The
     # previous whole-vault snapshot hashed every source to look up at most MAX_REFS ids,
     # and in a vault over its 10M-character packing budget could drop a valid anchor.
-    eligible, _ = store._eligible('internal', saved['project'], records=[r for r in indexed if r['id'] in ids])
+    read = store._timed_read(**timed_read_options(timed_now, timed_project))
+    eligible, _ = store._eligible('internal', saved['project'], records=[r for r in indexed if r['id'] in ids],
+                                  timed_project=read)
     superseded = store._superseded_ids(indexed)
     from beyin_v3_passage import pool, settings
-    eligible = pool(store, eligible, exclude=settings(store.state_dir)['exclude'], superseded=superseded)
-    by_id = {r['id']: r for r in eligible if not r.get('text_truncated')}
+    config = settings(store.state_dir)
+    by_id = {r['id']: r for r in pool(store, eligible, exclude=config['exclude'], superseded=superseded)
+             if not r.get('text_truncated') and not (read.automatic and is_timed(r))}
     records = []
     for ref in saved['refs']:
         if not isinstance(ref, dict):
@@ -133,6 +139,26 @@ def _current(store, saved):
         if record is None or record.get('project') != saved['project'] or any(record.get(k) != ref.get(k) for k in ('revision', 'source_sha256')):
             return []  # Never silently combine a changed source with an old topic.
         records.append(record)
+    paths = {unicodedata.normalize('NFC', r['source']) for r in records
+             if r.get('kind') == 'preference' and not is_timed(r)}
+    if paths:
+        all_records = store._records() if all_records is None else all_records
+        possible = {r['id']: r for r in all_records if isinstance(r.get(OVERRIDE_KEY), str)
+                    and unicodedata.normalize('NFC', r[OVERRIDE_KEY]) in paths}
+        if possible:
+            # Include other spellings of the same source in the uniqueness check.
+            possible.update((r['id'], r) for r in all_records
+                            if unicodedata.normalize('NFC', r['source']) in paths)
+            extra, _ = store._eligible('internal', saved['project'],
+                                       records=[r for ident, r in possible.items() if ident not in ids],
+                                       timed_project=read)
+            superseded = store._superseded_ids(all_records)
+            candidates = pool(store, eligible + extra, exclude=config['exclude'], superseded=superseded,
+                              strict_keep=config.get('strict_keep', ()))
+            if any(OVERRIDE_KEY in r for r in candidates):
+                links = read.overrides(candidates, eligible + extra, superseded)
+                if ids.intersection(links.values()):
+                    return []
     return records
 
 
@@ -159,7 +185,8 @@ def _restore(record, ref):
     return excerpt, reference(record, spans, 'continuity')
 
 
-def resolve(store, harness, session, query, local, *, budget_chars, project=None, now=None):
+def resolve(store, harness, session, query, local, *, budget_chars, project=None, now=None,
+            timed_now=None, timed_project=MANUAL_READ):
     """Return (context, inherited). No provider import, raw prompt persistence or writes."""
     now = time.time() if now is None else now
     terms = _tokens(query) - STOPWORDS
@@ -175,8 +202,9 @@ def resolve(store, harness, session, query, local, *, budget_chars, project=None
     continuation = bool(terms & DEICTIC or terms & ACTIONS) and len(terms) <= 16
     if not plain and (not continuation or (terms & DEICTIC and _literal_object(query))):
         return local, False
+    read = store._timed_read(**timed_read_options(timed_now, timed_project))
     try:
-        records = _current(store, saved)
+        records = _current(store, saved, timed_project=read)
     except (ValueError, OSError):
         return local, False
     if not records:
@@ -201,7 +229,9 @@ def resolve(store, harness, session, query, local, *, budget_chars, project=None
     familiar = vocabulary | ACTIONS | DEICTIC | GENERIC
     if terms - familiar and not plain:
         return local, False
-    context = pack_context(selected, MAX_REFS, budget_chars)
+    overrides = (read.overrides(selected, records, frozenset())
+                 if any(OVERRIDE_KEY in r for r in selected) else {})
+    context = pack_context(selected, MAX_REFS, budget_chars, overrides=overrides)
     context['continuity'] = 'local_source_refs'
     context.evidence = {r['id']: evidence[r['id']] for r in context['records']}
     return context, True
@@ -231,7 +261,8 @@ def _delivered_literal(query, records):
     return False
 
 
-def remember(store, harness, session, query, delivered, *, inherited=False, now=None):
+def remember(store, harness, session, query, delivered, *, inherited=False, now=None,
+             timed_project=MANUAL_READ):
     """Persist hash-bound delivered ranges, never source text or a raw prompt."""
     path = _path(store, harness, session)
     if path is None:
@@ -240,6 +271,8 @@ def remember(store, harness, session, query, delivered, *, inherited=False, now=
         return  # Do not refresh the concrete-topic TTL with an endless vague chain.
     terms = _tokens(query) - STOPWORDS
     records = delivered.get('records', [])
+    if getattr(timed_project, 'record_scope', None):
+        records = [r for r in records if not is_timed(r)]
     projects = {r.get('project') for r in records}
     if (not terms or terms & (FAREWELL | SHIFT) or not records or len(projects) != 1 or
             (next(iter(projects)) is not None and not isinstance(next(iter(projects)), str))):

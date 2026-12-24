@@ -238,12 +238,16 @@ class ContextFillTest(unittest.TestCase):
         from threading import Barrier
         cf.save_config(self.state, dict(enabled=True, first_threshold=150000, repeat_threshold=75000))
         payload = dict(session_id='same', usage={'input_tokens': 175000})
-        barrier = Barrier(8)
+        from v3_selection_helpers import max_active
+        # Eight Stop calls race in rounds of the active budget (all eight by default).
+        workers = max_active(8)
+        barrier = Barrier(workers, timeout=30)
         def stop(_):
             barrier.wait()
             return cf.context_fill_reminder(payload, self.state, 'claude', 'Stop')
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             responses = list(pool.map(stop, range(8)))
+        self.assertEqual(len(responses), 8)
         self.assertEqual(sum(bool(response) for response in responses), 1)
 
     def test_disabled_configuration_does_not_open_transcript_or_create_state(self):

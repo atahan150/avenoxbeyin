@@ -1,0 +1,123 @@
+#!/usr/bin/python3 -IB
+"""Avenox komutları. Öneri ve gerekçe yalnız standart girdiden alınır."""
+import sys, os, json, fcntl, time
+from pathlib import Path
+from datetime import datetime
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+import ara,kes,havuz,tasi
+from yonet import manage,notes,project_key,require,Sensitive,safe
+
+ROOT=Path.home()/'Genel/ikinci-beyin/bekci'
+
+def _reddet(e):
+    print(f'Hafıza önerisi kaydedilmedi: {e} Başarılı sayma.',file=sys.stderr)
+    return 2
+
+def run(root,args):
+    require(root.is_dir() and root.resolve()==root and root.stat().st_uid==os.getuid() and not root.stat().st_mode&0o077)
+    cmd=args[0] if args else 'durum'
+    key=project_key()
+    if cmd=='durum':
+        print('Avenox | Opus | proje',key,'| erişilen not',sum(1 for _ in notes(root)))
+        yok=havuz.klasorsuz(root)
+        if yok:
+            print('Klasörü bulunamayan notlar:')
+            for yol,say in sorted(yok.items()):print(f'  {yol}: {say}')
+    elif cmd in ('ara','arsiv'):
+        rest=args[1:]
+        arsiv=cmd=='arsiv'
+        if cmd=='ara' and rest[:1]==['--arsiv']:arsiv,rest=True,rest[1:]
+        sorgu=' '.join(rest).strip()
+        if not sorgu:
+            print('Konu yaz.')
+            return 2
+        if arsiv:print('Arşiv · salt okunur')
+        hits=ara.ara(root,sorgu,Path.cwd(),arsiv=arsiv)
+        for h in hits:print(json.dumps(h,ensure_ascii=False))
+        if not hits:print('Eşleşen not yok.')
+    elif cmd=='kararlar':
+        path=root/'audit.jsonl'
+        rows=[json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+        for r in [r for r in rows if r['project']==key][-20:]:
+            print(datetime.fromtimestamp(r['time']).isoformat(timespec='minutes'),r.get('outcome','öneri'),r.get('text',''),r['reason'])
+    elif cmd=='oneriler':
+        hepsi=args[1:]==['--hepsi']
+        if args[1:] and not hepsi:raise ValueError
+        kar=havuz.kararlar(root)
+        rows=[r for r in havuz.satirlar(root) if hepsi or r['id'] not in kar]
+        for r in rows:
+            durum=kar[r['id']]['outcome'] if r['id'] in kar else 'bekliyor'
+            ad=(r.get('title') or r['text']).replace('\n',' ')[:80]
+            print(r['id'],datetime.fromtimestamp(r['time']).isoformat(timespec='minutes'),r.get('proje') or 'proje bilinmiyor',durum,ad,'—',r['reason'])
+            if (r.get('title') or '').strip():
+                m=r['text'].replace('\n',' ')
+                print('  '+(m[:120]+'…' if len(m)>120 else m))
+        if not rows:print('Bekleyen öneri yok.')
+    elif cmd in ('oneri-ret','oneri-kabul'):
+        if kes.donuk(root):print(kes.DONDURMA_METNI);return 2
+        if len(args)<3 or (cmd=='oneri-kabul' and len(args)!=3):
+            print('Kullanım: hafiza oneri-ret <kimlik> <gerekçe>' if cmd=='oneri-ret' else 'Kullanım: hafiza oneri-kabul <kimlik> proje|genel',file=sys.stderr)
+            return 2
+        with (root/'write.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with (root/'commit.lock').open('a') as lock2:
+                fcntl.flock(lock2,fcntl.LOCK_EX)
+                try:
+                    if cmd=='oneri-ret':
+                        havuz.ret(root,args[1],' '.join(args[2:]))
+                        print('Reddedildi:',args[1])
+                    else:
+                        ref=havuz.kabul(root,args[1],args[2])
+                        print('Kabul edildi:',args[1],'→',ref)
+                except havuz.HavuzHatasi as e:
+                    print(e,file=sys.stderr)
+                    return 2
+    elif cmd=='tasi':
+        if kes.donuk(root):print(kes.DONDURMA_METNI);return 2
+        if len(args)!=3:
+            print('Kullanım: hafiza tasi <eski-yol> <yeni-yol>',file=sys.stderr)
+            return 2
+        with (root/'write.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with (root/'commit.lock').open('a') as lock2:
+                fcntl.flock(lock2,fcntl.LOCK_EX)
+                try:r=tasi.uygula(root,Path(args[1]),Path(args[2]),root.parent/'yedekler')
+                except tasi.TasiHatasi as e:
+                    print(e,file=sys.stderr)
+                    return 2
+        if not r['yedek']:print('Taşınacak kayıt yok.')
+        else:print(f"Taşındı: {r['notlar']} not, {r['kararlar']} karar, {r['oneriler']} öneri. Yedek: {r['yedek']}")
+    elif cmd=='durdur':
+        import baglam
+        try:baglam.stop()
+        except baglam.OturumHatasi as e:return _reddet(e)
+        print('Bu oturum için kayıt kapalı.')
+    elif cmd=='oner':
+        if kes.donuk(root):print(kes.DONDURMA_METNI);return 2
+        import baglam
+        try:sid,human=baglam.get()
+        except baglam.OturumHatasi as e:return _reddet(e)
+        require(bool(sid) and bool(human))
+        raw=sys.stdin.buffer.read(8193)
+        require(0<len(raw)<=8192)
+        proposal=json.loads(raw)
+        require(set(proposal)=={'text','rationale'} and all(isinstance(v,str) and v.strip() for v in proposal.values()))
+        with (root/'write.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            ayrinti={}
+            try:result=manage(root,human,proposal,ayrinti)
+            except Sensitive:result='private'
+            print(result)
+            gerekce=' '.join(str(ayrinti.get('gerekce') or '').split())
+            if gerekce:print('Gerekçe:',gerekce)
+            if result not in ('global','today','project','edit','archive','merge','restore','reject','suggestion'):return 2
+    else:raise ValueError
+    return 0
+
+if __name__=='__main__':
+    os.umask(0o077)
+    try:sys.exit(run(ROOT,sys.argv[1:]))
+    except BlockingIOError:print('Bekçi meşgul. Kayıt yapılmadı.');sys.exit(2)
+    except Exception as e:
+        print('Hafıza işlemi doğrulanamadı. Başarılı sayma.',type(e).__name__,file=sys.stderr)
+        sys.exit(2)

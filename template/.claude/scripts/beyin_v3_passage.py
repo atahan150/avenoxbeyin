@@ -31,10 +31,12 @@ import time
 import unicodedata
 
 from beyin_v3 import (
-    HARNESSES, MIN_CONTEXT_TEXT, STOPWORDS, _allowed_statuses, _fold, _json,
+    HARNESSES, MANUAL_READ, MIN_CONTEXT_TEXT, STOPWORDS, _allowed_statuses, _fold, _json,
     _name_match_score, _query_compounds, _query_roots, _status_allowed,
-    _strict_terms, _tokens, pack_context, pack_widened,
+    _strict_terms, _tokens, override_links, pack_context, pack_widened,
 )
+from beyin_v3_projects import timed_read_options
+from beyin_v3_timed import OVERRIDE_KEY
 
 try:
     from beyin_v3 import _detail_terms, _link_topic, _link_weight, _specific_names
@@ -703,7 +705,7 @@ def _weight(shared, frequency, total, size):
 
 def search(index, terms, limit=5, floor=FLOOR, min_shared=MIN_SHARED, ignored=STOPWORDS,
            rank_adjustments=None, with_runner_up=False, compounds=None, dotted_names=(), due_ids=frozenset(),
-           link_terms=frozenset(), passage_filter=None):
+           link_terms=frozenset(), passage_filter=None, overrides=None):
     """Best admitted passage per source, ranked. Returns [(rank weight, passage), ...].
 
     ignored: stems a query root may not become (the caller's stopwords and project words).
@@ -712,6 +714,7 @@ def search(index, terms, limit=5, floor=FLOOR, min_shared=MIN_SHARED, ignored=ST
     dotted_names: normalized dotted host/file identifiers from the raw query, ranking-only.
     due_ids: overdue tasks break relevance ties before recency, never change the score.
     passage_filter: narrow the search without changing corpus frequencies or the floor.
+    overrides: retain matched alternatives and their targets for the final budget pass.
     """
     terms = _strict_terms(terms)
     if not terms:
@@ -780,7 +783,16 @@ def search(index, terms, limit=5, floor=FLOOR, min_shared=MIN_SHARED, ignored=ST
     ranked = [(rank + 10.0 * names.get(key, 0), passage) for key, (rank, passage) in best.items()]
     ranked.sort(key=lambda item: (item[0], item[1][0]["id"] in due_ids,
                                   item[1][0].get("updated_at", ""), item[1][0]["id"]), reverse=True)
-    ranked = ranked[:limit]
+    linked = {p[0]["id"] for _, p in ranked if p[0]["id"] in overrides} if overrides else set()
+    if linked:
+        targets = {overrides[ident] for ident in linked}
+        # A timed alternative can free a slot, and a target outside the usual
+        # cutoff can still be needed if its higher-ranked T won't fit.
+        cutoff = limit + len(linked)
+        ranked = [item for i, item in enumerate(ranked)
+                  if i < cutoff or item[1][0]["id"] in linked or item[1][0]["id"] in targets]
+    else:
+        ranked = ranked[:limit]
     if not with_runner_up:
         return ranked
     chosen = {passage[0]["id"]: passage for _rank, passage in ranked}
@@ -946,7 +958,7 @@ def _named_request(index, candidates, query, terms, ignored, floor, adjustments)
 
 
 def context_for(store, harness, query, project=None, audience="internal", statuses=None, limit=5,
-                budget_chars=8000, strict=True, today=None):
+                budget_chars=8000, strict=True, today=None, *, now=None, timed_project=MANUAL_READ):
     """Strict per-turn context from passages. Same result shape as MemoryStore.retrieve."""
     if harness not in HARNESSES:
         raise ValueError("unsupported harness")
@@ -960,8 +972,14 @@ def context_for(store, harness, query, project=None, audience="internal", status
         statuses = [statuses]
     config = settings(store.state_dir)
     records = store._records()
-    eligible, stale_count = store._eligible(audience, project, records=records)
-    candidates = pool(store, eligible, statuses, config["exclude"], superseded=store._superseded_ids(records), strict_keep=config.get("strict_keep", ()))
+    timed_project = store._timed_read(**timed_read_options(now, timed_project))
+    if timed_project.automatic:
+        project = None
+    eligible, stale_count = store._eligible(audience, project, records=records,
+                                            timed_project=timed_project)
+    superseded = store._superseded_ids(records)
+    candidates = pool(store, eligible, statuses, config["exclude"], superseded=superseded,
+                      strict_keep=config.get("strict_keep", ()))
     store._passage_index = None  # an earlier pass's index must not outlive a failed build
     # passages.json is derived data, written atomically and ignored when stale or unwritable. A read-only
     # store (the hook while a sync is pending or deferred) protects the database, not this cache: without
@@ -988,11 +1006,15 @@ def context_for(store, harness, query, project=None, audience="internal", status
             return pack_context([], limit, budget_chars, stale_count)
     from beyin_v3_evidence import reference, strict_extensions
     records, wider, evidence, extensions = [], {}, {}, {}
+    overrides = {}
+    if limit and any(OVERRIDE_KEY in r for r in candidates):
+        overrides = (timed_project.overrides(candidates, eligible, superseded) if timed_project.automatic
+                     else override_links(candidates, eligible, timed_project.project_scopes(), superseded))
     topic, link_terms = _link_topic(query, terms)
     ranked = search(index, terms, limit, config["floor"], min_shared=min_shared, ignored=ignored,
                     rank_adjustments=adjustments, with_runner_up=True,
                     compounds=compounds, dotted_names=_query_dotted_names(topic),
-                    due_ids=due_ids, link_terms=link_terms)
+                    due_ids=due_ids, link_terms=link_terms, overrides=overrides)
     if not ranked and limit and len(terms) > 1:
         ranked = _named_request(index, candidates, query, terms, ignored, config['floor'], adjustments)
     for _rank, first, second in ranked:
@@ -1012,8 +1034,11 @@ def context_for(store, harness, query, project=None, audience="internal", status
             extensions[record['id']] = choices
             # The last variant remains the original advisor card selection.
             evidence[record['id']]['variants'][0:0] = variants
-    packed = pack_widened(records, wider, limit, budget_chars, stale_count, extensions=extensions)
-    packed.evidence = {r['id']: evidence[r['id']] for r in packed['records']}
+    ranked_overrides = {r["id"]: overrides[r["id"]] for r in records if r["id"] in overrides}
+    packed = pack_widened(records, wider, limit, budget_chars, stale_count, extensions=extensions,
+                          overrides=ranked_overrides)
+    delivered_ids = {r['id'] for r in packed['records']} | packed.fallback_ids()
+    packed.evidence = {ident: evidence[ident] for ident in delivered_ids}
     return packed
 
 

@@ -7,6 +7,9 @@ in beyin_v3_web.py allows only these same-origin files. The palette follows the 
 "Citrus" design (#423): dark slate surfaces with a lemon accent.
 """
 import html
+import json
+
+from beyin_v3_selection_result import notice
 
 APP_CSS = r"""
 :root {
@@ -38,6 +41,7 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 2px s
 .yan nav a { color: var(--metin); text-decoration: none; padding: 7px 10px; border-radius: 4px; }
 .yan nav a:hover { background: var(--panel); color: var(--limon); }
 .yan nav a.secili { background: var(--panel-2); color: var(--limon); box-shadow: inset 2px 0 0 var(--limon); font-weight: 600; }
+.yan { overflow-y: auto; }
 .yan .alt { margin-top: auto; display: flex; flex-direction: column; gap: 8px; }
 main { padding: 20px 24px; min-width: 0; }
 h1 { font-size: 20px; margin: 0 0 4px; }
@@ -85,6 +89,19 @@ meter { width: 100%; height: 10px; }
 .kilit form { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
 .kapandi { position: fixed; inset: 0; background: rgba(10, 14, 20, .94); display: flex; align-items: center; justify-content: center;
   font-size: 18px; z-index: 20; }
+.secici-ekran { overflow-wrap: anywhere; }
+.secici-ekran button, .secici-ekran input, .secici-ekran textarea { min-height: 44px; max-width: 100%; }
+.yan a[href="#oneriler"], .yan a[href="#secici-ayarlar"] { min-height: 44px; display: flex; align-items: center; }
+.yan a:focus-visible { outline: 2px solid var(--limon); outline-offset: -2px; }
+.secici-ekran .form { grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); }
+.secici-ekran .arac-cubugu:last-child { margin-bottom: 0; }
+.secici-ekran [tabindex]:focus-visible { outline: 2px solid var(--limon); outline-offset: 1px; }
+.secici-ekran textarea { display: block; width: 100%; margin: 4px 0 10px; resize: vertical; }
+.secici-bilgi { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; }
+.secici-bilgi dt { color: var(--soluk); }
+.secici-bilgi dd { margin: 0; font-variant-numeric: tabular-nums; }
+.secici-onizleme:not(:empty) { margin-top: 12px; }
+@media (max-width: 360px) { .secici-bilgi { grid-template-columns: minmax(0, 1fr); } .secici-bilgi dd { margin-bottom: 6px; } }
 @media (max-width: 760px) { .kabuk { grid-template-columns: 1fr; } .yan { position: static; height: auto; } .ikili { grid-template-columns: 1fr; } }
 """
 
@@ -93,6 +110,8 @@ APP_JS = r"""
 (function () {
   const meta = function (name) { const node = document.querySelector('meta[name="' + name + '"]'); return node ? node.content : ''; };
   const CSRF = meta('beyin-csrf');
+  const ONERILER = '/api/oneriler';
+  const AYARLAR = '/api/secici/';
   const SALT_OKUNUR = meta('beyin-salt-okunur') === '1';
   const DURUM = { inbox: 'Gelen', active: 'Aktif', waiting: 'Bekliyor', blocked: 'Engellendi', done: 'Bitti', cancelled: 'İptal' };
   const TUR = { task: 'görev', note: 'not', receipt: 'receipt', inference: 'çıkarım', preference: 'tercih' };
@@ -145,8 +164,22 @@ APP_JS = r"""
     const response = await fetch(path, options);
     let data = null;
     try { data = await response.json(); } catch (error) { data = null; }
-    if (response.status === 401) { window.location.replace('/'); }
-    if (!response.ok) { throw new Error((data && data.mesaj) || ('HTTP ' + response.status)); }
+    const seciciOturumBitti = data?.reason === 'session_unverified' &&
+      (path.startsWith(ONERILER) || path.startsWith(AYARLAR));
+    if (response.status === 401 || seciciOturumBitti) {
+      endSelectionSession();
+      window.location.replace('/');
+    }
+    if (!response.ok) {
+      const error = new Error((data && data.mesaj) || ('HTTP ' + response.status));
+      error.status = response.status;
+      error.reason = data && data.reason;
+      if (data && typeof data.mesaj === 'string' && data.mesaj !== data.reason &&
+          Object.prototype.hasOwnProperty.call(SELECTIVE_FAULT_TEXT, data.reason)) {
+        error.selectionNotice = data.mesaj;
+      }
+      throw error;
+    }
     return data;
   }
 
@@ -484,18 +517,383 @@ APP_JS = r"""
     }
   }
 
+  // --- seçici kayıt -----------------------------------------------------
+  const HEDEF = { global_rule: 'Genel kural', project_decision: 'Proje kuralı', knowledge: 'Bilgi notu' };
+  const MOD = { legacy: 'Kurulmamış', on: 'Açık', off: 'Kapalı', config_error: 'Arızalı' };
+  const oneriSatirlari = new Set();
+  let seciciGorunum = '';
+  let seciciSurum = 0;
+  let oturumBitti = false;
+  let oneriSaati;
+  let ayarOnayi = null;
+  let ayarIslemde = false;
+
+  function seciciTemizle() {
+    seciciSurum += 1;
+    clearTimeout(oneriSaati);
+    oneriSatirlari.clear();
+    ayarOnayi = null;
+    ayarIslemde = false;
+    ['oneri-yenile', 'oneri-listesi', 'secici-icerik', 'secici-onizleme'].forEach(id => bosalt($(id)));
+    $('oneri-durum').textContent = '';
+    $('secici-durum').textContent = '';
+  }
+  function endSelectionSession() {
+    oturumBitti = true;
+    seciciTemizle();
+  }
+  function seciciDugme(text, click, ikincil = true) {
+    const dugme = el('button', { type: 'button', text, class: ikincil ? 'ikincil' : '' });
+    dugme.addEventListener('click', click);
+    return dugme;
+  }
+  function seciciBilgi(alanlar) {
+    const liste = el('dl', { class: 'secici-bilgi' });
+    alanlar.forEach(([baslik, deger]) => {
+      liste.append(el('dt', { text: baslik }), el('dd', {}, deger));
+    });
+    return liste;
+  }
+  function seciciHata(error) {
+    if (error.reason !== 'runtime_changed' && error.selectionNotice !== undefined) {
+      return error.selectionNotice;
+    }
+    switch (error.reason) {
+      case 'runtime_changed': return 'Beyin güncellendi. Web ekranını yeniden açın.';
+      case 'config_error':
+      case 'lock_timeout':
+      case 'storage_error':
+      case 'internal_error': return SELECTIVE_FAULT_TEXT[error.reason];
+      case 'source_blocked':
+      case 'source_unverified': return 'Önerinin kaynağı doğrulanamadı. Güncel listeyi inceleyin.';
+      case 'conflict': return 'Görünüm değişti. Güncel bilgileri inceleyin.';
+      case 'expired': return 'Gösterimin süresi doldu. Güncel bilgileri inceleyin.';
+      case 'invalid_request': return 'İşlem kabul edilmedi. Girdiğiniz bilgileri denetleyin.';
+      case 'sensitive':
+      case 'no_save': return 'Metin kaydedilemedi.';
+      case 'read_only': return 'Bu oturum salt okunur.';
+      default: return 'İşlem tamamlanamadı. Yeniden denemeden önce güncel bilgileri inceleyin.';
+    }
+  }
+  function gorunumDegisti(error) { return [404, 409, 410].includes(error.status); }
+
+  function oneriSaatiGuncelle() {
+    clearTimeout(oneriSaati);
+    if (seciciGorunum !== 'oneriler' || oturumBitti) { return; }
+    const simdi = Date.now();
+    let bekle = 60000;
+    let silindi = false;
+    for (const kayit of oneriSatirlari) {
+      const kalan = kayit.bitis - simdi;
+      if (kalan <= 0) {
+        const odakli = kayit.satir.contains(document.activeElement);
+        kayit.satir.remove();
+        oneriSatirlari.delete(kayit);
+        if (odakli) { $('oneri-baslik').focus(); }
+        silindi = true;
+      } else {
+        const dakika = Math.ceil(kalan / 60000);
+        const gun = Math.floor(dakika / 1440), saat = Math.floor(dakika % 1440 / 60);
+        kayit.kalan.textContent = kalan < 60000 ? '1 dakikadan az' :
+          [gun && gun + ' gün', saat && saat + ' saat', dakika % 60 + ' dk'].filter(Boolean).join(' ');
+        bekle = Math.min(bekle, kalan);
+      }
+    }
+    if (silindi) {
+      $('oneri-durum').textContent = oneriSatirlari.size ? 'Süresi dolan öneriler kaldırıldı.' : 'Bekleyen öneri yok.';
+    }
+    if (oneriSatirlari.size) { oneriSaati = setTimeout(oneriSaatiGuncelle, bekle); }
+  }
+
+  function oneriSatiri(row) {
+    const bitis = Date.parse(row.expires_at);
+    if (!(bitis > Date.now())) { return null; }
+    const kalan = el('span');
+    const kapsam = row.scope === 'global' ? 'Genel' : row.project || 'Proje (hedef doğrulanamadı)';
+    const ozet = el('p', { class: 'ozet', tabIndex: -1, text: row.text });
+    const satir = el('li', {}, ozet,
+      seciciBilgi([
+        ['Hedef türü', HEDEF[row.destination] || 'Bilinmiyor'], ['Kapsam', kapsam],
+        ['Kaynak ajanlar', row.sources.join(', ')], ['Tekrar sayısı', row.count],
+        ['İlk kabul', zaman(row.first_at)], ['Son kabul', zaman(row.last_at)],
+        ['Düzenleme', zaman(row.edited_at) || 'Yok'], ['Kalan süre', kalan],
+      ]));
+    const kayit = { bitis, kalan, satir, ozet };
+    const tokens = SALT_OKUNUR ? {} : row.tokens || {};
+    const eylemler = el('div', { class: 'arac-cubugu' });
+    const duzenleyici = el('div', { hidden: true });
+    let duzenleniyor = false;
+    let islemde = false;
+    const surum = seciciSurum;
+    const metin = el('textarea', { rows: 3, autocomplete: 'off', value: row.text });
+    const kaydet = seciciDugme('Düzenlemeyi kaydet', () => islem('duzenle', { text: metin.value }), false);
+    const vazgec = seciciDugme('Vazgeç', () => duzenle(false));
+    const duzenleDugmesi = seciciDugme('Düzenle', () => duzenle(true));
+    const reddet = seciciDugme('Reddet', () => islem('reddet'));
+    const onayla = seciciDugme('Onayla', () => islem('onayla'));
+    function dugmeleriGuncelle() {
+      duzenleDugmesi.disabled = islemde || duzenleniyor;
+      reddet.disabled = islemde;
+      onayla.disabled = islemde || duzenleniyor;
+      metin.disabled = islemde;
+      const metinUygun = metin.value.trim() && [...metin.value].length <= 500 &&
+        !/[\r\n\v\f\u001c-\u001e\u0085\u2028\u2029]/.test(metin.value);
+      kaydet.disabled = islemde || !metinUygun || metin.value === row.text;
+      vazgec.disabled = islemde;
+    }
+    function duzenle(acik) {
+      if (islemde) { return; }
+      duzenleniyor = acik;
+      duzenleyici.hidden = !acik;
+      metin.value = row.text;
+      dugmeleriGuncelle();
+      (acik ? metin : duzenleDugmesi).focus();
+    }
+    async function islem(action, ek) {
+      if (surum !== seciciSurum || islemde || !tokens[action] || oturumBitti ||
+          (action === 'onayla' && duzenleniyor) || (action === 'duzenle' && (!duzenleniyor || kaydet.disabled))) { return; }
+      if (Date.now() >= bitis) { oneriSaatiGuncelle(); return; }
+      islemde = true;
+      dugmeleriGuncelle();
+      $('oneri-durum').textContent = 'İşlem sürüyor…';
+      try {
+        const sonuc = await api(ONERILER + '/' + action, { id: row.id, revision: row.revision, token: tokens[action], ...ek });
+        if (surum !== seciciSurum) { return; }
+        let odak = $('oneri-baslik');
+        const yeni = action === 'duzenle' ? oneriSatiri(sonuc.suggestion) : null;
+        if (yeni && oneriSatirlari.has(kayit)) {
+          satir.replaceWith(yeni.satir);
+          oneriSatirlari.add(yeni);
+          odak = yeni.ozet;
+        } else if (oneriSatirlari.has(kayit)) { satir.remove(); }
+        oneriSatirlari.delete(kayit);
+        oneriSaatiGuncelle();
+        $('oneri-durum').textContent = action === 'duzenle' ?
+          (yeni ? 'Düzenleme kaydedildi. Güncel öneriyi inceleyin.' : 'Önerinin süresi doldu.') :
+          sonuc.status === 'partial' ? (sonuc.notify === true ? SELECTIVE_PARTIAL_TEXT : '') :
+          action === 'reddet' ? 'Öneri reddedildi.' : 'Öneri onaylandı.';
+        odak.focus();
+      } catch (error) {
+        if (surum === seciciSurum) {
+          // An action grant may already have been consumed, even on a failed write.
+          await loadSuggestions(seciciHata(error), error.selectionNotice === undefined ? null : error.reason);
+          if (seciciGorunum === 'oneriler' && !oturumBitti) { $('oneri-baslik').focus(); }
+        }
+      }
+    }
+    if (tokens.duzenle) {
+      metin.addEventListener('input', dugmeleriGuncelle);
+      duzenleyici.append(el('label', {}, 'Öneri metni (tek satır, en çok 500 karakter)', metin),
+        el('div', { class: 'arac-cubugu' }, kaydet, vazgec));
+      satir.append(duzenleyici);
+      eylemler.append(duzenleDugmesi);
+    }
+    if (tokens.reddet) { eylemler.append(reddet); }
+    if (tokens.onayla) { eylemler.append(onayla); }
+    if (eylemler.firstChild) { satir.append(eylemler); }
+    return kayit;
+  }
+
+  async function loadSuggestions(mesaj = '', oncekiNeden = null) {
+    if (oturumBitti || seciciGorunum !== 'oneriler') { return; }
+    seciciTemizle();
+    const surum = seciciSurum;
+    $('oneri-yenile').append(seciciDugme('Yenile', () => {
+      loadSuggestions();
+      $('oneri-yenile').firstChild.focus();
+    }));
+    const durum = $('oneri-durum');
+    durum.textContent = mesaj || 'Öneriler yükleniyor…';
+    try {
+      const veri = await api(ONERILER);
+      if (surum !== seciciSurum) { return; }
+      for (const row of veri.suggestions) {
+        const kayit = oneriSatiri(row);
+        if (kayit) {
+          $('oneri-listesi').append(kayit.satir);
+          oneriSatirlari.add(kayit);
+        }
+      }
+      durum.textContent = mesaj || (oneriSatirlari.size ? '' : 'Bekleyen öneri yok.');
+      oneriSaatiGuncelle();
+    } catch (error) {
+      if (surum === seciciSurum) {
+        durum.textContent = oncekiNeden !== null && error.reason === oncekiNeden ? mesaj : seciciHata(error);
+      }
+    }
+  }
+
+  function bagBilgisi(bag) {
+    return seciciBilgi([['Dış çalışma klasörü', bag.root], ['Kasa proje klasörü', bag.folder]]);
+  }
+  function ayarlariCiz(veri) {
+    const alan = bosalt($('secici-icerik'));
+    alan.hidden = false;
+    alan.inert = false;
+    const okunabilirlik = okunuyor => veri.mode === 'legacy' ? 'Kurulmadı' : okunuyor ? 'Okunabiliyor' : 'Okunamıyor';
+    alan.append(seciciBilgi([
+      ['Durum', MOD[veri.mode] || 'Bilinmiyor'],
+      ['Ayar', okunabilirlik(veri.config_readable)],
+      ['İşaret', okunabilirlik(veri.marker_readable)],
+      ['Ayar nesli', veri.generation ?? 'Yok'], ['Bağ nesli', veri.bindings_generation ?? 'Yok'],
+    ]));
+    const onizle = (eylem, girdi) => prepareSettings(eylem, { view: veri.view, ...girdi });
+    const baglanabilir = (veri.mode === 'on' || veri.mode === 'off') && veri.bindings_generation != null;
+    if (!SALT_OKUNUR) {
+      const eylemler = el('div', { class: 'arac-cubugu' });
+      if (veri.mode === 'config_error') {
+        alan.append(el('p', { text: 'Hafıza ayarlarında sorun var. Seçici yazım durdu.' }));
+        for (const mode of ['on', 'off']) {
+          eylemler.append(seciciDugme(MOD[mode] + ' olarak kurtarmayı önizle', () => onizle('kurtar', { mode })));
+        }
+      } else if (veri.mode === 'legacy' || baglanabilir) {
+        const mode = veri.mode === 'on' ? 'off' : 'on';
+        eylemler.append(seciciDugme(mode === 'on' ? 'Açmayı önizle' : 'Kapatmayı önizle', () => onizle('mod', { mode })));
+      }
+      if (eylemler.firstChild) { alan.append(eylemler); }
+    }
+    alan.append(el('h2', { text: 'Dış proje bağları' }));
+    if (veri.bindings.length) {
+      const liste = el('ul', { class: 'liste' });
+      for (const bag of veri.bindings) {
+        const ayir = baglanabilir && !SALT_OKUNUR && seciciDugme('Ayırmayı önizle', () => {
+          onizle('ayir', { id: bag.id, generation: bag.generation });
+        });
+        liste.append(el('li', {}, bagBilgisi(bag), ayir));
+      }
+      alan.append(liste);
+    } else { alan.append(el('p', { class: 'bos', text: 'Gösterilecek proje bağı yok.' })); }
+    if (baglanabilir && !SALT_OKUNUR) {
+      const root = el('input', { type: 'text', required: true, autocomplete: 'off' });
+      const folder = el('input', { type: 'text', required: true, autocomplete: 'off' });
+      const form = el('form', { class: 'form', autocomplete: 'off' },
+        el('label', {}, 'Dış çalışma klasörü', root), el('label', {}, 'Kasa proje klasörü', folder),
+        el('div', {}, el('button', { type: 'submit', class: 'ikincil', text: 'Bağlamayı önizle' })));
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        onizle('bagla', { root: root.value.trim(), folder: folder.value.trim() });
+      });
+      alan.append(form);
+    }
+  }
+
+  async function showSettings(mesaj = '', basligaOdaklan = false) {
+    if (oturumBitti || seciciGorunum !== 'secici-ayarlar') { return; }
+    seciciTemizle();
+    const surum = seciciSurum;
+    const durum = $('secici-durum');
+    durum.textContent = mesaj || 'Ayarlar yükleniyor…';
+    try {
+      const veri = await api(AYARLAR + 'durum');
+      if (surum !== seciciSurum) { return; }
+      ayarlariCiz(veri);
+      durum.textContent = mesaj || (SALT_OKUNUR ? 'Salt okunur oturum.' : '');
+      if (basligaOdaklan) { $('secici-baslik').focus(); }
+    } catch (error) {
+      if (surum === seciciSurum) { durum.textContent = seciciHata(error); }
+    }
+  }
+
+  async function prepareSettings(eylem, girdi) {
+    if (SALT_OKUNUR || oturumBitti || ayarIslemde || ayarOnayi || seciciGorunum !== 'secici-ayarlar') { return; }
+    const surum = seciciSurum;
+    const alan = $('secici-icerik');
+    const durum = $('secici-durum');
+    ayarIslemde = true;
+    alan.inert = true;
+    durum.textContent = 'Önizleme hazırlanıyor…';
+    try {
+      const veri = await api(AYARLAR + eylem, girdi);
+      if (surum !== seciciSurum) { return; }
+      ayarlariCiz(veri.view);
+      alan.hidden = true;
+      const onizleme = bosalt($('secici-onizleme'));
+      const basliklar = { mod: 'Kayıt modu önizlemesi', kurtar: 'Kurtarma önizlemesi',
+        bagla: 'Bağlama önizlemesi', ayir: 'Ayırma önizlemesi' };
+      const baslik = el('h2', { tabIndex: -1, text: basliklar[eylem] });
+      const kart = el('div', { class: 'kart' }, baslik);
+      const sonuc = veri.result;
+      if (sonuc.mode) {
+        kart.append(seciciBilgi([['Yeni durum', MOD[sonuc.mode]]]));
+        if (sonuc.mode === 'off') { kart.append(el('p', { text: 'Kapatma sonrası eski kuyruk çalışabilir.' })); }
+      } else { kart.append(bagBilgisi(sonuc)); }
+      if (eylem === 'kurtar') {
+        kart.append(el('h3', { text: 'Korunacak proje bağları' }));
+        if (!sonuc.bindings.length) { kart.append(el('p', { text: 'Korunacak bağ yok.' })); }
+        sonuc.bindings.forEach(bag => kart.append(bagBilgisi(bag)));
+      }
+      ayarOnayi = { token: veri.token, eylem };
+      const onay = seciciDugme('Değişikliği onayla', () => confirmSettings(veri.token), false);
+      const vazgec = seciciDugme('Vazgeç', () => {
+        if (!ayarIslemde && surum === seciciSurum) {
+          ayarOnayi = null;
+          bosalt(onizleme);
+          alan.hidden = false;
+          $('secici-baslik').focus();
+        }
+      });
+      kart.append(el('div', { class: 'arac-cubugu' }, onay, vazgec));
+      onizleme.append(kart);
+      durum.textContent = '';
+      baslik.focus();
+    } catch (error) {
+      if (surum !== seciciSurum) { return; }
+      if (gorunumDegisti(error)) { await showSettings(seciciHata(error)); }
+      else { durum.textContent = seciciHata(error); }
+    } finally {
+      if (surum === seciciSurum) {
+        ayarIslemde = false;
+        alan.inert = false;
+      }
+    }
+  }
+
+  async function confirmSettings(token) {
+    if (SALT_OKUNUR || oturumBitti || ayarIslemde || !ayarOnayi || ayarOnayi.token !== token) { return; }
+    const { eylem } = ayarOnayi;
+    const surum = seciciSurum;
+    ayarOnayi = null;
+    ayarIslemde = true;
+    const durum = $('secici-durum');
+    bosalt($('secici-onizleme'));
+    durum.textContent = 'Ayar uygulanıyor…';
+    try {
+      const guncel = await api(AYARLAR + eylem, { token });
+      if (surum !== seciciSurum) { return; }
+      ayarlariCiz(guncel);
+      durum.textContent = 'Ayar güncellendi.';
+      $('secici-baslik').focus();
+    } catch (error) {
+      if (surum === seciciSurum) { await showSettings(seciciHata(error), true); }
+    } finally {
+      if (surum === seciciSurum) { ayarIslemde = false; }
+    }
+  }
+
   // --- gezinme ------------------------------------------------------------
-  const YUKLE = { kokpit: kokpit, gorevler: gorevler, 'gozden-gecir': gozgecir, arama: null, makbuzlar: makbuzlar, hafiza: hafiza, envanter: envanter, kullanim: kullanim };
-  function goster() {
+  const YUKLE = { kokpit: kokpit, gorevler: gorevler, 'gozden-gecir': gozgecir, arama: null, makbuzlar: makbuzlar, hafiza: hafiza, envanter: envanter, kullanim: kullanim,
+    oneriler: loadSuggestions, 'secici-ayarlar': showSettings };
+  function goster(basligaOdaklan = false) {
     let ad = window.location.hash.replace('#', '');
-    if (!(ad in YUKLE)) { ad = 'kokpit'; }
+    if (!Object.hasOwn(YUKLE, ad)) { ad = 'kokpit'; }
+    const secici = ad === 'oneriler' || ad === 'secici-ayarlar';
+    if (seciciGorunum && seciciGorunum !== ad) { seciciTemizle(); }
+    seciciGorunum = secici ? ad : '';
     if (ad !== 'gozden-gecir') {
       sonGozdenYukleme += 1;
       sonGozdenOnizleme += 1;
     }
     document.querySelectorAll('.gorunum').forEach(function (g) { g.hidden = g.id !== 'gorunum-' + ad; });
-    document.querySelectorAll('.yan nav a').forEach(function (a) { a.classList.toggle('secili', a.dataset.gorunum === ad); });
+    document.querySelectorAll('.yan nav a').forEach(function (a) {
+      const secili = a.dataset.gorunum === ad;
+      a.classList.toggle('secili', secili);
+      if (secili) { a.setAttribute('aria-current', 'page'); }
+      else { a.removeAttribute('aria-current'); }
+    });
     if (YUKLE[ad]) { YUKLE[ad]().catch(function (error) { bildir(error.message, true); }); }
+    if (basligaOdaklan && secici && !oturumBitti) {
+      $(ad === 'oneriler' ? 'oneri-baslik' : 'secici-baslik').focus();
+    }
   }
   async function esitle() {
     const dugme = $('esitle'); dugme.disabled = true;
@@ -510,6 +908,7 @@ APP_JS = r"""
   async function kapat() {
     if (!window.confirm('Web sunucusu kapatılsın mı?')) { return; }
     try { await api('/api/kapat', {}); } catch (error) { bildir(error.message, true); return; }
+    endSelectionSession();
     document.body.append(el('div', { class: 'kapandi', text: 'Sunucu kapandı. Yeniden açmak için: beyin.py web ac' }));
   }
   let sonEtkinlik = 0;
@@ -533,15 +932,33 @@ APP_JS = r"""
     $('arama-formu').addEventListener('submit', ara);
     $('proje-filtre').addEventListener('change', panoyuCiz);
     ['keydown', 'pointerdown', 'wheel'].forEach(function (name) { window.addEventListener(name, etkinlik, { passive: true }); });
-    window.addEventListener('hashchange', goster);
+    window.addEventListener('hashchange', () => goster(true));
+    window.addEventListener('focus', oneriSaatiGuncelle);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) { oneriSaatiGuncelle(); }
+    });
+    window.addEventListener('pagehide', () => {
+      if (seciciGorunum) { seciciTemizle(); }
+    });
+    window.addEventListener('pageshow', event => {
+      if (event.persisted && seciciGorunum) { goster(); }
+    });
     api('/api/durum').then(function (d) {
       $('kasa-adi').textContent = d.kasa + (d.surum ? ' · v' + d.surum : '');
       $('bosta-notu').textContent = d.bosta_kapanma_dk + ' dakika kullanılmazsa kapanır.';
     }).catch(function () {});
-    goster();
+    goster(true);
   });
 })();
 """
+
+APP_JS = (
+    'const SELECTIVE_PARTIAL_TEXT = ' + json.dumps(notice({'status': 'partial', 'notify': True})) + ';\n'
+    'const SELECTIVE_FAULT_TEXT = ' + json.dumps({
+        reason: notice({'status': 'error', 'reason': reason, 'notify': True})
+        for reason in ('config_error', 'storage_error', 'lock_timeout', 'internal_error')
+    }) + ';\n' + APP_JS
+)
 
 _INDEX = """<!DOCTYPE html>
 <html lang="tr">
@@ -568,6 +985,8 @@ _INDEX = """<!DOCTYPE html>
       <a href="#kullanim" data-gorunum="kullanim">Kullanım</a>
       <a href="#envanter" data-gorunum="envanter">Envanter</a>
       <a href="#hafiza" data-gorunum="hafiza">Hafıza</a>
+      <a href="#oneriler" data-gorunum="oneriler">Hafıza Önerileri</a>
+      <a href="#secici-ayarlar" data-gorunum="secici-ayarlar">Seçici kayıt ayarları</a>
     </nav>
     <div class="alt">
       <span id="mod-rozeti" class="rozet"></span>
@@ -652,6 +1071,19 @@ _INDEX = """<!DOCTYPE html>
       <p id="hafiza-notu" class="aciklama"></p>
       <ul id="hafiza-listesi" class="liste"></ul>
       <p><button id="sikistir" type="button">Sıkıştır</button></p>
+    </section>
+    <section id="gorunum-oneriler" class="gorunum secici-ekran" aria-labelledby="oneri-baslik" hidden>
+      <h1 id="oneri-baslik" tabindex="-1">Hafıza Önerileri</h1>
+      <div id="oneri-yenile"></div>
+      <p id="oneri-durum" role="status"></p>
+      <ul id="oneri-listesi" class="liste"></ul>
+    </section>
+    <section id="gorunum-secici-ayarlar" class="gorunum secici-ekran" aria-labelledby="secici-baslik" hidden>
+      <h1 id="secici-baslik" tabindex="-1">Seçici kayıt ayarları</h1>
+      <p class="aciklama">Seçici kayıt kapatıldığında veya önceki sürüm açıldığında eski kuyruk çalışabilir.</p>
+      <p id="secici-durum" role="status"></p>
+      <div id="secici-icerik"></div>
+      <div id="secici-onizleme" class="secici-onizleme"></div>
     </section>
   </main>
 </div>

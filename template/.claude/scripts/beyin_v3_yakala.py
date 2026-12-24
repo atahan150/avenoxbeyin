@@ -1233,7 +1233,59 @@ def _capture_ids(meta):
     return [item for item in value if isinstance(item, str) and re.fullmatch(r'[a-f0-9]{32}', item)] if isinstance(value, list) else []
 
 
+def _capture_write_reason(vault, state):
+    try:
+        from beyin_v3_selection import legacy_write_reason
+    except ModuleNotFoundError as exc:
+        if exc.name != "beyin_v3_selection":
+            raise
+        # The desktop listener can run a single copied script (#501).
+        try:
+            root = Path(vault).expanduser().resolve()
+            pinned = Path(state).expanduser() if state is not None else resolve_state(root)
+            traces = (root / '.beyin-note-write/selective.json', pinned / 'selective',
+                      resolve_state(root) / 'selective')
+            if (root / '.beyin-note-write').is_symlink():
+                return 'config_error'
+            for trace in traces:
+                try:
+                    trace.lstat()
+                except FileNotFoundError:
+                    continue
+                break
+            else:
+                return None
+            # Only the associated installed runtime can certify an off setting.
+            import importlib.util
+            folder = root / '.claude/scripts'
+            guard_path = folder / 'beyin_v3_import_guard.py'
+            if folder.resolve() != folder or guard_path.is_symlink() or not guard_path.is_file():
+                return 'config_error'
+            spec = importlib.util.spec_from_file_location('beyin_v3_import_guard', guard_path)
+            guard = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(guard)
+            if not guard.protect(str(folder)):
+                return 'config_error'
+            sys.path.insert(0, str(folder))
+            try:
+                from beyin_v3_selection import legacy_write_reason
+                if Path(sys.modules['beyin_v3_selection'].__file__).parent != folder:
+                    return 'config_error'
+                return legacy_write_reason(root, pinned)
+            finally:
+                sys.path.remove(str(folder))
+        except (ImportError, OSError, TypeError, RuntimeError, ValueError):
+            return 'config_error'
+    return legacy_write_reason(vault, state)
+
+
+def _require_legacy_capture(vault, state):
+    if reason := _capture_write_reason(vault, state):
+        raise ValueError(reason)
+
+
 def capture(vault, url=None, text=None, files=(), why='', app=None, title=None, tool='masaustu', state=None, capture_id=None, extra_urls=()):
+    _require_legacy_capture(vault, state)
     if capture_id is not None and (not isinstance(capture_id, str) or not re.fullmatch(r'[a-f0-9]{32}', capture_id)):
         raise ValueError('Gecersiz yakalama kimligi.')
     with _WindowsCommitLock(vault):
@@ -1259,6 +1311,7 @@ def _write_capture_card(path, meta, body, vault, copied):
 
 
 def _capture(vault, url=None, text=None, files=(), why='', app=None, title=None, tool='masaustu', state=None, capture_id=None, extra_urls=()):
+    _require_legacy_capture(vault, state)
     """Write one card; a repeated URL gains notes and explicitly selected attachments. No network."""
     vault = Path(vault)
     if os.name == 'nt' and not vault.is_dir():
@@ -2833,6 +2886,7 @@ def _extracted_unicode(text):
 
 
 def process(vault, card_ids=None, allow_audio=True, retry=False, state=None):
+    _require_legacy_capture(vault, state)
     vault = Path(vault)
     found = tools()
     targets = [find_card(vault, cid, state) for cid in card_ids] if card_ids else \
@@ -2970,6 +3024,7 @@ def process(vault, card_ids=None, allow_audio=True, retry=False, state=None):
 
 
 def finish(vault, card_id, sources=(), summary=None, state=None):
+    _require_legacy_capture(vault, state)
     vault = Path(vault).resolve()
     with _WindowsCommitLock(vault):
         card = find_card(vault, card_id, state)
@@ -10707,6 +10762,7 @@ def _agent_update_card(vault, job, status, reason='', **fields):
 
 def enqueue_agent(vault, state, card_id, request, delivery_id=None, *, music=None):
     """Durable outbox, then detached wake-up. No URL/DNS/model work on the Tk thread."""
+    _require_legacy_capture(vault, state)
     import uuid
     vault, state = Path(vault).resolve(), Path(state).resolve()
     config = agent_settings(vault, state)
@@ -10720,6 +10776,7 @@ def enqueue_agent(vault, state, card_id, request, delivery_id=None, *, music=Non
     if music and music['extract'] and not _agent_open_network(config):
         raise ValueError('Ses isleme icin ajan ag ayari acik olmali; bu ayar servis yukleme izni vermez.')
     with _AgentFileLock(_agent_root(state) / 'queue.lock'):
+        _require_legacy_capture(vault, state)
         config = agent_settings(vault, state)  # the off switch may have changed while waiting
         if config['client'] == 'kapali':
             raise ValueError('Ajan kapali; kart yalniz kaydedildi.')
@@ -10815,6 +10872,7 @@ def _agent_env(state, job_id=None):
 
 
 def _agent_spawn_worker(vault, state):
+    _require_legacy_capture(vault, state)
     root = _agent_private_dir(_agent_root(state))
     command = [_windows_python(), str(Path(__file__).resolve()), '_ajan-worker', '--vault', str(vault), '--state', str(state)]
     flags = (getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000) | 0x01000000) if os.name == 'nt' else 0
@@ -11340,6 +11398,7 @@ def _agent_receipt(vault, state, job, summary, refs):
 
 
 def _agent_publish_downloads(vault, state, job, manifest):
+    _require_legacy_capture(vault, state)
     import hashlib
     folder = _agent_job_dir(vault, state, job['id'])
     published = job.setdefault('published', [])
@@ -11396,6 +11455,7 @@ def _agent_publish_downloads(vault, state, job, manifest):
 
 
 def _agent_finalize(vault, state, job):
+    _require_legacy_capture(vault, state)
     vault = Path(vault).resolve()  # note paths below are compared with the resolved bridge paths
     folder = _agent_job_dir(vault, state, job['id'])
     path = _agent_no_links(folder / 'result.json')
@@ -11542,6 +11602,7 @@ def _atomic_bytes(path, data):
 
 
 def _agent_end(vault, state, job, status, reason):
+    _require_legacy_capture(vault, state)
     if status == 'cancelled':
         return _agent_end_cancelled(vault, state, job, reason)
     mapped = AGENT_CARD_RESULT[status]
@@ -11574,6 +11635,7 @@ def _agent_kill(owned):
 
 
 def _agent_run_job(vault, state, job):
+    _require_legacy_capture(vault, state)
     import time
     folder = _agent_job_dir(vault, state, job['id'])
     config = job['config']
@@ -11757,10 +11819,14 @@ def _agent_run_window(vault, state, job, command):
 
 def _agent_worker(vault, state):
     """Every submission starts a waiter. Holding the OS lock through the final scan avoids a lost wake-up."""
+    if _capture_write_reason(vault, state):
+        return
     try:
         with _AgentFileLock(_agent_root(state) / 'worker.lock'):
             while True:
                 with _AgentFileLock(_agent_root(state) / 'queue.lock'):
+                    if _capture_write_reason(vault, state):
+                        return
                     jobs = _agent_jobs(vault, state)
                     for job in jobs:
                         if job.get('card_reconcile') and job['state'] not in AGENT_ACTIVE:
@@ -13355,6 +13421,7 @@ def _agent_download(vault, state, job, url, filename):
 
 
 def _agent_write_note(vault, state, job, title, content):
+    _require_legacy_capture(vault, state)
     if not isinstance(title, str) or not title.strip() or len(title) > 160 or any(ord(char) < 32 for char in title):
         raise ValueError('Note title must be one line, between 1 and 160 characters.')
     if (not isinstance(content, str) or not content.strip() or '\0' in content or
@@ -14575,6 +14642,7 @@ def _agent_tool_call(vault, state, job_id, name, arguments):
 
 
 def _agent_dispatch_tool(vault, state, job_id, name, arguments):
+    _require_legacy_capture(vault, state)
     job = _agent_load_job(vault, state, job_id)
     _agent_require_live_job(job)
     specifications = {item['name']: item['inputSchema'] for item in _agent_tool_definitions(job.get('config'))}
@@ -15058,6 +15126,7 @@ def _agent_batch_commit(vault, state, batch, chosen, config, created_ns):
 def enqueue_agent_batch(vault, state, ids=(), request=None, use_why=False, kinds=(), domains=(),
                         limit=10, send=False, expected_plan=None):
     """Only an explicit send commits. A preview neither creates state nor starts any process."""
+    _require_legacy_capture(vault, state)
     import uuid
     vault, state = Path(vault).resolve(), Path(state).resolve()
     if type(send) is not bool:
@@ -15074,6 +15143,7 @@ def enqueue_agent_batch(vault, state, ids=(), request=None, use_why=False, kinds
     if not send:
         return _agent_batch_plan(vault, state, **options)[0]
     with _AgentFileLock(_agent_root(state) / 'queue.lock'), _WindowsCommitLock(vault):
+        _require_legacy_capture(vault, state)
         plan, chosen, jobs, config = _agent_batch_plan(vault, state, **options)
         if expected_plan and not secrets.compare_digest(expected_plan, plan['plan']):
             raise ValueError('Onizleme plani degisti; kartlari ve ayarlari yeniden incele.')

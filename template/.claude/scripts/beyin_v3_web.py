@@ -42,6 +42,8 @@ if __name__ == '__main__' and sys.path and not getattr(sys.flags, 'safe_path', F
     del _guarded, _folder, _first
 import argparse
 from collections import Counter
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import dataclass
 import errno
 import hashlib
 import hmac
@@ -57,6 +59,7 @@ import re
 import secrets
 import socket
 import socketserver
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -66,6 +69,10 @@ import urllib.parse
 import webbrowser
 
 import beyin_v3_releases as releases
+from beyin_v3_selection_web import (
+    ActionError, SETTINGS_ACTIONS, SETTINGS_PATH, SUGGESTIONS_PATH, SUGGESTION_ACTIONS,
+    perform_settings_action, perform_suggestion_action, settings_status, suggestion_list,
+)
 import beyin_v3_web_ui as ui
 
 HOST = '127.0.0.1'
@@ -108,11 +115,55 @@ STATIC = {
 }
 
 
+HTTP_REASONS = {
+    'invalid_request': 400, 'session_required': 401, 'session_unverified': 403,
+    'origin_forbidden': 403, 'host_forbidden': 403, 'csrf_invalid': 403, 'read_only': 403,
+    'not_found': 404, 'conflict': 409, 'runtime_changed': 409,
+    'source_blocked': 409, 'source_unverified': 409, 'ambiguous_scope': 409, 'expired': 410,
+    'no_save': 400, 'sensitive': 400,
+    'length_required': 411, 'body_too_large': 413, 'unsupported_media_type': 415,
+    'internal_error': 500, 'config_error': 503, 'storage_error': 503, 'lock_timeout': 503,
+}
+HTTP_DEFAULT_REASONS = {
+    400: 'invalid_request', 401: 'session_required', 403: 'session_unverified', 404: 'not_found',
+    409: 'conflict', 410: 'expired', 411: 'length_required', 413: 'body_too_large',
+    415: 'unsupported_media_type', 500: 'internal_error', 503: 'storage_error',
+}
+CLI_ERROR_REASONS = {
+    'ValueError': 'invalid_request', 'KeyError': 'invalid_request', 'SystemExit': 'invalid_request',
+    'RevisionConflict': 'conflict', 'ReceiptConflict': 'conflict', 'NoteConflict': 'conflict',
+    'OutsideSecretRefused': 'invalid_request', 'OSError': 'storage_error',
+    'PermissionError': 'storage_error', 'FileNotFoundError': 'storage_error',
+    'OperationalError': 'storage_error', 'DatabaseError': 'storage_error',
+    'TimeoutError': 'lock_timeout',
+}
+RUNTIME_MESSAGE = ('Beyin güncellendi ya da geri alındı; web görünümü kapanıyor. '
+                   'İşlem yarım kaldıysa beyin.py recover çalıştırın. Yeniden açmak için: beyin.py web ac')
+
+
+def _selection_path(path):
+    return any(path == root or path.startswith(root + '/') for root in ('/api/oneriler', '/api/secici'))
+
+
+def _unique_object(pairs):
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise ValueError
+        data[key] = value
+    return data
+
+
+def _invalid_constant(_):
+    raise ValueError
+
+
 class WebError(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, *, reason=None):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.reason = reason
 
 
 def load_cli():
@@ -204,6 +255,19 @@ class Core:
         self.statuses = tuple(beyin_v3_sync.TASK_STATUSES)
         self.started_version = self.version()
 
+    def prepare_suggestions(self):
+        from beyin_v3_selection import cli_context
+        from beyin_v3_suggestions import maintain_pool
+
+        if not self.runtime_changed():
+            maintain_pool(cli_context(self.vault, self.state))
+
+    def suggestion_rows(self, *, readonly=True):
+        from beyin_v3_selection import cli_context
+        from beyin_v3_suggestions import rows
+
+        return rows(cli_context(self.vault, self.state), readonly=readonly or self.runtime_changed())
+
     def version(self):
         try:
             return (self.vault / '.beyin-version').read_text(encoding='utf-8').strip()[:40] or None
@@ -234,13 +298,44 @@ class Core:
             os.environ.update(sessions)
         if code:
             error = result if isinstance(result, dict) else {}
-            name, message = str(error.get('error') or ''), str(error.get('message') or 'işlem tamamlanamadı')
-            status = 409 if 'Conflict' in name else 400 if name in ('ValueError', 'KeyError', 'SystemExit') else 500
-            raise WebError(status, message[:400])
+            name = error.get('error')
+            reason = (CLI_ERROR_REASONS.get(name) if isinstance(name, str) else None)
+            if reason is None and error.get('status') in ('error', 'skipped'):
+                candidate = error.get('reason')
+                if isinstance(candidate, str) and candidate in HTTP_REASONS:
+                    reason = candidate
+            reason = reason or 'internal_error'
+            raise WebError(HTTP_REASONS[reason], reason, reason=reason)
         return result
 
+    def _selective(self):
+        from beyin_v3_selection import cli_context, inspect_state
+
+        return inspect_state(cli_context(self.vault, self.state))['mode'] not in ('legacy', 'off')
+
+    def _require_legacy_write(self):
+        if self._selective():
+            raise ActionError('session_unverified')
+
+    @contextmanager
+    def _writer_lock(self):
+        from beyin_v3_notes import NoteConflict, vault_locked
+
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(vault_locked(self.vault))
+            except NoteConflict:
+                raise ActionError('lock_timeout') from None
+            yield
+
     def run_json(self, command, payload):
-        """A JSON-input CLI command; the request file stays in the private state folder."""
+        """Keep the mode stable from the first request copy through the source write."""
+        self._require_legacy_write()
+        with self._writer_lock():
+            self._require_legacy_write()
+            return self._run_json_file(command, payload)
+
+    def _run_json_file(self, command, payload):
         directory = self.state / 'web'
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         handle, name = tempfile.mkstemp(prefix='istek-', suffix='.json', dir=directory)
@@ -272,7 +367,7 @@ class Core:
         record = self._row(store, ident) if isinstance(ident, str) else None
         if not record or record.get('kind') != 'task':
             return None
-        eligible, _ = store._eligible('internal', records=[record])
+        eligible, _ = store._eligible('internal', records=[record], timed_gate=False)
         return eligible[0] if eligible and record['id'] not in store._superseded_ids() else None
 
     def tasks(self):
@@ -280,7 +375,7 @@ class Core:
         records = store._records()
         superseded = store._superseded_ids(records)
         tasks = [record for record in records if record.get('kind') == 'task' and record['id'] not in superseded]
-        eligible, stale = store._eligible('internal', records=tasks)
+        eligible, stale = store._eligible('internal', records=tasks, timed_gate=False)
         from beyin_v3 import _is_closed_task, _status_word
         order = {status: index for index, status in enumerate(self.statuses)}
         # Cut closed tasks before open ones, including open tasks with a custom status.
@@ -296,7 +391,7 @@ class Core:
         query = _line(query, 200)
         if len(query) < 2:
             return {'sonuclar': []}
-        found = self.store().candidates(query, audience='internal', limit=SEARCH_LIMIT)
+        found = self.store().candidates(query, audience='internal', limit=SEARCH_LIMIT, timed_gate=False)
         return {'sonuclar': [{'id': r['id'], 'baslik': _title(r), 'kaynak': r.get('source'),
                               'tur': _text(r.get('kind')), 'durum': _text(r.get('status')),
                               'ozet': _snippet(r.get('text'), query)} for r in found]}
@@ -304,7 +399,7 @@ class Core:
     def record(self, ident):
         store = self.store()
         record = self._row(store, ident) if isinstance(ident, str) and ident else None
-        eligible, _ = store._eligible('internal', records=[record]) if record else ([], 0)
+        eligible, _ = store._eligible('internal', records=[record], timed_gate=False) if record else ([], 0)
         if not eligible or record['id'] in store._superseded_ids():
             raise WebError(404, 'Kayıt bulunamadı ya da bu görünümde gösterilmiyor')
         text = str(eligible[0].get('text') or '')
@@ -334,7 +429,7 @@ class Core:
         store = self.store()
         records = store._records()
         superseded = store._superseded_ids(records)
-        eligible, _ = store._eligible('internal', records=records)
+        eligible, _ = store._eligible('internal', records=records, timed_gate=False)
         eligible = [record for record in eligible if record['id'] not in superseded]
         by_source = {record['source']: record['id'] for record in eligible if record.get('source')}
 
@@ -411,7 +506,17 @@ class Core:
         return {'taranan': result['scanned_files_count'], 'kirik': result['broken_links_count']}
 
     def memory(self):
-        result = self.run('companion-compact', '--dry-run')
+        from beyin_v3_selection import cli_context, inspect_state
+
+        if inspect_state(cli_context(self.vault, self.state))['mode'] in ('on', 'config_error'):
+            # Only the web plan can read without admitting the compaction command.
+            import beyin_v3_compact
+            result = beyin_v3_compact.web_plan(self.vault, self.state)
+            if result.get('status') == 'error':
+                reason = result.get('reason') if result.get('reason') in HTTP_REASONS else 'internal_error'
+                raise WebError(HTTP_REASONS[reason], reason, reason=reason)
+        else:
+            result = self.run('companion-compact', '--dry-run')
         files = []
         for name, entry in sorted((result.get('files') or {}).items()):
             if isinstance(entry, dict):
@@ -421,6 +526,7 @@ class Core:
                 'neden': _text(result.get('reason'))}
 
     def create_task(self, data):
+        self._require_legacy_write()
         title = _line(data.get('baslik'), 160)
         owner = _line(data.get('sorumlu'), 80)
         project = _line(data.get('proje'), 80)
@@ -445,6 +551,7 @@ class Core:
         return {'durum': 'olusturuldu', 'gorev': task_view(record)}
 
     def set_status(self, data):
+        self._require_legacy_write()
         ident, revision, status = data.get('id'), data.get('revizyon'), data.get('durum')
         if type(revision) is not int or status not in self.statuses:
             raise WebError(400, 'Görev, revizyon ve geçerli durum gerekli')
@@ -454,14 +561,34 @@ class Core:
         return {'durum': 'guncellendi', 'gorev': task_view(record)}
 
     def sync(self):
-        result = self.run('sync')
+        if self._selective():
+            result = self._index_existing()
+        else:
+            with self._writer_lock():
+                result = self._index_existing() if self._selective() else self.run('sync')
+        if result.get('status') == 'conflict':
+            raise ActionError('conflict')
         return {'durum': _text(result.get('status')), 'dizinlenen': result.get('indexed'),
                 'uyari': len(result.get('warnings') or []), 'cakisma': len(result.get('conflicts') or [])}
 
+    def _index_existing(self):
+        return self.cli.load_sync()(self.vault, self.state).index_existing()
+
     def compact(self):
-        result = self.run('companion-compact')
+        self._require_legacy_write()
+        with self._writer_lock():
+            self._require_legacy_write()
+            result = self.run('companion-compact')
+        if result.get('status') in ('conflict', 'needs_attention'):
+            raise ActionError('conflict' if result['status'] == 'conflict' else 'storage_error')
         moved = {name: entry.get('status') for name, entry in (result.get('files') or {}).items() if isinstance(entry, dict)}
         return {'durum': _text(result.get('status')), 'dosyalar': moved, 'neden': _text(result.get('reason'))}
+
+
+@dataclass
+class _BrowserSession:
+    csrf: str
+    expires: float
 
 
 class WebServer(ThreadingHTTPServer):
@@ -478,6 +605,8 @@ class WebServer(ThreadingHTTPServer):
         self.token = token or secrets.token_urlsafe(32)
         self.launch_token = secrets.token_urlsafe(32)
         self.sessions = {}
+        self.session_lock = threading.Lock()
+        self.action_tokens = {}
         self.last_activity = time.monotonic()
         self.work_lock = threading.Lock()
         self.closing = False
@@ -496,11 +625,17 @@ class WebServer(ThreadingHTTPServer):
         return ((time.monotonic() if now is None else now) - self.last_activity) > IDLE_SECONDS
 
     def new_session(self):
-        while len(self.sessions) >= MAX_SESSIONS:
-            self.sessions.pop(next(iter(self.sessions)))
-        cookie, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-        self.sessions[cookie] = csrf
-        return cookie
+        with self.session_lock:
+            now = time.monotonic()
+            self.sessions = {key: item for key, item in self.sessions.items() if now < item.expires}
+            if len(self.sessions) >= MAX_SESSIONS:
+                del self.sessions[next(iter(self.sessions))]
+            cookie = secrets.token_urlsafe(32)
+            self.sessions[cookie] = _BrowserSession(secrets.token_urlsafe(32), now + IDLE_SECONDS)
+            return cookie
+
+    def handle_error(self, request, client_address):
+        pass  # The default handler prints the request's exception and traceback to stderr.
 
     def new_launch_token(self):
         self.launch_token = secrets.token_urlsafe(32)
@@ -512,8 +647,10 @@ class WebServer(ThreadingHTTPServer):
     def server_close(self):
         """Work already running finishes before the listener goes; nothing new starts after."""
         try:
-            with self.work_lock:
+            with self.work_lock, self.session_lock:
                 self.closing = True
+                self.sessions.clear()
+                self.action_tokens.clear()
         except KeyboardInterrupt:  # a second Ctrl+C does not wait
             self.closing = True
         super().server_close()
@@ -549,11 +686,19 @@ class Handler(BaseHTTPRequestHandler):
         self.rfile.close()  # the socket stays open; only the reader changes
         self.rfile = io.BufferedReader(_DeadlineSocketIO(self))
         self._working = False
+        self._responding = False
 
     def handle_one_request(self):
         self.deadline = time.monotonic() + REQUEST_SECONDS
+        self._responding = False
         try:
             super().handle_one_request()
+        except (ConnectionError, TimeoutError, socket.timeout):
+            self.close_connection = True
+        except Exception:
+            self.close_connection = True
+            if not self._responding and hasattr(self, 'request_version'):
+                self._fail('internal_error')
         finally:
             if self._working:
                 self._working = False
@@ -573,14 +718,26 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _body_length(self):
+        lengths = self.headers.get_all('Content-Length') or []
+        if self.headers.get_all('Transfer-Encoding') or len(lengths) > 1:
+            return None, 'invalid_request'
+        if not lengths:
+            return None, 'length_required'
+        raw = lengths[0]
+        if not raw.isascii() or not raw.isdecimal():
+            return None, 'invalid_request'
+        digits = raw.lstrip('0') or '0'
+        if len(digits) > len(str(MAX_BODY)) or int(digits) > MAX_BODY:
+            return None, 'body_too_large'
+        return int(digits), None
+
     def _buffer_body(self):
-        """A body _read_body will accept is read now, within the request deadline; one it rejects
-        is left unread, as before."""
-        length = self.headers.get('Content-Length')
-        if (self.headers.get('Transfer-Encoding') or length is None or not length.isdecimal()
-                or int(length) > MAX_BODY):
+        """Read acceptable bodies before taking the work lock, including for rejected requests."""
+        length, error = self._body_length()
+        if error:
             return
-        stream, self.rfile = self.rfile, io.BytesIO(self.rfile.read(int(length)))
+        stream, self.rfile = self.rfile, io.BytesIO(self.rfile.read(length))
         stream.close()
 
     def handle(self):
@@ -599,6 +756,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- responses -------------------------------------------------------
     def _send(self, status, body, content_type='application/json; charset=utf-8', headers=()):
+        self._responding = True
         self.send_response(status)
         self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(body)))
@@ -610,8 +768,21 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, status, data):
         self._send(status, json.dumps(data, ensure_ascii=False).encode('utf-8'))
 
-    def _fail(self, status, message):
-        self._json(status, {'hata': status, 'mesaj': message})
+    def _fail(self, reason, *, result=None):
+        if reason not in HTTP_REASONS:
+            reason = 'internal_error'
+        status = HTTP_REASONS[reason]
+        message = RUNTIME_MESSAGE if reason == 'runtime_changed' else reason
+        if result is not None:
+            from beyin_v3_selection_result import notice
+
+            message = notice(result)
+        self._json(status, {'hata': status, 'reason': reason, 'mesaj': message})
+
+    def send_error(self, code, message=None, explain=None):
+        # BaseHTTPRequestHandler can include parts of a malformed request in its default error.
+        self.close_connection = True
+        self._fail(HTTP_DEFAULT_REASONS.get(code, 'invalid_request'))
 
     # --- request checks --------------------------------------------------
     def _authorities(self):
@@ -626,41 +797,45 @@ class Handler(BaseHTTPRequestHandler):
                 and (self.headers.get('Sec-Fetch-Dest') or '').strip().lower() == 'document')
 
     def _cross_site(self):
-        site = self.headers.get('Sec-Fetch-Site')
-        return site is not None and site.strip().lower() not in ('same-origin', 'none')
+        sites = self.headers.get_all('Sec-Fetch-Site') or []
+        return len(sites) > 1 or bool(sites and sites[0].strip().lower() not in ('same-origin', 'none'))
 
     def _guard(self, launch=False):
         """Host, Origin and Sec-Fetch-Site must all name this listener; checked before anything else."""
         hosts = self.headers.get_all('Host') or []
         if len(hosts) != 1 or hosts[0].strip().lower() not in self._authorities():
-            self._fail(403, 'Bu sunucu yalnız kendi yerel adresinden kullanılabilir')
+            self._fail('host_forbidden')
             return False
-        origin = self.headers.get('Origin')
-        if origin is not None and origin.strip().lower() not in {'http://' + a for a in self._authorities()}:
-            self._fail(403, 'Başka bir siteden gelen istek reddedildi')
-            return False
-        if self._cross_site() and not launch:
-            self._fail(403, 'Başka bir siteden gelen istek reddedildi')
+        origins = self.headers.get_all('Origin') or []
+        if (len(origins) > 1 or origins and origins[0].strip().lower() != 'http://' + hosts[0].strip().lower()
+                or self._cross_site() and not launch):
+            self._fail('origin_forbidden')
             return False
         return True
 
     def _session(self):
         name = f'beyin_web_{self.server.port}'
-        for header in self.headers.get_all('Cookie') or []:
-            for part in header.split(';'):
-                key, _, value = part.strip().partition('=')
-                if key == name and value:
-                    for known in list(self.server.sessions):
-                        if hmac.compare_digest(known.encode(), value.encode()):
-                            return known
+        with self.server.session_lock:
+            now = time.monotonic()
+            for header in self.headers.get_all('Cookie') or []:
+                for part in header.split(';'):
+                    key, _, value = part.strip().partition('=')
+                    if key == name and value:
+                        for known, browser in self.server.sessions.items():
+                            if browser.expires > now and hmac.compare_digest(known.encode(), value.encode()):
+                                return known
         return None
+
+    def _touch_session(self, session):
+        with self.server.session_lock:
+            self.server.sessions[session].expires = time.monotonic() + IDLE_SECONDS
+        self.server.touch()
 
     def _runtime_changed(self):
         """Never serve the CLI and engine of one version against another version's files."""
         if not self.server.core.runtime_changed():
             return False
-        self._fail(409, 'Beyin güncellendi ya da geri alındı; web görünümü kapanıyor. '
-                        'İşlem yarım kaldıysa beyin.py recover çalıştırın. Yeniden açmak için: beyin.py web ac')
+        self._fail('runtime_changed')
         self.server.stop_soon()
         return True
 
@@ -669,27 +844,33 @@ class Handler(BaseHTTPRequestHandler):
         return value.startswith('Bearer ') and hmac.compare_digest(value[7:].encode(), self.server.token.encode())
 
     def _read_body(self):
-        """A bounded body, read before any rejection: a Windows socket closed with unread bytes resets."""
-        length = self.headers.get('Content-Length')
-        if self.headers.get('Transfer-Encoding') or length is None or not length.isdecimal():
+        length, error = self._body_length()
+        if error:
             self.close_connection = True
-            self._fail(411 if length is None else 400, 'Geçersiz istek gövdesi')
+            self._fail('invalid_request' if _selection_path(self.path.partition('?')[0]) else error)
             return None
-        if int(length) > MAX_BODY:
+        body = self.rfile.read(length)
+        if len(body) != length:
             self.close_connection = True
-            self._fail(413, 'İstek gövdesi çok büyük')
-            return None
-        body = self.rfile.read(int(length)) if int(length) else b''
-        if len(body) != int(length):
-            self.close_connection = True
-            self._fail(400, 'Eksik istek gövdesi')
+            self._fail('invalid_request')
             return None
         return body
 
+    def _url(self):
+        try:
+            url = urllib.parse.urlsplit(self.path)
+        except ValueError:
+            self._fail('invalid_request')
+            return None
+        if not self.path.startswith('/') or url.netloc or url.fragment:
+            self._fail('invalid_request')
+            return None
+        return url
+
     # --- GET -------------------------------------------------------------
     def do_GET(self):
-        url = urllib.parse.urlsplit(self.path)
-        if not self._guard(self._launch_navigation(url)):
+        url = self._url()
+        if url is None or not self._guard(self._launch_navigation(url)):
             return
         if url.path in STATIC:
             content_type, text = STATIC[url.path]
@@ -699,27 +880,33 @@ class Handler(BaseHTTPRequestHandler):
             self._page(urllib.parse.parse_qs(url.query).get('token', [''])[0])
             return
         if not url.path.startswith('/api/'):
-            self._fail(404, 'Bulunamadı')
+            self._fail('not_found')
             return
         if url.path == '/api/kimlik':  # before any credential: the server proves itself first
             nonce = urllib.parse.parse_qs(url.query).get('n', [''])[0]
             if not 16 <= len(nonce) <= 128:
-                self._fail(400, 'Geçersiz kimlik sorusu')
+                self._fail('invalid_request')
                 return
             if self._runtime_changed():  # an update left this one behind: it stops, so it is not running
                 return
             self._json(200, {'kanit': server_proof(self.server.token, nonce)})
             return
         session = self._session()
-        if not (session or self._bearer()):
-            self._fail(401, 'Oturum yok; beyin.py web ac ile yeniden aç')
+        selective = _selection_path(url.path)
+        if not session and (selective or not self._bearer()):
+            self._fail('session_required')
             return
         if self._runtime_changed():
             return
+        if selective and url.query:
+            self._fail('invalid_request')
+            return
         if session:  # `web durum` from a terminal is not use of the page
-            self.server.touch()
+            self._touch_session(session)
         core, query = self.server.core, urllib.parse.parse_qs(url.query)
         routes = {
+            SUGGESTIONS_PATH: lambda: suggestion_list(self.server, session),
+            SETTINGS_PATH: lambda: settings_status(self.server),
             '/api/durum': lambda: {'surum': core.version(), 'kasa': core.vault.name, 'salt_okunur': self.server.read_only,
                                    'bosta_kapanma_dk': IDLE_SECONDS // 60},
             '/api/doktor': core.doctor,
@@ -737,6 +924,9 @@ class Handler(BaseHTTPRequestHandler):
         self._route(routes.get(url.path))
 
     def _page(self, token):
+        session = None if token else self._session()
+        if (token or session) and self._runtime_changed():
+            return
         if token:
             launch = self.server.launch_token
             if not launch or not hmac.compare_digest(token.encode(), launch.encode()):
@@ -755,31 +945,51 @@ class Handler(BaseHTTPRequestHandler):
             # The token leaves the address bar at once; the session lives only in the HttpOnly cookie.
             self._send(303, b'', 'text/plain; charset=utf-8', (set_cookie, ('Location', '/')))
             return
-        session = self._session()
         if not session:
             self._send(401, ui.unlock_page(False).encode('utf-8'), 'text/html; charset=utf-8')
             return
-        self.server.touch()
-        page = ui.index_page(self.server.sessions[session], self.server.read_only)
+        self._touch_session(session)
+        page = ui.index_page(self.server.sessions[session].csrf, self.server.read_only)
         self._send(200, page.encode('utf-8'), 'text/html; charset=utf-8')
 
     def _route(self, handler, *arguments):
         if handler is None:
-            self._fail(404, 'Bulunamadı')
+            self._fail('not_found')
             return
+        from beyin_v3_notes import NoteConflict
+        from beyin_v3_selection_store import StoreError
+
         try:
-            self._json(200, handler(*arguments))
+            # Embedded CLI helpers may print diagnostics. Only this request is doing vault work.
+            with open(os.devnull, 'w', encoding='utf-8') as sink, redirect_stdout(sink), redirect_stderr(sink):
+                result = handler(*arguments)
         except WebError as exc:
-            self._fail(exc.status, exc.message)
-        except Exception as exc:  # the page shows a short reason; nothing else leaves the process
-            self._fail(500, (type(exc).__name__ + ': ' + str(exc))[:300])
+            self._fail(exc.reason or HTTP_DEFAULT_REASONS.get(exc.status, 'internal_error'))
+        except ActionError as exc:
+            self._fail(exc.reason, result=exc.result)
+        except TimeoutError:
+            self._fail('lock_timeout')
+        except NoteConflict:
+            self._fail('conflict')
+        except StoreError as exc:
+            reason = exc.args[0] if len(exc.args) == 1 else None
+            self._fail(reason if isinstance(reason, str) and reason in HTTP_REASONS else 'storage_error')
+        except (OSError, sqlite3.Error):
+            self._fail('storage_error')
+        except Exception:
+            self._fail('internal_error')
+        else:
+            self._json(200, result)
 
     # --- POST ------------------------------------------------------------
     def do_POST(self):
         body = self._read_body()
         if body is None or not self._guard():
             return
-        path = urllib.parse.urlsplit(self.path).path
+        url = self._url()
+        if url is None:
+            return
+        path = url.path
         if self._bearer() and self.headers.get('Origin') is None:
             if path == '/api/kapat':
                 self._json(200, {'durum': 'kapaniyor'})
@@ -792,25 +1002,40 @@ class Handler(BaseHTTPRequestHandler):
                 return
         session = self._session()
         if not session:
-            self._fail(401, 'Oturum yok; beyin.py web ac ile yeniden aç')
+            self._fail('session_required')
             return
+        selective = _selection_path(path)
         if self.headers.get('Origin') is None:
-            self._fail(403, 'Yazma isteği kaynak (Origin) başlığı taşımalı')
+            self._fail('origin_forbidden')
             return
-        if self.headers.get('Content-Type', '').split(';')[0].strip().lower() != 'application/json':
-            self._fail(415, 'Yazma isteği JSON olmalı')
+        content_types = self.headers.get_all('Content-Type') or []
+        if len(content_types) != 1 or content_types[0].split(';')[0].strip().lower() != 'application/json':
+            self._fail('invalid_request' if selective else 'unsupported_media_type')
             return
-        if not hmac.compare_digest(self.headers.get('X-Beyin-CSRF', '').encode(), self.server.sessions[session].encode()):
-            self._fail(403, 'CSRF belirteci geçersiz; sayfayı yenile')
+        csrf = self.headers.get_all('X-Beyin-CSRF') or []
+        if len(csrf) != 1 or not hmac.compare_digest(csrf[0].encode(), self.server.sessions[session].csrf.encode()):
+            self._fail('csrf_invalid')
+            return
+        if path not in ('/api/etkinlik', '/api/kapat') and self._runtime_changed():
+            return
+        core = self.server.core
+        routes = {'/api/gorev': core.create_task, '/api/gorev/durum': core.set_status,
+                  '/api/esitle': lambda _: core.sync(), '/api/hafiza/sikistir': lambda _: core.compact()}
+        if (selective or path in routes) and self.server.read_only:
+            self._fail('read_only')
+            return
+        if (selective or path in routes) and url.query:
+            self._fail('invalid_request')
             return
         try:
-            data = json.loads(body.decode('utf-8') or '{}')
-        except (UnicodeDecodeError, ValueError):
+            data = json.loads(body.decode('utf-8') or ('{}' if not selective else ''),
+                              object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+        except (ValueError, RecursionError):
             data = None
         if not isinstance(data, dict):
-            self._fail(400, 'İstek gövdesi bir JSON nesnesi olmalı')
+            self._fail('invalid_request')
             return
-        self.server.touch()
+        self._touch_session(session)
         if path == '/api/etkinlik':
             self._json(200, {'durum': 'tamam'})
             return
@@ -818,15 +1043,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {'durum': 'kapaniyor'})
             self.server.stop_soon()
             return
-        if self._runtime_changed():
-            return
-        core = self.server.core
-        routes = {'/api/gorev': core.create_task, '/api/gorev/durum': core.set_status,
-                  '/api/esitle': lambda _: core.sync(), '/api/hafiza/sikistir': lambda _: core.compact()}
-        if path in routes and self.server.read_only:
-            self._fail(403, 'Sunucu salt okunur modda; yazma kapalı')
-            return
-        self._route(routes.get(path), data)
+        if path in SUGGESTION_ACTIONS:
+            self._route(perform_suggestion_action, self.server, session, path, data)
+        elif path in SETTINGS_ACTIONS:
+            self._route(perform_settings_action, self.server, session, path, data)
+        else:
+            self._route(routes.get(path), data)
 
 
 # --- lifecycle --------------------------------------------------------------
@@ -1035,6 +1257,8 @@ def serve(core, port=None, read_only=False, open_browser=True, as_json=False):
         return 0
     server = bind(core, port, read_only)
     try:
+        if not read_only:
+            core.prepare_suggestions()
         write_running(core.state, server)
         url = f'http://127.0.0.1:{server.port}/?token={server.launch_token}'
         launch = write_launch_file(core.state, url) if open_browser else None

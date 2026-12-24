@@ -5,7 +5,7 @@ Bir proje klasörünü içinden, tek cümleyle bağlamak için: [Kapı](KAPI.md)
 
 V3'te Markdown kaynak, SQLite yerel indeks, Codex/Claude Code/Antigravity, [Hermes Agent](HERMES.md), [OpenCode](OPENCODE.md), [OMP](OMP.md), [Kiro](KIRO.md), [Pi](PI.md) ve [OpenBot](OPENBOT.md) ise aynı motora bağlanan istemcilerdir. Python 3.11+ dışında ek Python paketi gerekmez. Varsayılan akışta Mem0, API anahtarı, daemon veya ayrı sunucu kurulmaz. [Jev danışmanı](JEV.md) isteğe bağlıdır ve varsayılan kapalıdır; `beyin.py jev` ile açılmadıkça normal arama ve hook akışını değiştirmez. Aynı danışman ayrı kurulan yerel Laya sunucusunu da yalnız gölge modda, ölçüm için kullanabilir (`jev shadow --provider laya`). Jev'e TypeSafe yerine [OpenRouter üzerinden de ulaşılabilir](JEV.md#openrouter-üzerinden-jev-isteğe-bağlı); bu yalnız açık seçimle olur (`jev on --provider openrouter`), ortamda `OPENROUTER_API_KEY` bulunması tek başına hiçbir şeyi değiştirmez.
 
-[Yeni kullanıcı başlangıcı](../../README.md) · [Ajanla kurulum](../../SETUP-V3.md) · [Güncelleme/geri alma](UPDATE.md) · [Birden çok makine](MULTI-MACHINE.md) · [Kademeli çoklu cihaz düzeni](DEVICES.md) · [Kasa yedeği](BACKUP.md) · [Kaynak şeması](MARKDOWN.md) · [Runtime](RUNTIME.md)
+[Yeni kullanıcı başlangıcı](../../README.md) · [Ajanla kurulum](../../SETUP-V3.md) · [Güncelleme/geri alma](UPDATE.md) · [Seçici kayıt](SELECTIVE-WRITE.md) · [Birden çok makine](MULTI-MACHINE.md) · [Kademeli çoklu cihaz düzeni](DEVICES.md) · [Kasa yedeği](BACKUP.md) · [Kaynak şeması](MARKDOWN.md) · [Runtime](RUNTIME.md)
 
 [Sorgu değişikliklerini karşılaştırma ve kendi kasanızda ölçüm](QUERY-EXPERIMENTS.md).
 
@@ -68,6 +68,8 @@ akışına yazar ve `1` çıkış koduyla sonlanır.
 [V2 migration rehberi](MIGRATION.md) eski kaynakların korunmasını ve writer geçişini anlatır. Tanınan V2 özetleyici/derleyici devreden çıkarılır. Modelle bilgi damıtmayı artık aktif ajan, `beyin` skill'i üzerinden bilinçli olarak yapar; deterministic görünümler bunun yerine bilgi uydurmaz. Özelleştirilmiş veya harici eski işler ayrıca değerlendirilir.
 
 İlk kurulum/geçiş dahil son sistem işlemi `rollback` ile geri alınabilir; yeni kullanıcı notları kalır. Yarım işlemi `recover` tamamlar. [Komutlar ve sınırlar](UPDATE.md).
+
+İsteğe bağlı [seçici kayıt](SELECTIVE-WRITE.md) açıkken `update`, `rollback` ve `recover` reddedilir; önce seçici kaydı web ayarından kapat. Önceki pakete dönüşte eski motor seçici yasağı uygulamaz ve eski kuyruk yeniden çalışabilir.
 
 ## Doğrulama sınırı
 

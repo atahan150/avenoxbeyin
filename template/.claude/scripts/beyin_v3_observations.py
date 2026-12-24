@@ -338,13 +338,14 @@ def _approved_note(vault, row):
             and body.split('\n', 1)[0] == '# ' + row['text'])
 
 
-def _reconciled(vault, state):
-    """The ledger rows after a missed approval row is recorded; call with the ledger lock held."""
+def _reconciled(vault, state, *, persist=True):
+    """Include a recovered approval. Persist it only with the ledger lock held."""
     rows = _rows(state)
     for ident, row in rows.items():
         if row['status'] == 'pending' and _approved_note(vault, row):
             rows[ident] = dict(row, status='approved', note=note_source(ident))
-            _record(state, rows[ident])
+            if persist:
+                _record(state, rows[ident])
     return rows
 
 
@@ -361,6 +362,10 @@ def _refuse_secret(state, *values):
 def add(vault, state, session, kind, text, quote):
     """Keep one pending observation; the same input again returns its id and writes nothing."""
     from beyin_v3_notes import require_utf8_text
+    from beyin_v3_selection_state import legacy_allowed, legacy_refusal, legacy_write
+
+    if not legacy_allowed(vault, state):
+        return legacy_refusal(vault, state)
     if not isinstance(session, str) or not _SESSION.fullmatch(session):
         raise ValueError('observation session must be the 24-character session key')
     if kind not in TYPES:
@@ -378,23 +383,36 @@ def add(vault, state, session, kind, text, quote):
             raise ValueError(f'observation {field} must be one line of 1 to {limit} characters')
     text, quote = folded['text'], folded['quote']
     ident = _identity(session, kind, text, quote)
-    with _lock(state):
-        rows = _reconciled(vault, state)
-        if ident in rows:
-            if (rows[ident]['session'], rows[ident]['type'], rows[ident]['text'], rows[ident]['quote']) != (session, kind, text, quote):
-                raise ValueError('observation id collision; change the text slightly and add again')
-            return {'status': 'unchanged', 'id': ident, 'decision': rows[ident]['status']}
-        if sum(row['status'] == 'pending' for row in rows.values()) >= MAX_PENDING:
-            raise ValueError(f'at most {MAX_PENDING} observations can wait for a decision')
-        _append(state, {'id': ident, 'session': session, 'type': kind, 'text': text, 'quote': quote,
-                        'created_at': datetime.now(timezone.utc).isoformat(), 'status': 'pending', 'note': None})
+    with legacy_write(vault, state) as allowed:
+        if not allowed:
+            return legacy_refusal(vault, state)
+        with _lock(state):
+            return _add_locked(vault, state, ident, session, kind, text, quote)
+
+
+def _add_locked(vault, state, ident, session, kind, text, quote):
+    rows = _reconciled(vault, state)
+    if ident in rows:
+        if (rows[ident]['session'], rows[ident]['type'], rows[ident]['text'], rows[ident]['quote']) != (session, kind, text, quote):
+            raise ValueError('observation id collision; change the text slightly and add again')
+        return {'status': 'unchanged', 'id': ident, 'decision': rows[ident]['status']}
+    if sum(row['status'] == 'pending' for row in rows.values()) >= MAX_PENDING:
+        raise ValueError(f'at most {MAX_PENDING} observations can wait for a decision')
+    _append(state, {'id': ident, 'session': session, 'type': kind, 'text': text, 'quote': quote,
+                    'created_at': datetime.now(timezone.utc).isoformat(), 'status': 'pending', 'note': None})
     return {'status': 'added', 'id': ident, 'decision': 'pending'}
 
 
 def list_items(vault, state, include_decided=False):
     from beyin_v3_projections import _local_zone, receipt_day
-    with _lock(state):
-        rows = _reconciled(vault, state)
+    from beyin_v3_selection_state import legacy_write
+
+    with legacy_write(vault, state) as allowed:
+        if allowed:
+            with _lock(state):
+                rows = _reconciled(vault, state)
+        else:
+            rows = _reconciled(vault, state, persist=False)
     items = [{'id': row['id'], 'date': receipt_day(row['created_at'], _local_zone()), 'type': row['type'],
               'text': row['text'], 'quote': row['quote'], 'confirm': confirmation(row),
               'decision': row['status'], 'note': row['note']}
@@ -409,6 +427,10 @@ def decide(engine, ident, decision, reason=None, confirm=None):
     `list` showed beside them. A reject keeps the words out of the vault and takes no code."""
     from beyin_v3_notes import locked
     from beyin_v3_sync import _hash
+    from beyin_v3_selection_state import legacy_allowed, legacy_refusal
+
+    if not legacy_allowed(engine.root, engine.state):
+        return legacy_refusal(engine.root, engine.state)
     if decision not in ('approve', 'reject'):
         raise ValueError('decision must be approve or reject')
     if decision == 'reject' and (not isinstance(reason, str) or not reason.strip()):
@@ -433,6 +455,8 @@ def decide(engine, ident, decision, reason=None, confirm=None):
     wanted = 'approved' if decision == 'approve' else 'rejected'
     # One writer at a time decides and writes: a parallel approve and reject leave one decision.
     with locked(engine):
+        if not legacy_allowed(engine.root, engine.state):
+            return legacy_refusal(engine.root, engine.state)
         with _lock(engine.state):
             row = _reconciled(engine.root, engine.state).get(ident)
             if row is None:

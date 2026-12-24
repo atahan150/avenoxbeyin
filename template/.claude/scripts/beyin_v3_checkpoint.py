@@ -50,6 +50,11 @@ def goal_setting(state, setting=None):
 
 def session_goal(store, harness, key, text=None, *, replace=False, history=False):
     """Keep short filtered goals in the machine-local, vault-bound session log."""
+    from contextlib import ExitStack
+    from beyin_v3_notes import vault_locked
+    from beyin_v3_selection import require_legacy
+    if text is not None:
+        require_legacy(store.vault_root, store.state_dir)
     from beyin_v3_secrets import redact
     from beyin_v3_writelog import connect_bound_database
     from beyin_v3_hook import has_opt_out
@@ -64,7 +69,11 @@ def session_goal(store, harness, key, text=None, *, replace=False, history=False
     if not re.fullmatch('[0-9a-f]{32}', store.index_id or ''):
         return None
     path = store.state_dir / ('session-goals-' + store.index_id + '.sqlite3')
-    with connect_bound_database(store, path, write=text is not None) as db:
+    with ExitStack() as locks:
+        if text is not None:
+            locks.enter_context(vault_locked(store.vault_root))
+            require_legacy(store.vault_root, store.state_dir)
+        db = locks.enter_context(connect_bound_database(store, path, write=text is not None))
         if text is not None:
             db.execute('CREATE TABLE IF NOT EXISTS session_goals '
                        '(client TEXT, session TEXT, revision INTEGER, goal TEXT, created_at INTEGER, '
@@ -403,6 +412,11 @@ def run_checkpoint(sync, vault, state, request, harness=None, session=None, dry_
       - chat_trace: str <= 450 chars
       - now: ISO timestamp override for tests or current UTC time
     """
+    from beyin_v3_selection import cli_context, cli_error, legacy_write_reason, run_selected_checkpoint
+    if reason := legacy_write_reason(vault, state):
+        if reason == "config_error":
+            return cli_error(reason)
+        return run_selected_checkpoint(cli_context(Path(vault).resolve(), Path(state).resolve()), request, dry_run=dry_run)
     vault = Path(vault).resolve()
     state = Path(state).resolve()
     if not isinstance(request, dict):

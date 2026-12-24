@@ -84,9 +84,12 @@ def _serialized_write(function):
     def wrapped(vault_root, *args, **kwargs):
         from types import SimpleNamespace
         from beyin_v3_notes import locked
+        from beyin_v3_selection import require_legacy
+        require_legacy(vault_root)
         if call_signature.bind(vault_root, *args, **kwargs).arguments.get('dry_run'):
             return function(vault_root, *args, **kwargs)
         with locked(SimpleNamespace(root=Path(vault_root).resolve())):
+            require_legacy(vault_root)
             return function(vault_root, *args, **kwargs)
     return wrapped
 
@@ -505,6 +508,8 @@ def unarchive_workspace(vault_root, workspace_id):
 
 def plan_workspace(vault_root, workspace_id, kind="general", name=None, description=None, sources=None, rules=None):
     """Generate a verifiable provisioning plan for a workspace without disk mutation (RFC #368 P0-D)."""
+    from beyin_v3_selection import require_legacy
+    require_legacy(vault_root)
     return _plan(vault_root, workspace_id, kind, name, description, sources, rules)
 
 
@@ -908,6 +913,9 @@ def manage(
     include_archived=False,
 ):
     """Unified CLI dispatcher for beyin.py workspace actions."""
+    from beyin_v3_selection import require_legacy
+    if action not in ("list", "inspect"):
+        require_legacy(vault_root)
     vault_root = Path(vault_root)
     if action == "list":
         workspaces = list_workspaces(vault_root, include_archived=include_archived, kind=kind)

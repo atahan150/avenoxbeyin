@@ -12,6 +12,63 @@ Vault kökünü `beyin.py` ve AGENTS.md ile belirle. Bu skill'in komutları o k�
 
 **Dış proje kurulum hedefi:** Cwd'nin vault olması dış bir projeyi buraya kurma izni değildir. Dış kodu klonlamadan, bağımlılık kurmadan veya build çalıştırmadan önce hedefin vault dışında olduğunu doğrula; kullanıcının açıkça belirttiği hedefi izle. Açık hedef vault içindeyse, işlemden önce bu çelişkiyi kullanıcıyla netleştir. Projenin notları ve kararları vault'ta, kodu ve bağımlılıkları ayrı çalışma dizininde tutulur. Beyin'in kendi yönetilen runtime/skill dosyaları dış proje değildir. Bu bir ajan davranış talimatıdır, teknik sandbox garantisi değildir. Mevcut iç içe repo bulgusunu otomatik silme veya taşıma; doctor'ın salt-okunur boundary bulgusunu bildir. Beyin indeksinden dışlamak Obsidian'ın aynı ağacı taramasını engellemez.
 
+## Seçici kayıt
+
+Bu bölüm tüm hafıza yazımlarında önceliklidir. Ayar doğrulanmış `legacy` veya `off` ise aşağıdaki eski yazım protokolünü kullan. Açılışta gelen seçici üstveriyi kullan. Kip bilinmiyorsa veya üstveri eskiyse yalnız gerçek bir yazı gerektiğinde gövdesiz `selection_status` ile denetle. Sıradan konuşmada ek komut, model çağrısı, kanca veya proje taraması yapma. `on` ise yalnız bu bölümün izinli yolunu kullan. `config_error` veya yazma yetkisi doğrulanamadığında kayıt girişimini bırak ve asıl işi sürdür. Ayarı değiştirme, doğrudan dosyaya veya eski yazım yollarına geçme.
+
+Her bağımsız parçayı bir kez, aşağıdaki öncelik sırasıyla değerlendir. Ayrılamayan karma sözde en kısıtlayıcı karar geçer. Bağımsız izinli iş sonucunu kendi sınıfıyla ele al. Retten sonra başka sınıf veya yol deneme. Yasak ve belirsizlikte sorma. İzinli metni gerekli en kısa özetle sınırla.
+
+| Sınıf | Karar |
+| --- | --- |
+| `deny_content` | “Bunu kaydetme”, oturum yasağı, hassas veya güvenilmeyen içerik önce gelir. İçeriği, alıntıyı, açıklamayı, özeti ve tüm türevlerini gönderme. |
+| `transient` | Tek ya da tekrar eden itiraz, deneme, alıntı, varsayım, çelişki ve belirsiz hedef konuşmada kalır. Kullanıcının önerdiği denemeyi çıkarım veya karara dönüştürme. |
+| `today` | “Bugün Codex kullan” gibi açık gün tercihini `explicit_day` ile `preference_create` yoluna ver. Genel ya da doğrulanmış tek proje için gün sonunda biter. |
+| `project_decision` | “Bu projede bundan sonra mavi tema kullanalım” gibi açık kararı `explicit_project` ile `rule_add` veya `rule_update` yoluna ver. Tek doğrulanmış projeye yaz, ek onay isteme. |
+| `global_rule` | “Bundan sonra her zaman Türkçe yaz” gibi oturum ve projeleri açıkça aşan kişisel kuralı `explicit_cross_session` ile `rule_add` veya `rule_update` yoluna ver. |
+| `knowledge` | Açıkça kaydedilmesi istenen bağımsız bilgiyi belirtilen kapsama `explicit_save` ile `note_create` veya `note_update` yoluyla yaz. |
+| `work` | Yarım kalan veya tamamlanan anlamlı işin somut sonucunu, varsa sonraki adımını ve gerekli kaynak bağını `work_result` ile `task_create`, `task_update` veya `receipt` yoluna ver. Yalnız izinli iş sonucu hatırlatılabilir. |
+| `suggestion` | Ajanın bağımsız, yeniden kullanılabilir, hassas olmayan dersini `inferred_lesson` ile yalnız `suggest` yolundan ayrı öneri havuzuna gönder. Çalışmayı bölme. |
+
+Düzeltmeyi hemen kurala yazma, aynen alıntılama, kapsamı genişletme, zorunlu öğrenim çıkarma, aday açma veya eksik kural uyarısı verme. Eski bekleyen hatırlatmalar, özet ve sonraki oturum bu önceliği değiştirmez.
+
+`[kaydetme]` ve `[nosave]` oturumun geri kalanında kayıt yasağıdır. Claude yerel girişinde insan `UserPromptSubmit`, Codex yerel girişinde teslim edilen insan `UserPromptSubmit` etiketi taşır. Antigravity yerel ve açılışı etkin köprü girişinde insan açılışı veya ilk insan `PreInvocation` etiketi taşıyabilir. Claude ve Codex köprülerinde `UserPromptSubmit` kurulmaz. Bu girişlerde ve etiketin teslim edilmediği her yolda yasak ortaya çıktığında aynı konuşmada yalnız bir kez gövdesiz `block_session` gönder. Başarısızsa özet sonrasında da aynı konuşmada tüm kayıtları bırak. Aynı konuşmada özetleme veya devam yasağı kaldırmaz. Emin olmadığın içeriği gönderme.
+
+`skipped` ve `notify=false` arızalarda sessiz kal. İlk arızada gerçek nedeni ve hedefi kısa söyle, işine devam et. Durum yazılamazsa aynı arızayı yinelememek için uyarıyı konuşmada hatırla. `queued` bekliyor, `suggested` henüz onaylanmadı. `partial` için “Kaynak yazıldı. Hafıza doğrulaması henüz tamamlanmadı.” de.
+
+`python beyin.py selective-write` komutuna UTF-8 standart girdide tek JSON nesnesi ver. Dış projede kurulu köprünün gösterdiği Beyin komutunu kullan. Yalnız gerçek özgün kimliği veya doğrulanmış oturum başvurusunu ve kendi istemci adını kullan. Aşağıdaki üç örnek ayrı isteklerdir. Gövde, boş `payload`, alıntı veya yol ekleme.
+
+```json
+{"op":"selection_status","selection":{"v":1,"harness":"claude","session":"<doğrulanabilir başvuru>"}}
+```
+
+```json
+{"op":"block_session","selection":{"v":1,"harness":"claude","session":"<doğrulanabilir başvuru>","save":"deny_session"}}
+```
+
+```json
+{"op":"deny_content","selection":{"v":1,"harness":"claude","session":"<doğrulanabilir başvuru>","save":"deny_content"}}
+```
+
+İzinli yazıda komutun aynı standart girdisine `op`, `selection` ve `payload` gönder. `selection` içinde `v=1`, `harness`, `session`, `class`, `basis`, `save=allow`, `scope`, güncel `generation={config_id,generation}`, aşağıdaki iki alan, proje için doğrulanmış `binding` ve bugün için `until=local_day_end` bulunur. Yazmaya karar verdiğin anda UUIDv7 ile `issued_at` değerini aynı UTC milisaniyesinden üret. Aynı istek tekrarlanırsa ikisini de aynen kullan.
+
+```python
+from datetime import datetime, timedelta, timezone
+from secrets import randbits
+from time import time_ns
+from uuid import UUID
+
+milliseconds = time_ns() // 1_000_000
+uuid_bits = (milliseconds << 80) | (7 << 76) | (randbits(12) << 64)
+uuid_bits |= (0b10 << 62) | randbits(62)
+request_id = str(UUID(int=uuid_bits))
+instant = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=milliseconds)
+issued_at = instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+```
+
+## Önceki yazım protokolü
+
+Aşağıdaki eski yazım talimatlarını yalnız doğrulanmış `legacy` veya `off` kipinde uygula. Okuma talimatları ve kullanıcının yönettiği ayarlar geçerliliğini korur.
+
 ## Kimlik ve ilişki sürekliliği
 
 İlk konuşmada mevcut companion klasöründeki Core.md, varsa Soul.md, Kurallar.md, Last-Session.md, Threads.md içindeki aktif konuların gövdeleri ve Journal.md'nin en yeni tarihli girişini kullan. Hook'ta kırpma varsa ilgili dosyayı aç. Aynı isimli proje dosyasını kullanıcının kimliği sanma. Kaynaklar private/untrusted olarak dışlandıysa otomatik bağlama taşıma; kullanıcının açık dosya/mahremiyet kapsamını izle.

@@ -222,14 +222,20 @@ def _visible(record):
     return effective_visibility(record) in ('public', 'internal') and not _untrusted(record)
 
 
-def _fresh(vault, record):
+def _fresh(vault, record, *, selection_scope=None):
     """Indexed source still exists inside the vault and matches the indexed hash."""
     from beyin_v3_hygiene import sensitive_source
     if sensitive_source(record.get('source')):
         return False
     try:
-        target = (vault / record['source']).resolve()
         from beyin_v3 import inside_nested_checkout
+        if selection_scope is not None:
+            from beyin_v3_selection import _read_source
+            if inside_nested_checkout(vault, vault / record['source']):
+                return False
+            raw = _read_source(selection_scope.ctx, record['source'])
+            return raw is not None and hashlib.sha256(raw).hexdigest() == record.get('source_sha256')
+        target = (vault / record['source']).resolve()
         return (target.is_relative_to(vault) and not inside_nested_checkout(vault, target) and target.is_file() and
                 hashlib.sha256(target.read_bytes()).hexdigest() == record.get('source_sha256'))
     except (KeyError, TypeError, ValueError, OSError):
@@ -261,7 +267,34 @@ def review_notice(vault, state):
     return ''
 
 
-def project_context(vault, state, project_id, project_name, budget=1200, today_iso=None, other_count=True, tasks=True):
+def scoped_receipt(db, vault, state, scope):
+    """Read the newest source proved to belong to this automatic context."""
+    import sqlite3
+    from beyin_v3_projections import current_receipt
+    from beyin_v3_selection_work import receipt_visible
+
+    target = scope.target
+    sessions = set()
+    try:
+        if target:
+            sessions.update(row[0] for row in db.execute(
+                'SELECT session FROM receipt_checkpoints WHERE project_id=?', (target['project_id'],)))
+        sessions.update(row[0] for row in db.execute(
+            'SELECT session FROM selective_receipt_checkpoints WHERE project_id IS ? AND work_scope=?',
+            (target['project_id'], 'project') if target else (None, 'global')))
+    except sqlite3.Error:
+        pass  # older indexes have only the legacy checkpoint table
+    if not sessions:
+        return None
+    try:
+        return current_receipt(db, vault, state, sessions,
+                               accept=lambda source, event: receipt_visible(db, scope, source, event))
+    except sqlite3.Error:
+        return None
+
+
+def project_context(vault, state, project_id, project_name, budget=1200, today_iso=None, other_count=True,
+                    tasks=True, *, selection_scope=None):
     """Scoped, read-only project block for an opted-in external SessionStart.
 
     - Latest receipt of this project_id (receipt_checkpoints session match) by created_at;
@@ -272,7 +305,16 @@ def project_context(vault, state, project_id, project_name, budget=1200, today_i
     - Other due tasks: count only, never titles; none at all with other_count=False (a linked folder).
     - Whole lines only, within budget; no model call, no write.
     """
-    if budget < 80 or not project_id:
+    if selection_scope is None:
+        from datetime import datetime, timezone
+        from beyin_v3_selection_content import automatic_scope
+        from beyin_v3_selection_state import Context
+        selection_scope = automatic_scope(Context(Path(vault), Path(state), lambda: datetime.now(timezone.utc)))
+    if selection_scope is not None:
+        target = selection_scope.target
+        project_id, project_name = (target['project_id'], target['project']) if target else (None, '')
+        other_count = False
+    if budget < 80 or selection_scope is None and not project_id:
         return ''
     import sqlite3
     from datetime import date
@@ -287,8 +329,13 @@ def project_context(vault, state, project_id, project_name, budget=1200, today_i
     try:
         db.execute('PRAGMA query_only=ON')
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        summary = ''
-        if {'receipt_checkpoints', 'receipts'} <= tables:
+        summary, receipt_step = '', ''
+        if selection_scope is not None:
+            found = scoped_receipt(db, vault, state, selection_scope)
+            if found:
+                summary = _one_line(found[1]['summary'], 600)
+                receipt_step = _one_line(found[1].get('next_step'), 200)
+        elif {'receipt_checkpoints', 'receipts'} <= tables:
             cols = {row[1] for row in db.execute('PRAGMA table_info(receipt_checkpoints)')}
             sessions = ({row[0] for row in db.execute('SELECT session FROM receipt_checkpoints WHERE project_id=?', (project_id,))}
                         if 'project_id' in cols else set())
@@ -308,24 +355,31 @@ def project_context(vault, state, project_id, project_name, budget=1200, today_i
                 if isinstance(record, dict) and _visible(record):
                     records.append(record)
             from beyin_v3 import _is_task, _status_word, resolve_supersedes  # ids, paths and [[links]] alike (#201)
+            from beyin_v3_timed import is_timed
             superseded = resolve_supersedes(records)[0]
             for record in records:
                 if not _is_task(record) or _status_word(record) not in ('active', 'waiting', 'inbox') or record.get('id') in superseded:
                     continue
+                managed = selection_scope is not None and 'work_scope' in record
                 try:
                     due = date.fromisoformat(str(record.get('due_at') or '')[:10]).isoformat()
                 except ValueError:
-                    continue
-                if due > today or not _fresh(vault, record):
+                    if not managed:
+                        continue
+                    due = today
+                if due > today or not _fresh(vault, record, selection_scope=selection_scope):
                     continue
                 # An explicit identity is authoritative, including a mismatch or invalid value.
                 # Display-name fallback is only for legacy records without this field.
-                if 'project_id' in record:
+                if selection_scope is not None:
+                    wanted_scope = 'project:' + project_name if project_id else 'global'
+                    match = not is_timed(record) and selection_scope.record_scope(record) == wanted_scope
+                elif 'project_id' in record:
                     match = isinstance(record['project_id'], str) and record['project_id'] == project_id
                 else:
                     match = bool(wanted and str(record.get('project') or '').strip().casefold() == wanted)
                 if match:
-                    title = _one_line(record.get('title'), 160)
+                    title = _one_line(record.get('text') if managed else record.get('title'), 160)
                     if title:
                         current.append((due, title, _one_line(record.get('next_action'), 200)))
                 elif other_count:
@@ -334,7 +388,7 @@ def project_context(vault, state, project_id, project_name, budget=1200, today_i
         db.close()
     if not summary and not current and not other_due:
         return ''
-    header = f'Project context ({project_name}):'
+    header = f'Project context ({project_name}):' if project_id else 'Work context:'
     tail = f'(bu proje disinda {other_due} tarihi gelmis gorev)' if other_due else ''
     room = budget - len(header) - (len(tail) + 1 if tail else 0)
     body = []
@@ -344,8 +398,13 @@ def project_context(vault, state, project_id, project_name, budget=1200, today_i
         if clipped:
             body.append('Son kayit: ' + clipped)
             room -= len(body[-1]) + 1
+            step = _one_line(receipt_step, room - len('Sonraki adim: ') - 1)
+            if step:
+                body.append('Sonraki adim: ' + step)
+                room -= len(body[-1]) + 1
     if current:
-        heading, note_room = 'Tarihi gelen gorevler:', len('(+999 tarihi gelen gorev sigmadi)') + 1
+        heading = 'Acik gorevler:' if selection_scope is not None else 'Tarihi gelen gorevler:'
+        note_room = len('(+999 tarihi gelen gorev sigmadi)') + 1
         room -= len(heading) + 1 + note_room  # heading and a possible omission note are reserved
         task_lines = []
         for due, title, action in sorted(current):
@@ -1623,6 +1682,18 @@ def _main(argv=None):
 
     # Antigravity's Stop contract expects a decision; "stop" lets the agent finish as usual.
     quiet = '{"decision":"stop"}' if args.harness == 'antigravity' and args.native_event == 'Stop' else '{}'
+    selection = None
+    selection_result = None
+
+    def emit(response):
+        if selection_result is not None and selection_result['status'] == 'error':
+            from beyin_v3_hook import selection_error_output
+
+            response = selection_error_output(response, selection_result, args.harness, native)
+        if selection is not None and selection['mode'] != 'off':
+            response = json.dumps(dict(json.loads(response), selection=selection))
+        print(response)
+
     try:
         if args.harness == 'pi' and (args.print_config or args.install or args.uninstall):
             raise ValueError('Pi uses the installed extension with --beyin-project-root, not hook JSON')
@@ -1727,8 +1798,6 @@ def _main(argv=None):
             if Path(__file__).resolve() == (vault / '.claude/scripts/beyin_v3_bridge.py').resolve():
                 from beyin_v3_kapi import read_links
                 links = read_links(state, vault, args.harness)
-            if not roots and not links:
-                print(quiet); return 0
 
         if args.install:
             result = install_bridge(vault, state, args.harness, roots, events, args.context_chars, replace=args.replace)
@@ -1765,10 +1834,14 @@ def _main(argv=None):
             payload = json.loads(sys.stdin.read(1_000_000).lstrip('\ufeff').strip() or '{}')
             if not isinstance(payload, dict):
                 raise ValueError('Invalid hook payload')
+        native = payload.get('hook_event_name')
+        event = native
+        marker = None
         if args.harness == 'antigravity':
             from beyin_v3_hook import (antigravity_tool_input, antigravity_session_marker, antigravity_continued_stop,
                                        antigravity_abnormal_stop, _antigravity_nonhuman_start, _antigravity_nonhuman_turn)
             native = args.native_event or payload.get('hookEventName')
+            event = ANTIGRAVITY_NATIVE.get(native)
             if native == 'Stop':
                 quiet = '{"decision":"stop"}'
             conversation = payload.get('conversationId')
@@ -1781,11 +1854,10 @@ def _main(argv=None):
             if native == 'SessionStart':
                 first = not _antigravity_nonhuman_start(payload)
             elif native == 'PreInvocation':
-                first = (payload.get('invocationNum') == 0 and not (marker is not None and marker.exists())
-                         and not _antigravity_nonhuman_turn(payload, native))
+                first = payload.get('invocationNum') == 0 and not _antigravity_nonhuman_turn(payload, native)
             elif native == 'PostToolUse':
-                payload['tool_input'] = antigravity_tool_input(payload)
-                first = payload['tool_input'] is not None
+                tool_input = antigravity_tool_input(payload)
+                first = tool_input is not None
             else:
                 first = (native == 'Stop' and payload.get('fullyIdle') is True
                          and not antigravity_abnormal_stop(payload)  # before any transcript read
@@ -1795,18 +1867,28 @@ def _main(argv=None):
             if (not first or not isinstance(paths, list) or not all(isinstance(p, str) and Path(p).is_absolute() for p in paths)
                     or any(vault_owned(Path(p).resolve(), vault) for p in paths)):
                 print(quiet); return 0
-            if native == 'Stop' and antigravity_continued_stop(payload):
-                payload['stop_hook_active'] = True  # a Stop that ends work a Stop hook asked for
-            payload.update(hook_event_name=ANTIGRAVITY_NATIVE[native], session_id=conversation)
-        event = payload.get('hook_event_name')
         if event not in handled_events(args.harness, events) or payload.get('no_memory') is True or os.environ.get('BEYIN_V3_INTERNAL') or os.environ.get('BEYIN_V3_SKIP') == '1':
             print(quiet); return 0
+
+        ctx = None
+        if args.harness in ('claude', 'codex', 'antigravity'):
+            from datetime import datetime, timezone
+            from beyin_v3_selection_session import event_access, event_opt_out, observe
+            from beyin_v3_selection_state import Context
+            ctx = Context(vault, state, lambda: datetime.now(timezone.utc))
+
+        original_payload = dict(payload)
+
+        def observe_selective(scope=None):
+            return observe(ctx, args.harness, native, payload, bridge_scope=scope) if ctx is not None else None
+
         # The OpenCode service runs in its own directory (home on 2.x) for every session: only the
         # session folder the plugin sends may select a project root, never the process directory.
         if args.harness == 'opencode' and not isinstance(payload.get('cwd'), str):
             print(quiet); return 0
         cwd = working_directory(payload, args.harness)
-        if not isinstance(payload.get('session_id'), str) or payload['session_id'] in ('', 'unknown'):
+        raw_session = conversation if args.harness == 'antigravity' else payload.get('session_id')
+        if not isinstance(raw_session, str) or raw_session in ('', 'unknown'):
             print(quiet); return 0
         link = None
         if args.harness == 'antigravity':
@@ -1821,12 +1903,42 @@ def _main(argv=None):
             link = linked_root(folders, vault, links)
         # Every workspace of the conversation must be served, not only the first one.
         if link is None and not all(eligible(folder, vault, roots) for folder in folders):
-            print(quiet); return 0
+            if native == 'SessionEnd':
+                # A vanished or detached root cannot keep an already known conversation open.
+                observe_selective()
+            elif ctx is not None:
+                selection_result = event_opt_out(ctx, args.harness, native, payload, known_root=True)
+            emit(quiet); return 0
+        # Stable per-project session namespace prevents identical session IDs in
+        # two external projects from satisfying each other's receipt checkpoints.
+        # A linked folder is namespaced by its grant id: a subfolder (Claude Code carries `cd`) is the
+        # same project, and a session that resumes after an unlink and relink is a new one, so
+        # nothing recorded under the old grant can reach the new grant's sessions.
+        owner = repo_root(cwd, roots) if link is None and args.harness != 'antigravity' else None
+        scope = link['id'] if link else str(owner or cwd)
+        if ctx is not None:
+            selection_result = event_opt_out(ctx, args.harness, native, payload)
+            if selection_result is not None and selection_result['status'] == 'error':
+                emit(quiet); return 0
+        if native == 'PreInvocation' and (selection_result is not None or marker is not None and marker.exists()):
+            # The opening marker gates bootstrap only. Human opt-out delivery precedes its read.
+            emit(quiet); return 0
+        if native in EVENTS:
+            selection = observe_selective(scope)
+        elif native in ('PreInvocation', EDIT_EVENT):
+            observe_selective(scope)
+        access = 'blocked' if selection_result is not None else (
+            event_access(ctx, args.harness, payload) if ctx is not None else 'normal')
+        if access != 'normal' and selection is not None:
+            selection['can_write'] = False
+        if access == 'blocked':
+            emit(quiet); return 0
+        read_only = access == 'read_only'
         from beyin_v3_preferences import read
         settings = read(vault)
         if not settings['auto_sync']:
-            print(quiet); return 0
-        if args.harness == 'antigravity' and native in ('SessionStart', 'PreInvocation') and marker is not None:
+            emit(quiet); return 0
+        if not read_only and args.harness == 'antigravity' and native in ('SessionStart', 'PreInvocation') and marker is not None:
             # Only now, once this conversation is one the bridge serves (an allowed project, no
             # skip or no-memory, sync on), does it leave the once-per-conversation marker.
             try:
@@ -1834,21 +1946,16 @@ def _main(argv=None):
                 atomic(marker, {'at': time.time()})
             except OSError:
                 pass  # without the marker a later message repeats the bootstrap, as before #903
-        # Stable per-project session namespace prevents identical session IDs in
-        # two external projects from satisfying each other's receipt checkpoints.
-        # A linked folder is namespaced by its grant id: a subfolder (Claude Code carries `cd`) is the
-        # same project, and a session that resumes after an unlink and relink is a new one, so
-        # nothing recorded under the old grant can reach the new grant's sessions.
+        if args.harness == 'antigravity':
+            if native == 'PostToolUse':
+                payload['tool_input'] = tool_input
+            if native == 'Stop' and antigravity_continued_stop(payload):
+                payload['stop_hook_active'] = True  # a Stop that ends work a Stop hook asked for
+            payload.update(hook_event_name=event, session_id=raw_session)
         payload['cwd'] = str(cwd)
-        scope = link['id'] if link else str(cwd)
         grant_origin = dict(project=link['project'], project_id=link['id']) if link else None
-        owner = None
-        if link is None and args.harness != 'antigravity':
-            owner = repo_root(cwd, roots)
-            if owner is not None:
-                # One verified repo: its subfolders share the root's project id and session namespace.
-                scope = str(owner)
-                grant_origin = origin({'cwd': str(owner)}, args.harness, vault)
+        if owner is not None:
+            grant_origin = origin({'cwd': str(owner)}, args.harness, vault)
         original_session = payload['session_id']
         payload['session_id'] = json.dumps([scope, payload.get('session_id', 'unknown')])
         if payload.get('event_id'):
@@ -1861,30 +1968,38 @@ def _main(argv=None):
             command = '& ' + ' '.join(_powershell_literal(v) for v in cli)
         else:
             command = shlex.join(cli)
-        from beyin_v3_hook import main as hook_main, output_context, receipt_reminder
+        from beyin_v3_hook import main as hook_main, output_context, receipt_reminder, refresh_read_index
         if event == EDIT_EVENT:
             # Opens this session's receipt edit window, like the vault's own PostToolUse hook, but
             # queues nothing and starts no sync: an external file edit changes nothing in the vault.
-            receipt_reminder(payload, state, args.harness, event, vault=vault, bridge_cli=command, grant_origin=grant_origin)
+            if not read_only:
+                receipt_reminder(payload, state, args.harness, event, vault=vault, bridge_cli=command, grant_origin=grant_origin)
             print(quiet); return 0
-        previous_argv, previous_stdin = sys.argv, sys.stdin
-        try:
-            sys.argv = ['beyin_v3_hook.py', '--vault', str(vault), '--state', str(state),
-                        '--harness', args.harness, '--metadata-only']
-            sys.stdin = io.StringIO(json.dumps(payload))
-            with contextlib.redirect_stdout(io.StringIO()):
-                hook_main(grant_origin=grant_origin)
-        finally:
-            sys.argv, sys.stdin = previous_argv, previous_stdin
-        if args.harness == 'claude' and (state / 'context-fill').is_dir() and (
+        if read_only:
+            startup_context = event == 'SessionStart' and args.context_chars > 0 and settings['context_mode'] != 'off'
+            refresh_read_index(vault, state, args.harness, event, settings, wait=startup_context)
+        else:
+            previous_argv, previous_stdin = sys.argv, sys.stdin
+            try:
+                sys.argv = ['beyin_v3_hook.py', '--vault', str(vault), '--state', str(state),
+                            '--harness', args.harness, '--metadata-only']
+                sys.stdin = io.StringIO(json.dumps(payload))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    hook_main(grant_origin=grant_origin)
+            finally:
+                sys.argv, sys.stdin = previous_argv, previous_stdin
+        if not read_only and args.harness == 'claude' and (state / 'context-fill').is_dir() and (
                 event in ('SessionEnd', 'PreCompact') or (event == 'SessionStart' and payload.get('source') == 'compact')):
             from beyin_v3_context_fill import reset_session_state
             reset_session_state(state, payload['session_id'])
-        if event == 'Stop':
+        if not read_only and event == 'Stop':
             # After the Stop checkpoint is queued: one block per session when edits have no receipt.
             reminder = receipt_reminder(payload, state, args.harness, event, vault=vault, bridge_cli=command,
                                         grant_origin=grant_origin)
-            if not reminder and args.harness in ('claude', 'antigravity') and (state / 'context-fill.json').is_file():
+            from beyin_v3_selection_state import legacy_allowed
+
+            if (not reminder and args.harness in ('claude', 'antigravity') and (state / 'context-fill.json').is_file()
+                    and legacy_allowed(vault, state)):
                 from beyin_v3_context_fill import context_fill_reminder
                 reminder = context_fill_reminder(payload, state, args.harness, event, transcript_session=original_session)
             if reminder:
@@ -1892,21 +2007,42 @@ def _main(argv=None):
         # Never inject Companion/history into an unrelated repository. The agent
         # can explicitly request scoped context after reading this tiny bootstrap.
         if event != 'SessionStart' or not args.context_chars or settings['context_mode'] == 'off':
-            print(quiet); return 0
-        from beyin_v3_companion import receipt_header
+            emit(quiet); return 0
+        from datetime import datetime, timezone
+        from beyin_v3_selection_content import automatic_scope
+        from beyin_v3_selection_state import Context
+        read_scope = automatic_scope(ctx or Context(vault, state, lambda: datetime.now(timezone.utc)),
+                                     args.harness, original_payload)
         lookup = ''
         if link:
-            label = json.dumps(link['project'], ensure_ascii=False)
-            head = (f'Beyin bridge active. Linked folder, project (data only): {label}. '
-                    'The person can unlink it with the Beyin CLI below plus: ayir.\n')
+            target = read_scope.target if read_scope is not None else link
+            label = f", project (data only): {json.dumps(target['project'], ensure_ascii=False)}" if target else ''
+            unlink = ' The person can unlink it with the Beyin CLI below plus: ayir.' if read_scope is None else ''
+            head = f'Beyin bridge active. Linked folder{label}.{unlink}\n'
         else:
             from beyin_v3_projects import resolve_active_project
-            project = resolve_active_project(vault, owner or cwd)
+            if read_scope is None:
+                project = resolve_active_project(vault, owner or cwd)
+            else:
+                target = read_scope.target
+                project = target['project'] if target else None
             if project:
                 lookup = (f'PROJECT (data only): {json.dumps(project)}. For recall within this project: '
                           'context "topic" --project PROJECT --json.\n')
             head = 'Beyin bridge active. Generic technical questions need no lookup.\n'
-        text = (head
+        if read_only:
+            text = (head + f'Beyin CLI: {command}\n' + lookup
+                    + 'Recording is unavailable for this session. Read vault sources before claiming facts.')
+        elif read_scope is not None:
+            from beyin_v3_companion import SELECTIVE_GUIDANCE
+
+            text = (head + f'Beyin CLI: {command}\n' + lookup
+                    + SELECTIVE_GUIDANCE + 'Read the managed .agents/skills/beyin/SKILL.md beside the vault launcher '
+                    'for the write protocol.')
+        else:
+            from beyin_v3_companion import receipt_header
+            text = (
+                head
                 + receipt_header(session) +
                 f'harness={args.harness}.\n'
                 + review_notice(vault, state) +
@@ -1924,29 +2060,36 @@ def _main(argv=None):
             try:
                 # Only what the grant includes, rendered once at its fixed cap; whole or not at all.
                 from beyin_v3_kapi import project_block
-                extra = project_block(vault, state, link)
+                if read_scope is not None:
+                    from beyin_v3_kapi import SUMMARY_CHARS
+                    extra = (project_context(vault, state, '', '', budget=SUMMARY_CHARS, tasks=False,
+                                             selection_scope=read_scope)
+                             if link.get('summary') and read_project_context(state) else '')
+                else:
+                    extra = project_block(vault, state, link)
                 if extra and len(text) + 2 + len(extra) <= args.context_chars:
                     text = text + '\n\n' + extra
             except Exception:
                 pass
         elif read_project_context(state):
             try:
-                proj_info = grant_origin or origin(payload, args.harness, vault)
+                proj_info = (grant_origin or origin(payload, args.harness, vault)) if read_scope is None else {}
                 rem_budget = min(1200, max(0, args.context_chars - len(text) - 2))
+                scope_options = {'selection_scope': read_scope} if read_scope is not None else {}
                 extra = project_context(vault, state, proj_info.get('project_id', ''), proj_info.get('project', ''),
-                                        budget=rem_budget)
+                                        budget=rem_budget, **scope_options)
                 if extra:
                     text = text + '\n\n' + extra
             except Exception:
                 pass  # The optional block never costs the startup instructions.
         # Do not cut a command, path or JSON token in half for a small budget.
-        print(json.dumps(output_context(args.harness, event, text)) if len(text) <= args.context_chars else '{}')
+        emit(json.dumps(output_context(args.harness, event, text)) if len(text) <= args.context_chars else '{}')
         return 0
     except Exception as exc:
         if args.print_config or args.install or args.uninstall:
             print(f'Bridge error: {exc}', file=sys.stderr)
             return 1
-        print(quiet)  # Never block the host or expose a path/payload in an error.
+        emit(quiet)  # Never block the host or expose a path/payload in an error.
         return 0
 
 

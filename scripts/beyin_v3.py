@@ -1965,9 +1965,14 @@ OBSERVATION_USAGE = ("observation usage: add --type tendency|reaction|correction
                      "[--session SESSION] [--harness HARNESS] | list [--all] | approve ID --confirm CODE | reject ID --reason TEXT")
 
 
-def parser(note_namespace=None, is_json=False, embedded=True):
+def parser(note_namespace=None, is_json=False, embedded=True, *, restricted=False):
     class ResultParser(argparse.ArgumentParser):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, allow_abbrev=not restricted, **kwargs)
+
         def error(self, message):
+            if restricted:
+                raise ArgumentParsingError("invalid_request")
             # argparse assigns the root command before parsing the subparser.
             # The shared namespace also covers unknown options reported by root.
             if (self.prog.endswith((" receipt-forget-preview", " receipt-forget")) or
@@ -2005,6 +2010,7 @@ def parser(note_namespace=None, is_json=False, embedded=True):
     root.add_argument("--state", type=Path, help="Local state directory outside the vault")
     root.add_argument("--json", action="store_true", help="Format output as JSON")
     sub = root.add_subparsers(dest="command", required=True)
+    sub.add_parser("selective-write", help="Read a selective recording request from UTF-8 stdin")
     sub.add_parser("init", help="Initialize local state; installs no hooks or services")
     sync_parser = sub.add_parser("sync", help="Reconcile Markdown sources into local state")
     sync_parser.add_argument("--full", action="store_true",
@@ -2146,6 +2152,8 @@ def parser(note_namespace=None, is_json=False, embedded=True):
     ingest.add_argument("--file", default="-", help="JSON input path, or - for stdin")
     note = sub.add_parser("note-create", help="Create a semantic Markdown source without overwriting")
     note.add_argument("--file", default="-", help="JSON {source, text, metadata}")
+    note.add_argument("--until-today", action="store_true",
+                      help="Set preference_until to the start of the next local day")
     note.add_argument("--idempotency-key", help="Optional retry key (1-128 of A-Z a-z 0-9 _ -), bound to this exact request")
     note.add_argument("--evidence-ref", action="append", dest="evidence_refs", help="Existing vault source path backing the note; repeatable")
     note_read = sub.add_parser("note-read", help="Read a human Markdown source and its byte SHA-256")
@@ -2414,14 +2422,141 @@ def print_error(error, stream, embedded=False):
         print(json.dumps(error, ensure_ascii=True), file=stream)
 
 
-def main(argv=None, return_result=False, outside_check=True):
+def _unused_spelling(selection, roots, command_args, force_read_only):
+    """True only for an installation that never used selective recording.
+
+    Without --vault the required-option usage error comes first and nothing is opened.
+    """
+    if '--vault' not in roots and command_args[:1] != [selection.COMMAND] and not force_read_only:
+        return True
+    raw_vault = roots.get('--vault')
+    if (force_read_only or command_args[:1] == [selection.COMMAND]
+            or not isinstance(raw_vault, str) or not raw_vault.strip()):
+        return False
+    try:
+        vault = Path(raw_vault).expanduser().absolute()
+        raw_state = roots.get('--state')
+        state = (Path(raw_state).expanduser().absolute() if isinstance(raw_state, str) and raw_state.strip()
+                 else Path(default_state(vault)))
+        return selection.never_configured(vault, state)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def main(argv=None, return_result=False, outside_check=True, *, force_read_only=False):
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    restricted = False
+    if args_list not in (["-h"], ["--help"]):
+        sys.dont_write_bytecode = True
+        selection = None
+        try:
+            _ensure_scripts_path()
+            import beyin_v3_selection as selection
+        except Exception as exc:
+            # A deliberately standalone legacy CLI has no runtime to import. Preserve its
+            # existing diagnostics only if both explicit roots prove it never used selection.
+            clean_legacy = False
+            # The installed entry puts --json before the command.
+            command_at = 5 if args_list[4:5] == ['--json'] else 4
+            if (isinstance(exc, ModuleNotFoundError) and exc.name == 'beyin_v3_selection'
+                    and len(args_list) > command_at and args_list[0] == '--vault' and args_list[2] == '--state'
+                    and not args_list[command_at].startswith('-')
+                    and 'selective-write' not in args_list and not force_read_only):
+                try:
+                    vault, state = map(Path, args_list[1:4:2])
+                    if (vault.is_absolute() and state.is_absolute() and vault.is_dir()
+                            and vault == vault.resolve() and state == state.resolve()
+                            and not state_inside_vault(state, vault)):
+                        for path in (vault / '.beyin-note-write', state / 'selective'):
+                            try:
+                                path.lstat()
+                            except FileNotFoundError:
+                                continue
+                            break
+                        else:
+                            clean_legacy = True
+                except (OSError, ValueError, RuntimeError):
+                    pass
+            if not clean_legacy:
+                result = {'status': 'error', 'reason': 'config_error', 'notify': False, 'target_kind': 'none'}
+                if return_result:
+                    return result, 1
+                print(json.dumps(result))
+                return 1
+        if selection is not None:
+            queue_args, display = selection.queue_display_args(args_list)
+            roots, command_args, json_count, invalid = selection.source_roots(queue_args)
+            human_queue = '--human' in display and '--json' not in display
+            if command_args[:1] == ['mutation-queue']:
+                json_count = display.count('--json')
+                invalid |= display.count('--human') > 1
+            else:
+                probe_args = [arg for arg in args_list if arg != '--human'] if human_queue else args_list
+                roots, command_args, json_count, invalid = selection.source_roots(probe_args)
+                if command_args[:1] != ['doctor']:
+                    roots, command_args, json_count, invalid = selection.source_roots(args_list)
+            if (not force_read_only and not invalid and json_count <= 1
+                    and '--vault' not in roots and command_args[:1] == ['note-read']):
+                # The missing option is known without opening paths or parsing the note argument.
+                result = {'status': 'usage_error', 'error': 'NoteUsageError',
+                          'message': 'the following arguments are required: --vault'}
+                if return_result:
+                    return result, 64
+                print_error(result, sys.stdout)
+                return 64
+            try:
+                vault = selection.safe_root(roots.get('--vault'))
+                raw_state = roots.get('--state')
+                state = selection.safe_root(raw_state if raw_state is not None else str(default_state(vault)))
+                if not vault.is_dir() or state_inside_vault(state, vault):
+                    raise ValueError
+                ctx = selection.cli_context(vault, state)
+                selection_view = selection.inspect_state(ctx)
+                mode = selection_view['mode']
+            except (OSError, ValueError, RuntimeError):
+                if not _unused_spelling(selection, roots, command_args, force_read_only):
+                    return selection.cli_response(selection.cli_error('config_error'), embedded=return_result)
+                # A path spelling without selective identity keeps the old diagnostics.
+                ctx, mode, selection_view = None, 'legacy', None
+            restricted = force_read_only or mode not in ('legacy', 'off')
+            selected = command_args[:1] == [selection.COMMAND]
+            if restricted and command_args[:1] == ['mutation-queue']:
+                result = (selection._queue_result('invalid_request') if invalid or json_count > 1 else
+                          selection.queue_cli(ctx, mode, command_args[1:], sys.stdin, read_only=force_read_only))
+                if not return_result and human_queue:
+                    utf8_output()
+                return selection.queue_cli_response(result, embedded=return_result, human=human_queue)
+            if restricted and command_args[:1] == ['doctor'] and human_queue and not return_result:
+                from beyin_entry import human_result, print_human
+
+                result, code = main(probe_args, return_result=True, outside_check=outside_check,
+                                    force_read_only=force_read_only)
+                print_human(human_result(result, 'doctor'))
+                return code
+            if restricted or selected:
+                managed = (selection.managed_json_command(command_args)
+                           if mode == 'on' and not force_read_only and not invalid and json_count <= 1 else None)
+                if managed:
+                    result = selection.managed_cli_stdin(ctx, managed, sys.stdin,
+                                                         dry_run='--dry-run' in command_args[1:])
+                    return selection.cli_response(result, embedded=return_result)
+                refused = selection.cli_gate(mode, command_args, view=selection_view,
+                                             invalid=invalid or json_count > 1)
+                if refused is not None:
+                    return selection.cli_response(refused, embedded=return_result)
+                if selected:
+                    if force_read_only or set(roots) != {'--vault', '--state'} or json_count != 1:
+                        return selection.cli_response(selection.cli_error(), embedded=return_result)
+                    return selection.cli_response(selection.cli_stdin(ctx, sys.stdin), embedded=return_result)
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8-sig")
-    args_list = list(sys.argv[1:] if argv is None else argv)
     args = argparse.Namespace()
-    argument_parser = parser(note_namespace=args, is_json="--json" in args_list, embedded=return_result)
+    argument_parser = parser(note_namespace=args, is_json="--json" in args_list,
+                             embedded=return_result, restricted=restricted)
     try:
         args = argument_parser.parse_args(args_list, namespace=args)
+        if restricted and args.command == "context":
+            args.no_sync = True
         receipt_flags = args.command == "receipt" and any(
             getattr(args, name) is not None for name in ("event_id", "summary", "summary_file", "ref", "link", "session", "evidence", "reason"))
         if receipt_flags:
@@ -2462,6 +2597,8 @@ def main(argv=None, return_result=False, outside_check=True):
             if args.since is not None and args.until is not None and recap_bounds_inverted(args.since, args.until):
                 args.usage_error("argument --since: must not be after --until")
     except ArgumentParsingError as exc:
+        if restricted:
+            return selection.cli_response(selection.cli_error(), embedded=return_result)
         error = {"error": "SystemExit", "message": str(exc)}
         if return_result:
             return error, 2
@@ -2475,12 +2612,15 @@ def main(argv=None, return_result=False, outside_check=True):
         return 64
     state = sync = doctor_index_damage = None
     try:
-        vault = args.vault.expanduser().resolve()
-        if not vault.is_dir():
-            raise ValueError("--vault must be an existing directory")
-        state = (args.state.expanduser() if args.state else default_state(vault)).resolve()
-        if state_inside_vault(state, vault):
-            raise ValueError("--state must be outside the vault")
+        if restricted:
+            vault, state = ctx.vault, ctx.state
+        else:
+            vault = args.vault.expanduser().resolve()
+            if not vault.is_dir():
+                raise ValueError("--vault must be an existing directory")
+            state = (args.state.expanduser() if args.state else default_state(vault)).resolve()
+            if state_inside_vault(state, vault):
+                raise ValueError("--state must be outside the vault")
         read_only_context = args.command == "context" and args.no_sync
         context_selftest = args.command == "selftest" and args.mode == "context"
         if args.command == "selftest" and args.budget is not None and (not context_selftest or args.budget < 0):
@@ -2498,7 +2638,7 @@ def main(argv=None, return_result=False, outside_check=True):
         # Before any index, engine or queue is opened; after the bytecode switch, since the check
         # imports runtime modules (a dry-run checkpoint must not leave a cache behind).
         # The local web page is the owner's own door, like Yakala: it passes outside_check=False.
-        inputs, policy = refuse_outside_secret(args, receipt_flags, vault, state) if outside_check else ({}, None)
+        inputs, policy = refuse_outside_secret(args, receipt_flags, vault, state) if outside_check and not restricted else ({}, None)
 
         def request_json(filename):
             return inputs.pop("--file") if "--file" in inputs else read_json(filename)
@@ -2522,7 +2662,11 @@ def main(argv=None, return_result=False, outside_check=True):
                 raise ValueError("--also requires local context with a positional query")
             if len(args.also) != 1 or not args.also[0].strip():
                 raise ValueError("--also accepts one nonempty alternate query")
-        sync = load_sync()(vault, state) if args.command in ("sync", "recover-views", "recap", "journey", "receipt", "task-update", "note-create", "note-read", "note-edit", "homepage-create", "task-create", "context", "jev-review", "jev-answer", "jev-memory", "history") and not read_only_context or (args.command == "observation" and args.action in ("approve", "reject")) else None
+        selected_reader = restricted and args.command in ("note-read", "recap", "journey", "history")
+        if selected_reader:
+            sync = load_sync().reader(load_engine().MemoryStore(state, vault, read_only=True))
+        elif args.command in ("sync", "recover-views", "recap", "journey", "receipt", "task-update", "note-create", "note-read", "note-edit", "homepage-create", "task-create", "context", "jev-review", "jev-answer", "jev-memory", "history") and not read_only_context or (args.command == "observation" and args.action in ("approve", "reject")):
+            sync = load_sync()(vault, state)
         if sync is not None and policy:
             sync.secret_policy = policy
         if writes_source(args) and write_log_client() is not None:
@@ -2538,9 +2682,12 @@ def main(argv=None, return_result=False, outside_check=True):
             engine = load_engine() if not context_selftest and not skill_plan and args.command not in ("parts", "jev", "project-scope", "ingest-server", "bridge", "chat-trace", "mutation-queue", "devices", "workspace", "lint", "moc", "triage", "feedback", "checkpoint", "session-writes", "session-undo", "receipt-forget-preview", "receipt-forget") else None
             database = state / "memory.sqlite3"
             doctor_without_index = read_only_doctor and not (database.exists() or database.is_symlink())
-            if engine and not doctor_without_index:
+            # Owner preferences never read the index; a selective run must not require one.
+            ledger_reader = restricted and (args.command in ('observation', 'preferences')
+                                             or args.command == 'learn' and not read_only_review)
+            if engine and not doctor_without_index and not ledger_reader:
                 try:
-                    store = engine.MemoryStore(state, vault, read_only=read_only_context or read_only_doctor or read_only_review)
+                    store = engine.MemoryStore(state, vault, read_only=restricted or read_only_context or read_only_doctor or read_only_review)
                 except ValueError as exc:
                     # A database file that exists but was never initialized is reported like a
                     # missing index; doctor must not create the schema to answer.
@@ -2912,13 +3059,12 @@ def main(argv=None, return_result=False, outside_check=True):
                       **done}
             for filename in ("hook-health.json", "hook-error.json", "receipt-gaps.json"):
                 result[filename] = doctor_state_json(state / filename, damaged)
-            # A note kept private through a non-standard spelling (#963) is named by `sync`, where the
-            # user fixes it; doctor output reaches agents, so it carries only the count, not the path.
+            # Apply the same privacy filter as other copies of sync warnings.
             last_sync = (result["hook-health.json"] or {}).get("sync") if isinstance(result["hook-health.json"], dict) else None
             if isinstance(last_sync, dict) and isinstance(last_sync.get("warnings"), list):
                 kept, withheld = engine.agent_sync_warnings(last_sync["warnings"])
+                last_sync["warnings"] = kept
                 if withheld:
-                    last_sync["warnings"] = kept
                     last_sync["privacy_frontmatter_count"] = withheld
             try:  # information only (#1085): whether Hermes can serve the local CLI/TUI
                 local_context = json.loads((state / 'hermes-local-context.json').read_text(encoding='utf-8'))
@@ -3259,6 +3405,13 @@ def main(argv=None, return_result=False, outside_check=True):
                     result['supersedes'] = load_sync().reader(store).supersedes_health()
             except Exception as exc:
                 result['supersedes'] = {'status': 'unavailable', 'error': type(exc).__name__}
+            # Invalid timed metadata is advisory and leaves the source in the index.
+            result['timed_preferences'] = {'invalid_count': 0, 'invalid': [], 'truncated': False}
+            try:
+                if store is not None:
+                    result['timed_preferences'] = load_sync().reader(store).timed_health()
+            except Exception as exc:
+                result['timed_preferences'] = {'status': 'unavailable', 'error': type(exc).__name__}
             # Information only: a note's own review_at date has come; never raises the doctor status.
             try:
                 if store is not None:
@@ -3330,9 +3483,10 @@ def main(argv=None, return_result=False, outside_check=True):
             try:
                 _ensure_scripts_path()
                 import beyin_v3_mutation as mutation
-                result['mutation_queue'] = mutation.doctor(state)
+                result['mutation_queue'] = mutation.doctor(state, vault=vault)
             except Exception as exc:
-                result['mutation_queue'] = {'status': 'unavailable', 'error': type(exc).__name__}
+                result['mutation_queue'] = ({'status': 'unavailable', 'reason': 'config_error'} if restricted else
+                                            {'status': 'unavailable', 'error': type(exc).__name__})
             try:
                 _ensure_scripts_path()
                 import beyin_v3_usage as usage
@@ -3472,14 +3626,17 @@ def main(argv=None, return_result=False, outside_check=True):
                           chat_trace.configure(state, args.action == 'on'))
         elif args.command in ("sync", "recover-views"):
             recover = getattr(args, "recover_views", False) or args.command == "recover-views"
-            result = sync.sync(full=getattr(args, "full", False), recover_views=recover)
+            if restricted:
+                result = sync.sync_existing(full=args.full)
+            else:
+                result = sync.sync(full=getattr(args, "full", False), recover_views=recover)
         elif args.command == "recap":
             human = args.human and not args.json
             is_daily_human = human and args.since is None and args.until is None
             days = (1 if is_daily_human else 7) if args.days is None else args.days
             if not 1 <= days <= 366 or not 1 <= args.limit <= 100:
                 raise ValueError('recap days must be 1..366 and limit must be 1..100')
-            refreshed = sync.sync(index_only=human)
+            refreshed = {} if restricted else sync.sync(index_only=human)
             from beyin_v3_projections import is_receipt_view_conflict
             source_conflicts = [c for c in refreshed.get('conflicts', []) if not is_receipt_view_conflict(c)]
             if source_conflicts:
@@ -3589,7 +3746,7 @@ def main(argv=None, return_result=False, outside_check=True):
         elif args.command == "journey":
             if args.months is not None and not 1 <= args.months <= 120:
                 raise ValueError('journey months must be 1..120')
-            refreshed = sync.sync(index_only=True)
+            refreshed = {} if restricted else sync.sync(index_only=True)
             from beyin_v3_projections import is_receipt_view_conflict
             source_conflicts = [c for c in refreshed.get('conflicts', []) if not is_receipt_view_conflict(c)]
             if source_conflicts:
@@ -3647,7 +3804,9 @@ def main(argv=None, return_result=False, outside_check=True):
                 validated = []
                 for index, record in enumerate(payload):
                     try:
-                        validated.append(store._validate(record))
+                        valid = store._validate(record)
+                        engine.check_timed_write(valid)
+                        validated.append(valid)
                     except Exception as exc:
                         exc.batch_ingest = {"failed_index": index, "written_ids": []}
                         raise
@@ -3699,6 +3858,8 @@ def main(argv=None, return_result=False, outside_check=True):
             result = sync.note_edit(note_request(args.file, args, request_json))
         elif args.command == "note-create":
             payload = note_request(args.file, args, request_json)
+            if "until_today" in payload:
+                raise ValueError("until_today is a command-line flag (--until-today)")
             source = payload.get("source")
             if not isinstance(source, str) or not source.strip():
                 raise ValueError("note-create requires 'source' (string path)")
@@ -3708,7 +3869,8 @@ def main(argv=None, return_result=False, outside_check=True):
                 raise ValueError("note-create 'metadata' must be a JSON object")
             result = sync.note_create(source, body, metadata,
                                       idempotency_key=payload.get("idempotency_key"),
-                                      evidence_refs=payload.get("evidence_refs"))
+                                      evidence_refs=payload.get("evidence_refs"),
+                                      until_today=args.until_today)
         elif args.command == "homepage-create":
             _ensure_scripts_path()
             from beyin_v3_homepages import create
@@ -3745,7 +3907,7 @@ def main(argv=None, return_result=False, outside_check=True):
                         "BEYIN_V3_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "PI_SESSION_ID", "CODEX_THREAD_ID"
                     ) if os.environ.get(name)}
                     session = usage.session_key(identities.pop()) if len(identities) == 1 else None
-                result = usage.record_feedback(state, args.target, args.verdict, session=session)
+                result = usage.record_feedback(state, args.target, args.verdict, session=session, vault=vault)
 
         elif args.command == "goal":
             from beyin_v3_checkpoint import goal_setting, session_goal
@@ -3776,7 +3938,7 @@ def main(argv=None, return_result=False, outside_check=True):
             if args.status is not None and not args.list:
                 raise ValueError("--status filters --list")
             if args.enable or args.disable:
-                result = mutation.set_enabled(state, args.enable)
+                result = mutation.set_enabled(state, args.enable, vault=vault)
             elif args.enqueue:
                 payload = request_json(args.file)
                 if not isinstance(payload, dict):
@@ -3787,13 +3949,13 @@ def main(argv=None, return_result=False, outside_check=True):
                 # The engine is built only after the switch and queue checks, so an off queue opens nothing.
                 result = mutation.replay_mutations(vault, state, on_write=lambda: mark_session_edit(state, vault))
             elif args.clear_applied:
-                result = mutation.clear_applied(state)
+                result = mutation.clear_applied(state, vault=vault)
             elif args.retry or args.dismiss:
-                result = mutation.resolve(state, args.retry or args.dismiss, retry=bool(args.retry))
+                result = mutation.resolve(state, args.retry or args.dismiss, retry=bool(args.retry), vault=vault)
             elif args.list:
-                result = mutation.list_mutations(state, status=args.status)
+                result = mutation.list_mutations(state, status=args.status, vault=vault)
             else:
-                result = mutation.status(state)
+                result = mutation.status(state, vault=vault)
         elif args.command == "devices":
             _ensure_scripts_path()
             import beyin_v3_devices as devices_mod
@@ -4026,7 +4188,7 @@ def main(argv=None, return_result=False, outside_check=True):
         elif args.command == "history":
             # History is source-verified, so refresh first like context: an edit
             # made just before this command must not hide the audit trail.
-            refreshed = sync.sync()
+            refreshed = {} if restricted else sync.sync()
             if refreshed.get('status') == 'conflict':
                 raise RuntimeError('History blocked: source sync conflict. Run sync with the same vault/state to inspect and reconcile source issues, then retry history.')
             result = sync.store.history(args.record_id)
@@ -4059,7 +4221,7 @@ def main(argv=None, return_result=False, outside_check=True):
                 shown = recent_receipts(db, days=7, limit=100, vault=vault, include_session=True,
                                         source_allowed=source_filter(vault, state))
             result = learning_review(vault, shown)
-            if result['pending'] or result['missing_label']:
+            if not restricted and (result['pending'] or result['missing_label']):
                 result['next_step'] = ('Beyanları kaynaklarından doğrulayın. Kalıcıysa aynı kapsamdaki kavram '
                                        'notunu güncelleyin veya oluşturun. Eski iş kaydını değiştirmeyin. '
                                        'Kullanıcı hakkındaki çıkarımlar ayrıca onay gerektirir.')
@@ -4107,7 +4269,7 @@ def main(argv=None, return_result=False, outside_check=True):
         elif args.command == "moc":
             _ensure_scripts_path()
             import beyin_v3_lint as linter
-            result = linter.manage(vault, "moc", folder=args.folder, moc_file=args.file)
+            result = linter.manage(vault, "moc", folder=args.folder, moc_file=args.file, state=state)
         else:
             payload = request_json(args.file)
             if not isinstance(payload, dict):
@@ -4154,6 +4316,9 @@ def main(argv=None, return_result=False, outside_check=True):
             print(json.dumps(result, ensure_ascii=True, indent=2))
         return exit_code
     except Exception as exc:
+        if restricted:
+            reason = 'invalid_request' if isinstance(exc, (ValueError, ArgumentParsingError)) else 'internal_error'
+            return selection.cli_response(selection.cli_error(reason), embedded=return_result)
         # No traceback or raw input dump: callers retain their local source files.
         error = {"error": type(exc).__name__, "message": str(exc)}
         if args.command in ("receipt-forget", "receipt-forget-preview"):

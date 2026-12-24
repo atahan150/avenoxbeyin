@@ -394,13 +394,16 @@ class CopyTest(IndexedVault):
     def test_two_windows_keep_each_others_lines(self):
         errors = []
 
-        def many():
+        from v3_selection_helpers import max_active, shares
+
+        def many(calls):
             try:
-                for _ in range(15):
+                for _ in range(calls):
                     hatirla.settle(self.state, hatirla.reserve(self.state, self.result), hatirla.COPIED)
             except Exception as exc:  # pragma: no cover - reported below
                 errors.append(exc)
-        threads = [threading.Thread(target=many) for _ in range(3)]
+        # 45 copies from three windows by default, from the active budget otherwise.
+        threads = [threading.Thread(target=many, args=(calls,)) for calls in shares(45, max_active(3))]
         for thread in threads:
             thread.start()
         for thread in threads:

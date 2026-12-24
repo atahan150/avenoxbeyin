@@ -40,6 +40,11 @@ _MODULE_DIR = str(Path(__file__).resolve().parent)
 if _MODULE_DIR not in sys.path:
     sys.path.insert(0, _MODULE_DIR)
 
+import beyin_v3_timed as _timed  # noqa: E402  (stdlib-only; bound now, while the folder is importable)
+
+# Manual reads can inspect any resolved scope. None is the unscoped automatic case.
+MANUAL_READ = object()
+
 # Frontmatter keys other tools write instead of updated_at, in precedence order.
 RECENCY_ALIASES = ("updated", "modified", "last_modified", "date_modified")
 
@@ -343,12 +348,24 @@ def agent_sync_warnings(warnings):
     A privacy_refused warning names a note sync refused because its visibility or trust value
     could not be applied (`visibility: gizli`, a nested `visibility:`): the user most likely
     meant to hide it. It stays in the list, counted and actionable, without its path.
+
+    Timed-preference warnings are represented by one count, without paths or reasons.
     """
-    warnings = list(warnings or [])
-    kept = [w for w in warnings if not (isinstance(w, dict) and w.get("kind") == "privacy_frontmatter")]
-    withheld = len(warnings) - len(kept)
-    kept = [{key: value for key, value in w.items() if key != "source"}
-            if isinstance(w, dict) and w.get("kind") == "privacy_refused" else w for w in kept]
+    kept = []
+    withheld = timed_count = 0
+    for warning in warnings or []:
+        kind = warning.get("kind") if isinstance(warning, dict) else None
+        if kind == "privacy_frontmatter":
+            withheld += 1
+        elif kind == "timed_preference":
+            count = warning.get("count")
+            timed_count += count if type(count) is int and count > 0 else 1
+        elif kind == "privacy_refused":
+            kept.append({key: value for key, value in warning.items() if key != "source"})
+        else:
+            kept.append(warning)
+    if timed_count:
+        kept.append({"kind": "timed_preference", "count": timed_count})
     return kept, withheld
 
 
@@ -698,7 +715,8 @@ def resolve_supersedes(records):
     A reference that resolves to the note itself retires nothing and is reported (#206).
     Untrusted notes neither retire nor are counted as targets. An edge on a supersedes cycle
     (A->B->...->A) retires nothing either: applying it would silently retire every member, so
-    it is reported with the other dead references instead.
+    it is reported with the other dead references instead. References from a note with timed
+    preference metadata are reported without being resolved.
     """
     trusted = [record for record in records if isinstance(record, dict) and _trusted_record(record)]
     by_id = {record.get("id"): record for record in trusted if isinstance(record.get("id"), str)}
@@ -718,6 +736,10 @@ def resolve_supersedes(records):
         if isinstance(values, str):
             values = [values]
         if not isinstance(values, list):
+            continue
+        if _timed.is_timed(record):
+            dead.extend({"id": record.get("id"), "source": record.get("source", ""), "value": raw,
+                         "reason": _timed.REASON_SUPERSEDES} for raw in values)
             continue
         for raw in values:
             key = _supersedes_key(raw)
@@ -748,6 +770,20 @@ def resolve_supersedes(records):
         else:
             retired.add(target["id"])
     return retired, dead
+
+
+def check_timed_write(record: dict) -> None:
+    """Refuse a managed write whose timed-preference keys break the contract.
+
+    Every managed write path calls this (note-create, note-edit, ingest, task update, the
+    queue); ``_validate`` does not, because the sync scanner must keep a bad hand-written note
+    indexed. The reason is a fixed string and never carries the offending value.
+    """
+    reason = _timed.contract_error(record)
+    if reason is None and _timed.is_timed(record) and record.get("supersedes"):
+        reason = _timed.REASON_SUPERSEDES
+    if reason is not None:
+        raise ValueError(reason)
 
 
 _WIKI_LINK = re.compile(r"\[\[([^\[\]\n]+)\]\]")
@@ -1025,6 +1061,7 @@ def read_project_scopes(vault_root):
 # record_scope result for a folder named only by a skipped scope entry: equal to no project
 # and never None, so it can neither join a project nor the shared scope.
 BLOCKED_SCOPE = object()
+_UNREAD_SCOPES = object()
 
 
 def record_scope(record, scopes):
@@ -1043,6 +1080,99 @@ def record_scope(record, scopes):
         if source.startswith(folder + "/"):
             return name if len(folder) > blocked else BLOCKED_SCOPE
     return BLOCKED_SCOPE if blocked >= 0 else None
+
+
+def preference_scope_value(record: dict, scopes: dict | None) -> str | None:
+    """Resolve the display scope without allowing a project name to break a label."""
+    if scopes is BLOCKED_SCOPE:
+        return None
+    project = record_scope(record, scopes if scopes is not None else {"folders": ()})
+    if project is BLOCKED_SCOPE:
+        return None
+    if project is None:
+        return "global"
+    if any(ch in "[]\u2028\u2029" or unicodedata.category(ch).startswith("C") for ch in project):
+        return None
+    return "project:" + project
+
+
+def override_links(candidates: list[dict], eligible: list[dict], scopes: dict | None,
+                   superseded: frozenset = frozenset(), *, scoped=None) -> dict[str, str]:
+    """Resolve explicit links from read-gated timed candidates to permanent preferences."""
+    targets = {unicodedata.normalize("NFC", r[_timed.OVERRIDE_KEY]): []
+               for r in candidates if isinstance(r.get(_timed.OVERRIDE_KEY), str)
+               and r.get("preference_scope") is not None}
+    if not targets:
+        return {}
+    for record in eligible:
+        source = record.get("source")
+        if not isinstance(source, str):
+            continue
+        source = unicodedata.normalize("NFC", source)
+        if source in targets:
+            targets[source].append(record)
+    permanent = {path: matches[0] for path, matches in targets.items() if len(matches) == 1
+                 and matches[0].get("kind") == "preference" and not _timed.is_timed(matches[0])
+                 and matches[0]["id"] not in superseded}
+    links = {}
+    for record in candidates:
+        path = record.get(_timed.OVERRIDE_KEY)
+        target = permanent.get(unicodedata.normalize("NFC", path)) if isinstance(path, str) else None
+        if target is not None:
+            scope = scoped(target) if scoped else preference_scope_value(target, scopes)
+            if scope is not None and scope == record.get("preference_scope"):
+                links[record["id"]] = target["id"]
+    return links
+
+
+class _TimedRead:
+    """The instant and lazily loaded project scopes for one timed-preference read."""
+
+    def __init__(self, vault_root, now, project):
+        self.vault_root = vault_root
+        self.now = _timed.utc_now() if now is None else now
+        self.project = project
+        self.scopes = _UNREAD_SCOPES
+        self.automatic = getattr(project, 'record_scope', None)
+
+    def overrides(self, candidates, eligible, superseded):
+        return override_links(candidates, eligible, None if self.automatic else self.project_scopes(),
+                              superseded, scoped=self.automatic)
+
+    def project_scopes(self):
+        if self.scopes is _UNREAD_SCOPES:
+            try:
+                self.scopes = read_project_scopes(self.vault_root)
+            except ValueError:
+                if self.project is MANUAL_READ:
+                    raise
+                self.scopes = BLOCKED_SCOPE
+        return self.scopes
+
+    def scoped_record(self, record):
+        """Return the permitted record with an explicit identity for an active preference."""
+        state = _timed.timed_state(record, self.now)
+        if state in ("expired", "invalid"):
+            return None
+        if self.automatic:
+            scope = self.automatic(record)
+            if scope is None:
+                return None
+            return dict(record, preference_scope=scope) if state == "active" else record
+        if state != "active":
+            return record
+        try:
+            scopes = self.project_scopes()
+        except ValueError:
+            # An unscoped read can still return permanent notes from a damaged map.
+            self.scopes = scopes = BLOCKED_SCOPE
+        scope = preference_scope_value(record, scopes)
+        if scope is None:
+            return None
+        if (self.project is not MANUAL_READ and scope != "global"
+                and (self.project is None or scope != f"project:{self.project}")):
+            return None
+        return dict(record, preference_scope=scope)
 
 
 def workspace_read_grant(record, project, scopes):
@@ -2073,6 +2203,11 @@ class MemoryStore:
 
     def context_for(self, harness, query, **kwargs):
         if kwargs.get("strict") is True and self.STRICT_PASSAGES and not kwargs.get("list_mode"):
+            if kwargs.get("now") is None:
+                kwargs["now"] = _timed.utc_now()  # reuse this instant if passage retrieval falls back
+            timed_project = kwargs.get("timed_project", MANUAL_READ)
+            # Share the lazy scope lookup with the note-level fallback.
+            kwargs["timed_project"] = self._timed_read(kwargs["now"], timed_project)
             try:
                 if _MODULE_DIR not in sys.path:
                     sys.path.insert(0, _MODULE_DIR)
@@ -2205,9 +2340,17 @@ class MemoryStore:
 
     def ingest(self, record):
         self._require_writable()
+        from beyin_v3_notes import vault_locked
+        from beyin_v3_selection import cli_context, legacy_write_reason, LegacyWriteDenied, managed_import, require_legacy
+        if reason := legacy_write_reason(self.vault_root, self.state_dir):
+            if reason == 'config_error':
+                raise LegacyWriteDenied(reason)
+            return managed_import(cli_context(self.vault_root, self.state_dir), record)
         record = self._validate(record)
+        check_timed_write(record)
         payload = _json(record)
-        with self._connect() as db:
+        with vault_locked(self.vault_root), self._connect() as db:
+            require_legacy(self.vault_root, self.state_dir)
             db.execute("BEGIN IMMEDIATE")
             old = db.execute("SELECT payload FROM records WHERE id=?", (record["id"],)).fetchone()
             if old:
@@ -2218,11 +2361,19 @@ class MemoryStore:
                 db.execute("INSERT INTO events(event_type,record_id,revision,record) VALUES ('ingest',?,?,?)", (record["id"], record["revision"], payload))
         return record
 
-    def update_task(self, id, expected_revision, changes):
+    def update_task(self, id, expected_revision, changes, *, selection=None):
         self._require_writable()
+        from beyin_v3_notes import vault_locked
+        from beyin_v3_selection import cli_context, managed_ingress, require_legacy
+        if selection is not None:
+            return managed_ingress(cli_context(self.vault_root, self.state_dir), 'task_update',
+                                   {'selection': selection, 'id': id, 'expected_revision': expected_revision,
+                                    'changes': changes})
+        require_legacy(self.vault_root, self.state_dir)
         if not isinstance(changes, dict) or {"id", "revision"} & changes.keys():
             raise ValueError("id and revision cannot be changed")
-        with self._connect() as db:
+        with vault_locked(self.vault_root), self._connect() as db:
+            require_legacy(self.vault_root, self.state_dir)
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT payload FROM records WHERE id=?", (id,)).fetchone()
             if not row:
@@ -2233,6 +2384,7 @@ class MemoryStore:
             record.update(changes)
             record["revision"] = expected_revision + 1
             record = self._validate(record)
+            check_timed_write(record)
             db.execute("UPDATE records SET payload=? WHERE id=?", (_json(record), id))
             db.execute("INSERT INTO events(event_type,record_id,revision,record) VALUES ('update',?,?,?)", (id, record["revision"], _json(record)))
         return record
@@ -2281,8 +2433,22 @@ class MemoryStore:
                 for row in rows if effective_visibility(record := json.loads(row[4])) in allowed and
                 row[0] > quarantined.get(record.get("source"), 0) and not _untrusted(record)]
 
-    def submit_receipt(self, event_id, summary, refs, harness, links=None):
+    def submit_receipt(self, event_id, summary, refs, harness, links=None, *, selection=None):
         self._require_writable()
+        from beyin_v3_notes import vault_locked
+        from beyin_v3_selection import cli_context, legacy_write_reason, managed_ingress
+
+        if selection is not None:
+            if links is not None or not isinstance(selection, dict) or harness != selection.get('harness'):
+                raise ReceiptConflict('invalid_request')
+            return managed_ingress(cli_context(self.vault_root, self.state_dir), 'receipt',
+                                   {'selection': selection, 'event_id': event_id, 'summary': summary, 'refs': refs})
+
+        def require_legacy():
+            if reason := legacy_write_reason(self.vault_root, self.state_dir):
+                raise ReceiptConflict(reason)
+
+        require_legacy()
         if not isinstance(event_id, str) or not event_id.strip():
             raise ValueError("event_id required")
         if not isinstance(summary, str) or not summary.strip():
@@ -2299,7 +2465,8 @@ class MemoryStore:
                 raise ValueError("links must be http(s) URLs without spaces or credentials")
             event["links"] = list(links)
         payload = _json(event)
-        with self._connect() as db:
+        with vault_locked(self.vault_root), self._connect() as db:
+            require_legacy()
             db.execute("BEGIN IMMEDIATE")
             if receipt_forgotten(self.vault_root, hashlib.sha256(event_id.encode('utf-8')).hexdigest()):
                 raise ReceiptConflict('Receipt was explicitly forgotten')
@@ -2313,13 +2480,16 @@ class MemoryStore:
             db.execute("INSERT OR IGNORE INTO receipts VALUES (?,?)", (event_id, payload))
         return dict(event, id=event_id, status="succeeded")
 
-    def retrieve(self, query, project=None, audience="internal", statuses=None, limit=5, budget_chars=8000, strict=False, today=None, explicit=False, share="top", list_mode=False, also=None, near_name=False, term_dictionary=False):
+    def retrieve(self, query, project=None, audience="internal", statuses=None, limit=5,
+                 budget_chars=8000, strict=False, today=None, explicit=False, share="top", list_mode=False,
+                 also=None, near_name=False, term_dictionary=False, *, now=None, timed_project=MANUAL_READ):
         # explicit=True is the `beyin.py context` command: see the unscoped explicit rules below.
         return self._retrieve(query, project, audience, statuses, limit, budget_chars, strict=strict, today=today,
                               explicit=explicit, share=share, list_mode=list_mode, also=also, near_name=near_name,
-                              term_dictionary=term_dictionary)
+                              term_dictionary=term_dictionary, now=now, timed_project=timed_project)
 
-    def candidates(self, query, project=None, audience="internal", statuses=None, limit=32, strict=False, today=None):
+    def candidates(self, query, project=None, audience="internal", statuses=None, limit=32,
+                   strict=False, today=None, *, now=None, timed_project=MANUAL_READ, timed_gate=True):
         """Bounded eligible candidates before any final context packing.
 
         Callers must build separately bounded provider cards and pack final output.
@@ -2328,15 +2498,20 @@ class MemoryStore:
         if type(limit) is not int or not 0 <= limit <= 128:
             raise ValueError("candidate limit must be 0..128")
         return self._retrieve(query, project, audience, statuses, limit, 0,
-                              strict=strict, candidate_only=True, today=today)
+                              strict=strict, candidate_only=True, today=today, now=now,
+                              timed_project=timed_project, timed_gate=timed_gate)
 
-    def snapshot_context(self, audience="internal", budget_chars=6000, limit=5, project=None, today=None):
+    def snapshot_context(self, audience="internal", budget_chars=6000, limit=5, project=None,
+                         today=None, *, now=None, timed_project=MANUAL_READ):
         """Explicit bounded current-state snapshot; normal empty queries abstain."""
         return self._retrieve("", project=project, audience=audience, statuses=("active", "waiting", "inbox"),
-                              limit=limit, budget_chars=budget_chars, snapshot=True, today=today)
+                              limit=limit, budget_chars=budget_chars, snapshot=True, today=today,
+                              now=now, timed_project=timed_project)
 
-    def due_tasks_context(self, audience="internal", budget_chars=1500, limit=5, project=None, today=None):
+    def due_tasks_context(self, audience="internal", budget_chars=1500, limit=5, project=None,
+                          today=None, *, now=None, timed_project=MANUAL_READ):
         """Bounded due task snapshot when ambient snapshot is skipped."""
+        now = _timed.utc_now() if now is None else now
         if audience not in ("public", "internal", "private"):
             raise ValueError("invalid audience")
         today_iso = str(today)[:10] if today else date.today().isoformat()
@@ -2350,12 +2525,14 @@ class MemoryStore:
         if not records:
             return pack_context([], limit, budget_chars)
         superseded = self._superseded_ids()
-        eligible, stale_count = self._eligible(audience=audience, project=project, records=records)
+        eligible, stale_count = self._eligible(audience=audience, project=project, records=records,
+                                              now=now, timed_project=timed_project)
         due_records = [r for r in eligible if r["id"] not in superseded]
         due_records.sort(key=lambda r: (str(r.get("due_at", ""))[:10], r.get("id", "")))
         return pack_context(due_records, limit, budget_chars, stale_count)
 
-    def source_snapshot(self, source_names, audience="internal", budget_chars=3000, source_directory=None, text_transform=None):
+    def source_snapshot(self, source_names, audience="internal", budget_chars=3000, source_directory=None,
+                        text_transform=None, *, now=None, timed_project=MANUAL_READ):
         """Return a bounded, source-verified continuity set in requested order."""
         if (not isinstance(source_names, (list, tuple)) or
                 not all(isinstance(name, str) and name and "/" not in name and "\\" not in name
@@ -2364,6 +2541,7 @@ class MemoryStore:
             raise ValueError("invalid source snapshot request")
         if audience not in ("public", "internal", "private"):
             raise ValueError("invalid audience")
+        timed_read = self._timed_read(now, timed_project)
         allowed = {"public"} if audience == "public" else {"public", "internal"} if audience == "internal" else {"public", "internal", "private"}
         # Decode only rows that can match; the full Python gates below still decide.
         # Markdown-owned records: sync writes markdown_sources(id, source) in the same
@@ -2401,6 +2579,9 @@ class MemoryStore:
             name = Path(source).name
             if name not in candidates:
                 continue
+            record = timed_read.scoped_record(record)
+            if record is None:
+                continue
             try:
                 self._source(source)
                 actual = hashlib.sha256((self.vault_root / source).read_bytes()).hexdigest()
@@ -2419,7 +2600,10 @@ class MemoryStore:
                 missing.append(name)
                 continue
             record = min(candidates[name], key=lambda item: item[:3])[3]
-            chosen.append({key: record[key] for key in ("id", "source", "title", "kind", "status", "updated_at") if key in record})
+            keys = ("id", "source", "title", "kind", "status", "updated_at")
+            if _timed.UNTIL_KEY in record:
+                keys += (_timed.UNTIL_KEY, "preference_scope")
+            chosen.append({key: record[key] for key in keys if key in record})
             text = record.get("text", "")
             chosen[-1]["text"] = text_transform(name, text) if text_transform else text
         result = {"records": chosen, "citations": [{"id": record["id"], "source": record["source"]} for record in chosen],
@@ -2721,15 +2905,21 @@ class MemoryStore:
         from beyin_v3_homepages import project_records
         return project_records(self, records, self._records() if available is None else available)
 
-    def _eligible(self, audience="internal", project=None, rejected_only=False, records=None, max_read=None):
+    def _timed_read(self, now=None, timed_project=MANUAL_READ):
+        if isinstance(timed_project, _TimedRead):
+            return timed_project
+        return _TimedRead(self.vault_root, now, timed_project)
+
+    def _eligible(self, audience="internal", project=None, rejected_only=False, records=None,
+                  max_read=None, *, now=None, timed_project=MANUAL_READ, timed_gate=True):
         """Visibility, trust, project and source-freshness gates shared by every retrieval path.
 
-        rejected_only inverts the rejection gate alone, for rejected_matches: the same
-        scope applies to history that is looked up but never delivered. records lets a
+        rejected_only selects rejected matches without applying the timed gate: the same
+        explicit scope applies to history that is looked up but never delivered. records lets a
         caller narrow the returned set. Homepage dependencies are resolved against
         the full index, never just that subset. Ordinary subsets need no table scan.
-        max_read bounds the bytes the freshness gate reads in total; past it the gate
-        raises ReadBudgetExceeded instead of returning a partial answer.
+        The web views opt out of the timed gate. max_read bounds the bytes the freshness
+        gate reads in total. Past it, the gate raises ReadBudgetExceeded.
         """
         if audience not in ("public", "internal", "private"):
             raise ValueError("invalid audience")
@@ -2739,8 +2929,14 @@ class MemoryStore:
         else:
             records = self._homepage_policy(records)
         allowed = {"public"} if audience == "public" else {"public", "internal"} if audience == "internal" else {"public", "internal", "private"}
-        # Read only for an explicit project: the per-turn hook path passes none.
-        scopes = read_project_scopes(self.vault_root) if project is not None else None
+        timed_read = None
+        if timed_gate and not rejected_only:
+            timed_read = self._timed_read(now, timed_project)
+        scopes = None
+        if timed_read is not None and timed_read.automatic:
+            project = None  # A name or a request cannot grant or veto automatic scope.
+        if project is not None:
+            scopes = timed_read.project_scopes() if timed_read else read_project_scopes(self.vault_root)
         eligible = []
         stale_count = 0
         remaining = max_read
@@ -2750,8 +2946,21 @@ class MemoryStore:
                 continue
             if effective_visibility(record) not in allowed or _untrusted(record) or _rejected_inference(record) != rejected_only:
                 continue
+            if timed_read is not None:
+                record = timed_read.scoped_record(record)
+                if record is None:
+                    continue
+                if timed_read.automatic and timed_read.project.shared_rules(record):
+                    # A partial rules document has different source offsets. Its vetted
+                    # items are delivered by the opening, never as searchable excerpts.
+                    if timed_read.project.rules(record.get("text", "")) != record.get("text", ""):
+                        continue
             if project is not None:
-                if scopes is None:
+                if scopes is BLOCKED_SCOPE:
+                    # A broken map can grant no folder or workspace membership.
+                    if record.get("project") != project:
+                        continue
+                elif scopes is None:
                     if record.get("project") != project and not workspace_read_grant(record, project, scopes):
                         continue
                 else:
@@ -2792,7 +3001,12 @@ class MemoryStore:
             return set()
         return resolve_supersedes(records)[0]
 
-    def _retrieve(self, query, project=None, audience="internal", statuses=None, limit=5, budget_chars=8000, snapshot=False, strict=False, candidate_only=False, today=None, explicit=False, share="top", list_mode=False, also=None, near_name=False, term_dictionary=False):
+    def _retrieve(self, query, project=None, audience="internal", statuses=None, limit=5,
+                  budget_chars=8000, snapshot=False, strict=False, candidate_only=False, today=None,
+                  explicit=False, share="top", list_mode=False, also=None, near_name=False, term_dictionary=False,
+                  *, now=None, timed_project=MANUAL_READ, timed_gate=True):
+        if timed_gate and now is None:
+            now = _timed.utc_now()
         if audience not in ("public", "internal", "private"):
             raise ValueError("invalid audience")
         if (not isinstance(query, str) or type(limit) is not int or limit < 0
@@ -2805,8 +3019,11 @@ class MemoryStore:
             raise ValueError("also requires a nonempty alternate for explicit local context")
         if term_dictionary and (type(term_dictionary) is not bool or not explicit or strict or snapshot):
             raise ValueError("term_dictionary requires explicit non-strict local context")
+        if timed_gate:
+            timed_project = self._timed_read(now, timed_project)
         records = self._records()
-        eligible, stale_count = self._eligible(audience, project, records=records)
+        eligible, stale_count = self._eligible(audience, project, records=records, now=now,
+                                              timed_project=timed_project, timed_gate=timed_gate)
         superseded = self._superseded_ids(records)
         allowed_statuses = _allowed_statuses(statuses)
         if strict:
@@ -2873,14 +3090,18 @@ class MemoryStore:
             cache.save()
         if candidate_only:
             return [record for _, record in ranked[:limit]]
+        ranked_records = [record for _, record in ranked]
+        overrides = {}
+        if timed_gate and any(_timed.OVERRIDE_KEY in r for r in ranked_records):
+            overrides = timed_project.overrides(ranked_records, eligible, superseded)
         if list_mode:
             scored = [dict(record, score=round(float(weight), 3)) for weight, record in ranked]
             result = pack_list_context(scored, limit=limit, budget_chars=budget_chars, stale_count=stale_count,
-                                       query=query, project=project, terms=terms)
+                                       query=query, project=project, terms=terms, overrides=overrides)
         else:
-            result = pack_context([record for _, record in ranked], limit, budget_chars, stale_count,
+            result = pack_context(ranked_records, limit, budget_chars, stale_count,
                                   query=query, project=project, share=share,
-                                  scores=[score for score, _ in ranked])
+                                  scores=[score for score, _ in ranked], overrides=overrides)
         diagnostics = [(primary_query, primary_typos, "corrected_terms")]
         if multi:
             diagnostics.append((also, alternate_typos, "also_corrected_terms"))
@@ -3175,6 +3396,9 @@ class PackedContext(dict):
     re-pack for the hook envelope from the originals instead of clipping a clip, and a
     source dropped there returns its share to the better sources. `wider` holds the wider
     version of a record (see pack_widened) that a later pack may use if its budget has room.
+    `overrides` links timed preferences to permanent ones, and `replaced` holds the
+    permanent sources that may return if a smaller envelope cannot deliver the timed choice.
+    `alternatives` holds the remaining ranked timed records and their scores for that retry.
     """
     sources = ()
     wider = {}
@@ -3184,6 +3408,22 @@ class PackedContext(dict):
     project = None
     share = "top"
     scores = None
+    overrides = {}
+    replaced = {}
+    alternatives = {}
+
+    def fallback_ids(self):
+        return ({r["id"] for r in self.replaced.values()} |
+                {r["id"] for group in self.alternatives.values() for r, _ in group})
+
+
+def delivery_choices(context, record, score=None):
+    """Retry only the selected group's remaining matches, then its original target."""
+    yield record, score
+    yield from getattr(context, "alternatives", {}).get(record["id"], ())
+    fallback = getattr(context, "replaced", {}).get(record["id"])
+    if fallback is not None:
+        yield fallback, score
 
 
 def _locate_matching_passage(text, query, project=None):
@@ -3379,7 +3619,7 @@ def _list_snippet(text, query=None, max_chars=LIST_SNIPPET_CHARS, project=None, 
 
 
 def pack_list_context(records, limit=20, budget_chars=8000, stale_count=0, query=None, project=None,
-                      *, snippet_chars=LIST_SNIPPET_CHARS, terms=None):
+                      *, snippet_chars=LIST_SNIPPET_CHARS, terms=None, overrides=None):
     """Pack compact candidate records up to `limit` independently of full-text `budget_chars` (#974).
 
     Heavy index bookkeeping and redundant top-level citations are omitted because every record
@@ -3390,12 +3630,22 @@ def pack_list_context(records, limit=20, budget_chars=8000, stale_count=0, query
         raise ValueError("invalid budget")
     if type(snippet_chars) is not int or snippet_chars <= 0:
         raise ValueError("invalid snippet budget")
+    if not overrides:
+        return _pack_list_once(records, limit, budget_chars, stale_count, query, project, snippet_chars, terms)
+    query = _override_inputs(query, overrides)
+    terms = _override_inputs(terms, overrides)
+    return _settle(records, overrides, lambda arranged: _pack_list_once(
+        arranged, limit, budget_chars, stale_count, query, project, snippet_chars, terms))
+
+
+def _pack_list_once(records, limit, budget_chars, stale_count, query, project, snippet_chars, terms):
     selected, sources = [], []
     used, clipped_any = 0, False
     for record in records[:limit]:
         raw_text = record.get("text", "")
         match_terms = terms[record["id"]] if isinstance(terms, dict) else terms
-        snippet, snippet_clipped = _list_snippet(raw_text, query=query, max_chars=snippet_chars,
+        wording = query[record["id"]] if isinstance(query, dict) else query
+        snippet, snippet_clipped = _list_snippet(raw_text, query=wording, max_chars=snippet_chars,
                                                  project=project, terms=match_terms)
         is_truncated = bool(snippet_clipped or record.get("text_truncated"))
         score_raw = record.get("score")
@@ -3415,6 +3665,9 @@ def pack_list_context(records, limit=20, budget_chars=8000, stale_count=0, query
             item["status"] = record["status"]
         if record.get("project"):
             item["project"] = record["project"]
+        if _timed.UNTIL_KEY in record and "preference_scope" in record:
+            item[_timed.UNTIL_KEY] = record[_timed.UNTIL_KEY]
+            item["preference_scope"] = record["preference_scope"]
         selected.append(item)
         sources.append(record)
         clipped_any = clipped_any or is_truncated
@@ -3436,8 +3689,91 @@ def pack_list_context(records, limit=20, budget_chars=8000, stale_count=0, query
     return packed
 
 
+def _without_preference_override(record):
+    if _timed.OVERRIDE_KEY not in record:
+        return record
+    return {key: value for key, value in record.items() if key != _timed.OVERRIDE_KEY}
+
+
+def _override_inputs(values, overrides):
+    """Keep the target's own query evidence when available; inherit it for a restored target."""
+    if not isinstance(values, dict):
+        return values
+    values = dict(values)
+    for timed_id, permanent_id in overrides.items():
+        if timed_id in values:
+            values.setdefault(permanent_id, values[timed_id])
+    return values
+
+
+def _settle(records, overrides, pack_once, scores_by_id=None):
+    """Try each group's ranked timed alternatives, then restore the permanent candidate."""
+    positions = {r["id"]: i for i, r in enumerate(records)}
+    by_id = {r["id"]: r for r in records}
+    groups = {}
+    for record in records:
+        ident = record["id"]
+        if ident in overrides:
+            groups.setdefault(overrides[ident], []).append(ident)
+    choices = dict.fromkeys(groups, 0)
+    while True:
+        drop, place, active = set(), {}, {}
+        for permanent_id, timed_ids in groups.items():
+            drop.update(timed_ids)
+            drop.add(permanent_id)
+            choice = choices[permanent_id]
+            if choice < len(timed_ids):
+                timed_id = timed_ids[choice]
+                position = min(positions.get(permanent_id, len(records)), positions[timed_id])
+                place[position] = by_id[timed_id]
+                active[permanent_id] = timed_id
+            elif permanent_id in by_id:
+                place[positions[permanent_id]] = by_id[permanent_id]
+        arranged = [place.get(i, r) for i, r in enumerate(records) if i in place or r["id"] not in drop]
+        packed = pack_once(arranged)
+        shown = {r["id"] for r in packed["records"]}
+        failed = [permanent_id for permanent_id, timed_id in active.items() if timed_id not in shown]
+        if not failed:
+            packed.overrides = overrides
+            packed.replaced = {timed_id: by_id[permanent_id] for permanent_id, timed_id in active.items()
+                               if permanent_id in by_id}
+            packed.alternatives = {}
+            for target, winner in active.items():
+                remaining = groups[target][choices[target] + 1:]
+                if remaining:
+                    packed.alternatives[winner] = tuple(
+                        (by_id[ident], scores_by_id[ident] if scores_by_id else None)
+                        for ident in remaining)
+            return packed
+        for permanent_id in failed:
+            choices[permanent_id] += 1
+
+
 def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None, project=None,
-                 share="top", scores=None, list_mode=False):
+                 share="top", scores=None, list_mode=False, *, overrides=None):
+    """Pack ranked records with any eligible timed alternatives."""
+    if type(limit) is not int or limit < 0 or type(budget_chars) is not int or budget_chars < 0 or type(list_mode) is not bool:
+        raise ValueError("invalid budget")
+    if list_mode:
+        return pack_list_context(records, limit=limit, budget_chars=budget_chars, stale_count=stale_count,
+                                 query=query, project=project, overrides=overrides)
+    if share not in CONTEXT_SHARE_MODES:
+        raise ValueError("share must be 'top' or 'balanced'")
+    if scores is not None and len(scores) != len(records):
+        raise ValueError("scores must match records length")
+    if not overrides:
+        return _pack_once(records, limit, budget_chars, stale_count, query, project, share, scores)
+    scores_by_id = {r["id"]: score for r, score in zip(records, scores)} if scores is not None else None
+    query = _override_inputs(query, overrides)
+
+    def pack_once(arranged):
+        aligned = [scores_by_id[r["id"]] for r in arranged] if scores_by_id is not None else None
+        return _pack_once(arranged, limit, budget_chars, stale_count, query, project, share, aligned)
+
+    return _settle(records, overrides, pack_once, scores_by_id)
+
+
+def _pack_once(records, limit, budget_chars, stale_count, query, project, share, scores):
     """Pack successfully delivered sources, not a prefix of attempted candidates.
 
     An oversized metadata record cannot consume a source slot. Text may be clipped,
@@ -3461,33 +3797,24 @@ def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None,
     Reservations are exact serialized sizes, JSON escaping included, so an admitted
     source is never dropped later and one long note can no longer starve the rest.
     """
-    if type(limit) is not int or limit < 0 or type(budget_chars) is not int or budget_chars < 0 or type(list_mode) is not bool:
-        raise ValueError("invalid budget")
-    if list_mode:
-        return pack_list_context(records, limit=limit, budget_chars=budget_chars, stale_count=stale_count,
-                                 query=query, project=project)
-    if share not in CONTEXT_SHARE_MODES:
-        raise ValueError("share must be 'top' or 'balanced'")
-    if scores is not None and len(scores) != len(records):
-        raise ValueError("scores must match records length")
     if share == "balanced":
         admitted, reserved = [], 0
         for idx, record in enumerate(records):
             if len(admitted) >= limit:
                 break
+            record = _without_preference_override(record)
             citation = {"id": record["id"], "source": record["source"]}
             full = len(_json(record)) + len(_json(citation))
             floor = _clipped_size(record, citation, MIN_CONTEXT_TEXT)
             if reserved + floor > budget_chars:
                 continue
             score = scores[idx] if scores is not None else None
-            admitted.append([record, citation, full, floor, score])
+            admitted.append([record, citation, full, floor, score, idx])
             reserved += floor
         if (scores is not None and len(admitted) >= 2
                 and (not isinstance(query, dict) or query[admitted[0][0]["id"]] == query[admitted[1][0]["id"]])
                 and _dominant_top_score(admitted[0][4], admitted[1][4])):
-            return pack_context(records, limit, budget_chars, stale_count,
-                                query=query, project=project, share="top")
+            return _pack_once(records, limit, budget_chars, stale_count, query, project, "top", scores)
         spare = budget_chars - reserved
         # Iterative water-filling over remaining text room above each record's floor:
         # short notes saturate cleanly and redistribute unused characters to longer notes.
@@ -3522,13 +3849,13 @@ def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None,
         # one loses the window top mode keeps for it, so balanced behaves as top instead.
         if any(item[3] < item[2] and item[3] < _clipped_size(item[0], item[1], BALANCED_MIN_TEXT)
                for item in admitted):
-            return pack_context(records, limit, budget_chars, stale_count,
-                                query=query, project=project, share="top")
+            return _pack_once(records, limit, budget_chars, stale_count, query, project, "top", scores)
     else:
         admitted, reserved, protected = [], 0, 0
         for idx, record in enumerate(records):
             if len(admitted) >= limit:
                 break
+            record = _without_preference_override(record)
             citation = {"id": record["id"], "source": record["source"]}
             full = len(_json(record)) + len(_json(citation))
             floor = _clipped_size(record, citation, MIN_CONTEXT_TEXT)
@@ -3538,7 +3865,7 @@ def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None,
             if reserved + claim > budget_chars - protected:
                 continue
             score = scores[idx] if scores is not None else None
-            admitted.append([record, citation, full, claim, score])
+            admitted.append([record, citation, full, claim, score, idx])
             reserved += claim
             if len(admitted) == 1:
                 keep = max(_clipped_size(record, citation, TOP_CONTEXT_TEXT), int(budget_chars * TOP_CONTEXT_SHARE))
@@ -3550,9 +3877,8 @@ def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None,
             spare -= extra
     selected, citations, sources, selected_scores = [], [], [], []
     used, carry, clipped_any = 0, 0, False
-    for record, citation, full, allocation, score in admitted:
+    for record, citation, full, allocation, score, idx in admitted:
         room = allocation + carry
-        source = record
         if full > room:
             wording = query[record["id"]] if isinstance(query, dict) else query
             record = _clip_to(record, citation, room, query=wording, project=project)
@@ -3562,7 +3888,7 @@ def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None,
         size = len(_json(record)) + len(_json(citation))
         carry = room - size
         selected.append(record)
-        sources.append(source)
+        sources.append(records[idx])
         citations.append(citation)
         selected_scores.append(score)
         clipped_any = clipped_any or bool(record.get("text_truncated"))
@@ -3580,7 +3906,7 @@ def pack_context(records, limit=5, budget_chars=8000, stale_count=0, query=None,
 
 
 def pack_widened(records, wider, limit=5, budget_chars=8000, stale_count=0, *, extensions=None,
-                 query=None, project=None, share="top", scores=None, list_mode=False):
+                 query=None, project=None, share="top", scores=None, list_mode=False, overrides=None):
     """pack_context, then each wholly delivered record may take its wider version (id -> record)
     from the room every record left over, in rank order.
 
@@ -3594,9 +3920,9 @@ def pack_widened(records, wider, limit=5, budget_chars=8000, stale_count=0, *, e
         raise ValueError("invalid budget")
     if list_mode:
         return pack_list_context(records, limit=limit, budget_chars=budget_chars, stale_count=stale_count,
-                                 query=query, project=project)
+                                 query=query, project=project, overrides=overrides)
     packed = pack_context(records, limit, budget_chars, stale_count, query=query, project=project,
-                          share=share, scores=scores)
+                          share=share, scores=scores, overrides=overrides)
     widened, spare, chosen = False, budget_chars - packed["used_chars"], list(records)
     whole = {r["id"] for r, s in zip(packed["records"], packed.sources) if r["text"] == s["text"]}
     for position, record in enumerate(records):
@@ -3605,13 +3931,14 @@ def pack_widened(records, wider, limit=5, budget_chars=8000, stale_count=0, *, e
             continue
         alternatives = broader if isinstance(broader, (list, tuple)) else [broader]
         for alternative in alternatives:
-            extra = len(_json(alternative)) - len(_json(record))
+            extra = (len(_json(_without_preference_override(alternative)))
+                     - len(_json(_without_preference_override(record))))
             if extra <= spare:
                 chosen[position], spare, widened = alternative, spare - extra, True
                 break
     if widened:
         packed = pack_context(chosen, limit, budget_chars, stale_count, query=query, project=project,
-                              share=share, scores=scores)
+                              share=share, scores=scores, overrides=overrides)
     # Optional source/section context spends only what the existing passage
     # policy left over. Reserve every source's original second passage first;
     # a rich first source must not displace a later source's answering passage.
@@ -3621,15 +3948,17 @@ def pack_widened(records, wider, limit=5, budget_chars=8000, stale_count=0, *, e
         extended = False
         for position, record in enumerate(chosen):
             for alternative in extensions.get(record['id'], ()):
-                extra = len(_json(alternative)) - len(_json(record))
+                extra = len(_json(_without_preference_override(alternative))) - len(_json(record))
                 if extra <= spare:
                     chosen[position], spare = alternative, spare - extra
                     extended = True
                     break
         if extended:
             prior = packed
-            packed = pack_context(chosen, len(chosen), budget_chars, stale_count, query=query, project=project,
+            packed = pack_context(chosen, len(chosen), budget_chars, stale_count, query=prior.query, project=project,
                                   share=prior.share, scores=prior.scores)
+            packed.overrides, packed.replaced = prior.overrides, prior.replaced
+            packed.alternatives = prior.alternatives
             packed['omitted_count'] = prior['omitted_count']
             packed['truncated'] = packed['truncated'] or bool(prior['omitted_count'])
     by_id = {r["id"]: r for r in records}
@@ -3691,7 +4020,7 @@ def optional_provider(enabled=False, factory=None):
 # keeps that room. A reader that needs a revision (task-update) reads it with `beyin.py context`.
 # local_feedback is reserved for local votes and can never come from a note.
 _BOOKKEEPING = ("source_sha256", "revision", "created", "modified", "visibility", "supersedes", "workspace_readers",
-                "local_feedback")
+                "local_feedback", _timed.OVERRIDE_KEY)
 _DEFAULTS = {"kind": "note", "facts": {}, "project": None}
 
 
@@ -3706,8 +4035,8 @@ def render_context(context, budget_chars, prefix="", suffix=""):
 
     Return the delivered projection as well so continuity cannot remember an omitted
     source. Auxiliary receipt text yields to complete source identities and citations.
-    The envelope carries _delivery_view records; the projection keeps the full records
-    (clipped like the envelope), since continuity and dedupe identify sources by revision.
+    The envelope carries _delivery_view records. The projection keeps revision and other
+    continuity fields, and sources keep the originals for any later render.
     """
     if type(budget_chars) is not int or budget_chars < 0:
         raise ValueError("invalid budget")
@@ -3715,6 +4044,18 @@ def render_context(context, budget_chars, prefix="", suffix=""):
     sources = getattr(context, "sources", ())
     if len(sources) == len(records) and all(s["id"] == r["id"] for s, r in zip(sources, records)):
         records = list(sources)  # re-clip the envelope from the originals, not from a clip
+    ctx_scores = getattr(context, "scores", None)
+    if ctx_scores is not None and len(ctx_scores) != len(records):
+        ctx_scores = None
+    overrides = getattr(context, "overrides", {})
+    if getattr(context, "replaced", {}) or getattr(context, "alternatives", {}):
+        expanded, scores = [], []
+        for i, record in enumerate(records):
+            score = ctx_scores[i] if ctx_scores is not None else None
+            for candidate, weight in delivery_choices(context, record, score):
+                expanded.append(candidate)
+                scores.append(weight)
+        records, ctx_scores = expanded, scores if ctx_scores is not None else None
     full = {r["id"]: r for r in records}
     wider = getattr(context, "wider", {})
     extensions = getattr(context, "extensions", {})
@@ -3738,15 +4079,13 @@ def render_context(context, budget_chars, prefix="", suffix=""):
     ctx_share = getattr(context, "share", "top")
     if ctx_share not in CONTEXT_SHARE_MODES:
         ctx_share = "top"
-    ctx_scores = getattr(context, "scores", None)
-    if ctx_scores is not None and len(ctx_scores) != len(records):
-        ctx_scores = None
     available = max(0, budget_chars - len(prefix))
     payload_budget = available
     while True:
         packed = pack_widened(records, wider_views, len(records), payload_budget, context.get("stale_count", 0),
                               extensions=extension_views, query=getattr(context, "query", None),
-                              project=getattr(context, "project", None), share=ctx_share, scores=ctx_scores)
+                              project=getattr(context, "project", None), share=ctx_share, scores=ctx_scores,
+                              overrides=overrides)
         packed["omitted_count"] += context.get("omitted_count", 0)
         packed["truncated"] = packed["truncated"] or bool(context.get("truncated"))
         packed.update(extra)
@@ -3755,19 +4094,37 @@ def render_context(context, budget_chars, prefix="", suffix=""):
         if overflow <= 0:
             tail = suffix if len(prefix) + len(text) + len(suffix) <= budget_chars else ""
             delivered = PackedContext(packed, records=[
-                dict(full[r["id"]], **{k: r[k] for k in ("text", "text_truncated") if k in r})
+                dict(_without_preference_override(full[r["id"]]),
+                     **{k: r[k] for k in ("text", "text_truncated") if k in r})
                 for r in packed["records"]])
             delivered.sources = tuple(full[s["id"]] for s in packed.sources)  # a re-render keeps identities
             delivered.wider = dict(wider)
             delivered.extensions = dict(extensions)
-            delivered.query = getattr(context, "query", None)
-            delivered.project = getattr(context, "project", None)
+            delivered.query, delivered.project = packed.query, packed.project
             delivered.share = packed.share
             delivered.scores = packed.scores
-            delivered.evidence = {r['id']: getattr(context, 'evidence', {})[r['id']]
-                                  for r in delivered['records'] if r['id'] in getattr(context, 'evidence', {})}
+            delivered.overrides = packed.overrides
+            delivered.replaced = {ident: full[r["id"]] for ident, r in packed.replaced.items()}
+            delivered.alternatives = {
+                ident: tuple((full[r["id"]], score) for r, score in group)
+                for ident, group in packed.alternatives.items()}
+            evidence = getattr(context, "evidence", {})
+            proof_ids = {r["id"] for r in delivered["records"]} | delivered.fallback_ids()
+            delivered.evidence = {ident: evidence[ident] for ident in proof_ids if ident in evidence}
             return prefix + text + tail, delivered
         if payload_budget == 0:
             # A nonsensically small budget cannot carry even an empty envelope.
             return "", dict(packed, records=[], citations=[], abstained=True, used_chars=0)
         payload_budget = max(0, payload_budget - overflow - 8)
+
+
+# A path-loaded copy must keep its lazily used selective gate importable after the
+# loader restores sys.path. Placed last because beyin_v3_selection imports this runtime.
+# A missing file or an import cycle that is still initializing (beyin_v3_projects imports
+# this module) leaves the later lazy import as before, where any real error still surfaces.
+for _adjacent in ('beyin_v3_notes', 'beyin_v3_selection'):
+    try:
+        __import__(_adjacent)
+    except ImportError:
+        pass
+del _adjacent

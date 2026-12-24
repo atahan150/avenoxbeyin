@@ -27,6 +27,7 @@ if __name__ == "__main__" and sys.path and not getattr(sys.flags, "safe_path", F
         sys.path.append(_folder)
     del _guarded, _folder, _first
 import argparse
+from datetime import datetime, timezone
 import errno
 import hashlib
 import json
@@ -41,6 +42,8 @@ sys.dont_write_bytecode = True
 import time
 import uuid
 EVENTS = {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "PreCompact", "SessionEnd"}
+HARNESSES = ("codex", "claude", "antigravity", "hermes", "opencode", "omp", "kiro", "pi")
+LIFECYCLE_QUEUE = "selective/hook-lifecycle"
 HOOK_BUDGET = 3.8  # seconds; installed POSIX hooks are killed at 5
 SYNC_WAIT = 1.5  # seconds the prompt hook waits for the source sync before reading the last index
 UNMATCHED_SHOWN = 8  # prompt words listed as unmatched (#909); each at most 64 characters
@@ -253,15 +256,37 @@ def permission_refused(exc):
     return exc.errno in PERMISSION_REFUSALS
 
 
-def record_error(state, exc):
+def _legacy_recording(vault, state):
+    """legacy_allowed from the selective state module beside this adapter.
+
+    A copy loaded by file path has no scripts folder on sys.path: the folder is added only
+    for this call. Without the sibling file the installation is mixed and ImportError stays.
+    """
+    folder = os.path.dirname(os.path.abspath(__file__))
+    added = folder not in sys.path and os.path.isfile(os.path.join(folder, "beyin_v3_selection_state.py"))
+    if added:
+        sys.path.append(folder)
+    try:
+        from beyin_v3_selection_state import legacy_allowed
+        return legacy_allowed(vault, state)
+    finally:
+        if added:
+            sys.path.remove(folder)
+
+
+def record_error(state, exc, *, vault=None):
     """hook-error.json is a diagnostic only. A state folder that refuses the write (read-only,
     full disk) must not turn the fail-open handler itself into a traceback (#417)."""
     try:
-        diagnostic = {"at": time.time(), "error": type(exc).__name__}
-        if isinstance(getattr(exc, "beyin_settings_file", None), str):
+        try:
+            legacy = _legacy_recording(vault, state)
+        except ImportError:
+            legacy = False  # A mixed installation cannot establish the mode.
+        diagnostic = {"at": time.time(), "error": type(exc).__name__ if legacy else "hook_error"}
+        if legacy and isinstance(getattr(exc, "beyin_settings_file", None), str):
             diagnostic["file"] = exc.beyin_settings_file
         code = getattr(exc, "errno", None) if isinstance(exc, OSError) else None
-        if type(code) is int:
+        if type(code) is int and (legacy or code in errno.errorcode):
             diagnostic["errno"] = code
         atomic(Path(state) / "hook-error.json", diagnostic)
     except OSError:
@@ -294,6 +319,19 @@ def output_context(harness, event, text):
     return {"injectSteps": [{"ephemeralMessage": text}]} if harness == "antigravity" else {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
 
 
+def selection_error_output(response, result, harness, event):
+    from beyin_v3_selection_result import notice
+
+    output = dict(json.loads(response), selection_result=result)
+    warning = notice(result)
+    if warning:
+        if harness == 'antigravity' and event in ('SessionStart', 'PreInvocation'):
+            output.update(output_context(harness, event, warning))
+        elif harness in ('claude', 'codex'):
+            output['systemMessage'] = warning
+    return json.dumps(output)
+
+
 def quiet(harness, event):
     """The answer that changes nothing: Antigravity's Stop takes a decision, its PreInvocation and
     PostToolUse results take none ({} per its hook contract), and every other client takes {}."""
@@ -305,6 +343,7 @@ OPT_OUT_TAGS = ('[kaydetme]', '[nosave]')
 
 
 def has_opt_out(text):
+    """Recognize the two session tags in a human prompt."""
     folded = text.casefold() if isinstance(text, str) else ''
     return any(tag in folded for tag in OPT_OUT_TAGS)
 
@@ -381,7 +420,7 @@ def goal_context(vault, state, harness, event, payload):
         return ''
 
 
-def receipt_context(vault, state, *, learning_review=None):
+def receipt_context(vault, state, *, learning_review=None, selection_scope=None):
     """The newest receipt by its created_at stamp (#112), read from the runtime index."""
     import sqlite3
     try:
@@ -394,7 +433,11 @@ def receipt_context(vault, state, *, learning_review=None):
     # Short read-only timeout: a busy worker must not push SessionStart past the host limit.
     db = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
     try:
-        found = current_receipt(db, vault, state)
+        if selection_scope is None:
+            found = current_receipt(db, vault, state)
+        else:
+            from beyin_v3_bridge import scoped_receipt
+            found = scoped_receipt(db, vault, state, selection_scope)
     except sqlite3.Error:
         found = None
     finally:
@@ -424,7 +467,7 @@ def receipt_context(vault, state, *, learning_review=None):
         if content != expected:
             content = "[Receipt source differs from index. Showing the indexed summary.]\n" + inert_labels(indexed["summary"])
         else:
-            if learning_review is not None:
+            if selection_scope is None and learning_review is not None:
                 try:
                     from beyin_v3_learning import opening_review
                     if opening_review(vault, state, source, indexed):
@@ -647,16 +690,26 @@ def reminder_opt_out(folder, digest, *, strict=False):
     A pair the reminders wrote names its window, so it is not an opt-out.
     With strict=True, propagate I/O errors other than a missing marker."""
     folder = Path(folder)
+    if strict:
+        try:
+            info = folder.lstat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_reparse_tag', 0):
+            raise OSError("Unverified receipt reminder directory")
 
     def marker_info(suffix):
         try:
-            return os.lstat(folder / (digest + suffix))
+            info = os.lstat(folder / (digest + suffix))
         except FileNotFoundError:
             return None
         except OSError:
             if strict:
                 raise
             return None
+        if strict and (not stat.S_ISREG(info.st_mode) or getattr(info, 'st_reparse_tag', 0)):
+            raise OSError("Unverified receipt reminder marker")
+        return info
 
     if marker_info(".optout") is not None:
         return True
@@ -686,7 +739,9 @@ def _receipt_reminder_result(marker, pending, event, deferred, reason, harness=N
 
 
 def receipt_reminder(payload, state, harness, event, vault=None, bridge_cli=None, *, grant_origin=None):
-    """Track edits and return a one-time Stop block or deferred user-prompt notice.
+    """Track legacy edits and return a one-time Stop block or deferred user-prompt notice.
+
+    A selective session never promotes an edit or an old pending marker into a save prompt.
 
     Installed PostToolUse hooks match Edit|Write|apply_patch|MultiEdit|NotebookEdit for Claude and
     Codex. Known vault-external edits do not mark the session; unknown/pathless
@@ -703,6 +758,10 @@ def receipt_reminder(payload, state, harness, event, vault=None, bridge_cli=None
     the external project, so vault-external edits open the window, and the Stop reasons name
     that command line and note-create instead of a relative `beyin.py`.
     """
+    from beyin_v3_selection_state import legacy_allowed
+
+    if not legacy_allowed(vault, state):
+        return None  # The original adapter handles opt-out before any reminder.
     if harness not in ("claude", "codex", "pi", "antigravity") or event not in ("UserPromptSubmit", "PostToolUse", "Stop"):
         return None
     if os.environ.get("BEYIN_V3_NO_RECEIPT_REMINDER") == "1":
@@ -728,6 +787,10 @@ def receipt_reminder(payload, state, harness, event, vault=None, bridge_cli=None
             if is_synthetic_prompt(payload):
                 return None
             if has_opt_out(prompt_text(payload)):
+                if vault is not None and harness in ('claude', 'codex', 'antigravity'):
+                    from beyin_v3_selection_state import Context, inspect_state
+                    if inspect_state(Context(Path(vault), Path(state), lambda: datetime.now(timezone.utc)))['mode'] != 'legacy':
+                        return None  # Only the original installed event can persist a tag in this vault.
                 folder.mkdir(parents=True, exist_ok=True)
                 optout.touch()
                 done.touch()
@@ -822,7 +885,30 @@ def receipt_reminder(payload, state, harness, event, vault=None, bridge_cli=None
 
 
 def enqueue_event(vault, state, payload, harness, observed=None, at=None, *, grant_origin=None, observed_keys=None):
+    from beyin_v3_selection_state import _directory, _root, legacy_allowed, legacy_write
+
     state = Path(state)
+    if not legacy_allowed(vault, state):
+        if not _root(state) or not _directory(state / 'selective'):
+            return None
+        _directory(state / LIFECYCLE_QUEUE)
+        event = payload.get('hook_event_name')
+        session = payload.get('session_id')
+        if (not isinstance(event, str) or event not in EVENTS or harness not in HARNESSES
+                or not isinstance(session, str) or session in ('', 'unknown')
+                or payload.get('no_memory') is True
+                or event in ('SessionStart', 'UserPromptSubmit') and is_synthetic_prompt(payload)):
+            return None
+        stamp = time.time() if at is None else at
+        if type(stamp) not in (int, float) or not 0 < stamp < 253402300800:
+            return None
+        metadata = {'event': event, 'harness': harness, 'at': stamp,
+                    'session': hashlib.sha256(session.encode('utf-8')).hexdigest()[:24]}
+        identity = payload.get('event_id')
+        if not isinstance(identity, str) or not identity:
+            identity = uuid.uuid4().hex
+        key = hashlib.sha256(('lifecycle:' + identity).encode('utf-8')).hexdigest()
+        return _enqueue_metadata(state, LIFECYCLE_QUEUE, key, metadata)
     metadata = {"event": payload.get("hook_event_name"), "harness": harness,
                 "session": hashlib.sha256(str(payload.get("session_id", "unknown")).encode()).hexdigest()[:24]}
     # Keep a bounded label and opaque identity, never the full project path.
@@ -851,11 +937,18 @@ def enqueue_event(vault, state, payload, harness, observed=None, at=None, *, gra
         metadata['prompted'] = True
     identity = str(payload.get("event_id") or uuid.uuid4().hex)
     key = hashlib.sha256(identity.encode()).hexdigest()
-    path = state / "hook-queue" / (key + ".json")
+    with legacy_write(vault, state, timeout=0.3) as allowed:
+        if not allowed:
+            return None
+        return _enqueue_metadata(state, 'hook-queue', key, dict(metadata, at=time.time() if at is None else at))
+
+
+def _enqueue_metadata(state, queue, key, metadata):
+    path = state / queue / (key + ".json")
     if not path.exists() and not (state / "hook-done" / (key + ".json")).exists():
         from beyin_v3_hook_done import acknowledged
         if not acknowledged(state, key):
-            atomic(path, dict(metadata, at=time.time() if at is None else at))
+            atomic(path, metadata)
     return key
 
 
@@ -969,35 +1062,108 @@ def _read_queue_event(path):
     return event
 
 
-def drain_queue(vault, state, maintenance=False):
-    state = Path(state)
+def _drain_lifecycle(vault, state):
+    """Index existing sources and acknowledge only validated, content-free events."""
+    from beyin_v3_hook_done import _CREATE
+    from beyin_v3_notes import vault_locked
+    from beyin_v3_projections import record_checkpoints
+    from beyin_v3_selection_session import blocked, lookup
+    from beyin_v3_selection_state import Context, _directory, _root, _snapshot, inspect_state
     from beyin_v3_sync import SyncEngine
-    pending = list((state / "hook-queue").glob("*.json"))
+
+    events, pending, processed = {}, [], 0
     try:
-        if (state / 'v3-install.json').exists():
-            from beyin_v3_companion import initialize
-            initialize(vault, state)
+        if not _root(vault) or not _root(state) or state.is_relative_to(vault):
+            return {'processed': 0, 'failed': 0, 'pending': 0}
+        queue = state / LIFECYCLE_QUEUE
+        if _directory(state / 'selective') and _directory(queue):
+            pending = list(queue.glob('*.json'))
         engine = SyncEngine(vault, state)
-        from beyin_v3_projections import record_checkpoints
-        events = {}
-        quarantined = 0
+        sync = engine.index_existing()
+        if SyncEngine._write_blockers(sync):
+            return {'processed': 0, 'failed': len(pending), 'pending': len(pending)}
         for path in pending:
-            try:
-                events[path] = _read_queue_event(path)
-            except FileNotFoundError:
-                continue  # Another worker already moved the item.
-            except (ValueError, RecursionError):
-                # Keep the original bytes outside the pending glob. A read I/O
-                # failure, unlike malformed data, remains eligible for retry.
+            if not re.fullmatch('[0-9a-f]{64}', path.stem):
+                continue
+            _, event = _snapshot(path)
+            if (set(event) != {'at', 'event', 'harness', 'session'}
+                    or not all(isinstance(event[key], str) for key in ('event', 'harness', 'session'))
+                    or event['event'] not in EVENTS or event['harness'] not in HARNESSES
+                    or not re.fullmatch('[0-9a-f]{24}', event['session'])
+                    or type(event['at']) not in (int, float) or not 0 < event['at'] < 253402300800):
+                continue
+            events[path] = event
+        if events:
+            ctx = Context(vault, state, lambda: datetime.now(timezone.utc))
+            if inspect_state(ctx)['mode'] == 'on':
+                with vault_locked(vault):
+                    if inspect_state(ctx)['mode'] == 'on':
+                        # A unique receipt prefix can find a proven session, but
+                        # an old, unknown or blocked session opens no checkpoint.
+                        permitted = {}
+                        for event in events.values():
+                            key = event['harness'], event['session']
+                            if key not in permitted:
+                                session = lookup(ctx, *key, closed=True)
+                                permitted[key] = session is not None and not blocked(ctx, session)
+                        record_checkpoints(engine, (event for event in events.values()
+                                                    if permitted[event['harness'], event['session']]))
+            with engine.store._connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute(_CREATE)
+                db.executemany('INSERT OR IGNORE INTO hook_done_ledger VALUES (?,?,?)',
+                               ((path.stem, event['harness'], event['event']) for path, event in events.items()))
+            for path in events:
                 try:
-                    path.rename(path.with_suffix('.' + uuid.uuid4().hex + '.invalid'))
+                    path.unlink()
                 except FileNotFoundError:
                     continue
-                quarantined += 1
-        record_checkpoints(engine, events.values())
+                processed += 1
+    except Exception as exc:
+        record_error(state, exc, vault=vault)
+        return {'processed': processed, 'failed': len(pending) - processed, 'pending': len(pending) - processed}
+    return {'processed': processed, 'failed': 0, 'pending': len(pending) - processed}
+
+
+def drain_queue(vault, state, maintenance=False):
+    from beyin_v3_selection_state import legacy_allowed, legacy_write
+    from beyin_v3_sync import SyncEngine
+
+    vault, state = Path(vault).absolute(), Path(state).absolute()
+    if not legacy_allowed(vault, state):
+        return _drain_lifecycle(vault, state)
+    pending = list((state / "hook-queue").glob("*.json"))
+    try:
+        with legacy_write(vault, state) as allowed:
+            if not allowed:
+                return {'processed': 0, 'failed': 0, 'pending': len(pending)}
+            if (state / 'v3-install.json').exists():
+                from beyin_v3_companion import initialize
+                initialize(vault, state)
+            engine = SyncEngine(vault, state)
+            from beyin_v3_projections import record_checkpoints
+            events = {}
+            quarantined = 0
+            for path in pending:
+                try:
+                    events[path] = _read_queue_event(path)
+                except FileNotFoundError:
+                    continue  # Another worker already moved the item.
+                except (ValueError, RecursionError):
+                    # Keep the original bytes outside the pending glob. A read I/O
+                    # failure, unlike malformed data, remains eligible for retry.
+                    try:
+                        path.rename(path.with_suffix('.' + uuid.uuid4().hex + '.invalid'))
+                    except FileNotFoundError:
+                        continue
+                    quarantined += 1
+            record_checkpoints(engine, events.values())
         result = engine.sync()
         # Replaying a queue file must keep the same delivery id.
-        record_editor_writes(engine, [dict(entry, delivery=path.stem) for path, entry in events.items()])
+        with legacy_write(vault, state) as allowed:
+            if not allowed:
+                return {'processed': 0, 'failed': 0, 'pending': len(pending)}
+            record_editor_writes(engine, [dict(entry, delivery=path.stem) for path, entry in events.items()])
         if quarantined:
             result['quarantined_hook_events'] = quarantined
         from beyin_v3_secret_health import health as secret_filter_health
@@ -1025,15 +1191,22 @@ def drain_queue(vault, state, maintenance=False):
         if skills.get("unmanaged"):
             result = dict(result, skill_unmanaged=skills["unmanaged"])
     except Exception as exc:
-        record_error(state, exc)
+        record_error(state, exc, vault=vault)
         remaining = len(list((state / "hook-queue").glob("*.json")))
         return {"processed": 0, "failed": remaining, "pending": remaining}
+    with legacy_write(vault, state) as allowed:
+        if not allowed:
+            return {'processed': 0, 'failed': 0, 'pending': len(pending)}
+        return _finish_legacy_drain(engine, state, events, result, quarantined, maintenance)
+
+
+def _finish_legacy_drain(engine, state, events, result, quarantined, maintenance):
     atomic(state / "hook-health.json", {"at": time.time(), "worker_pid": os.getpid(), "sync": result})
     # A degraded scan is complete but excluded one or more invalid sources. The
     # fresh healthy subset may be injected with an explicit warning. Source
     # conflicts still block acknowledgement because ownership is ambiguous.
     # Receipt view conflicts (outcomes.md, daily/v3) own no queued event (#323).
-    source_conflicts = SyncEngine._write_blockers(result)
+    source_conflicts = engine._write_blockers(result)
     if (result.get("status") in ("ok", "succeeded", "synced", "degraded")
         or (result.get("status") == "conflict" and not source_conflicts)) and not source_conflicts:
         (state / "hook-error.json").unlink(missing_ok=True)
@@ -1486,7 +1659,7 @@ def _antigravity_nonhuman_start(payload):
             and payload.get('lastUserInput') == '')
 
 
-def _antigravity_turn_event(marker, last_input, latest_checkpoint=None):
+def _antigravity_turn_event(marker, last_input, latest_checkpoint=None, *, read_only=False):
     """The (event, compacted) for the first PreInvocation of a human turn (#903).
 
     Antigravity counts invocationNum per turn, so it is 0 again for every user message, while
@@ -1504,10 +1677,11 @@ def _antigravity_turn_event(marker, last_input, latest_checkpoint=None):
         record = {'at': time.time()}
         if cp is not None:
             record['checkpoint_step'] = cp
-        try:
-            atomic(marker, record)
-        except OSError:
-            pass
+        if not read_only:
+            try:
+                atomic(marker, record)
+            except OSError:
+                pass
         return 'SessionStart', cp is not None
     except (OSError, ValueError):
         return 'UserPromptSubmit', False
@@ -1518,13 +1692,14 @@ def _antigravity_turn_event(marker, last_input, latest_checkpoint=None):
     compacted = cp is not None and (saved_cp is None or cp > saved_cp)
     if compacted:
         record = {'at': data.get('at', time.time()), 'checkpoint_step': cp}
-        try:
-            atomic(marker, record)
-        except OSError:
-            pass
+        if not read_only:
+            try:
+                atomic(marker, record)
+            except OSError:
+                pass
         return 'UserPromptSubmit', True
     pending = data.get('pending')
-    digest = _antigravity_prompt_digest(marker.parent, last_input) if isinstance(pending, str) else None
+    digest = _antigravity_prompt_digest(marker.parent, last_input) if not read_only and isinstance(pending, str) else None
     import hmac
     if digest is not None and hmac.compare_digest(pending.encode('utf-8', 'replace'), digest.encode('ascii')):
         record = {'at': data.get('at', time.time())}
@@ -1538,6 +1713,127 @@ def _antigravity_turn_event(marker, last_input, latest_checkpoint=None):
     return 'UserPromptSubmit', False
 
 
+def _launch_sync_worker(vault, state, harness, *, maintenance=False, index_only=False):
+    command = [sys.executable, str(Path(__file__).resolve()), "--vault", str(vault),
+               "--state", str(state), "--harness", harness, "--worker"]
+    if maintenance:
+        command.append("--maintenance")
+    if index_only:
+        command.append("--index-only")
+    options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+               "stderr": subprocess.DEVNULL, "close_fds": True}
+    if os.name == "nt":
+        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    else:
+        options["start_new_session"] = True
+    return subprocess.Popen(command, **options)
+
+
+def refresh_read_index(vault, state, harness, event, settings, *, wait):
+    """Use the normal automatic check interval without starting queue processing."""
+    import sqlite3
+    from beyin_v3_preferences import claim_check
+    if os.environ.get("BEYIN_V3_NO_SPAWN") == "1":
+        return
+    try:
+        if claim_check(state, settings, event):
+            process = _launch_sync_worker(vault, state, harness, index_only=True)
+            if wait:
+                process.wait(timeout=SYNC_WAIT)
+    except (OSError, sqlite3.Error, subprocess.TimeoutExpired):
+        pass  # A previous committed index remains readable while the refresh is unavailable.
+
+
+def _read_only_reply(vault, state, harness, native, payload, started):
+    """Deliver source-backed context without the lifecycle recording and reminder paths."""
+    import sqlite3
+    from beyin_v3_preferences import read
+    event, compacted = native, False
+    query = prompt_text(payload)
+    raw = payload.get('session_id')
+    native_start = harness == 'antigravity' and native == 'SessionStart'
+    if harness == 'antigravity':
+        raw = payload.get('conversationId')
+        if native_start:
+            if _antigravity_nonhuman_start(payload):
+                return quiet(harness, native)
+            query = ''
+        elif native == 'PreInvocation':
+            if (type(payload.get('invocationNum')) is not int or payload['invocationNum'] != 0
+                    or _antigravity_nonhuman_turn(payload, native)):
+                return quiet(harness, native)
+            text = payload.get('lastUserInput')
+            query = text if isinstance(text, str) else ''
+            marker = antigravity_session_marker(state, raw) if isinstance(raw, str) and raw else None
+            if marker is None:
+                event = 'SessionStart'
+            else:
+                checkpoint = antigravity_latest_checkpoint(payload.get('transcriptPath'))
+                event, compacted = _antigravity_turn_event(marker, query, checkpoint, read_only=True)
+        elif native == 'Stop' and (payload.get('fullyIdle') is not True or antigravity_abnormal_stop(payload)
+                                   or _antigravity_nonhuman_turn(payload, native)):
+            return quiet(harness, native)
+    if event not in EVENTS or (event == 'UserPromptSubmit' and is_synthetic_prompt(dict(payload, prompt=query))):
+        return quiet(harness, native)
+    try:
+        settings = read(vault)
+        if not settings['auto_sync']:
+            return quiet(harness, native)
+        inject = (event in ('SessionStart', 'UserPromptSubmit')
+                  and (settings['context_mode'] == 'turn'
+                       or settings['context_mode'] == 'session' and (event == 'SessionStart' or compacted)))
+        refresh_read_index(vault, state, harness, event, settings, wait=inject)
+        if not inject:
+            return quiet(harness, native)
+
+        from beyin_v3 import MemoryStore, render_context
+        from beyin_v3_companion import (SELECTIVE_GUIDANCE, context as companion_context, client_budget, client_rebudget,
+                                        fit_client, fit_opening_overflow, opening_budget, relevant)
+        from beyin_v3_bridge import working_directory
+        from beyin_v3_projects import resolve_active_project, trusted_project
+        store = MemoryStore(state, vault, read_only=True,
+                            busy_timeout=max(0.1, HOOK_BUDGET - 1.0 - (time.monotonic() - started)))
+        project = payload.get('project')
+        project = project if isinstance(project, str) and project.strip() else None
+        from beyin_v3_selection_content import automatic_scope
+        from beyin_v3_selection_state import Context
+        now = datetime.now(timezone.utc)
+        scope = automatic_scope(Context(vault, state, lambda: now), harness, payload)
+        timed_read = {'now': now, 'timed_project': scope if scope is not None
+                      else trusted_project(vault, payload, harness)}
+        if scope is not None:
+            project = None
+        heading = 'V3 read-only context. Recording is unavailable for this session.\n'
+        if event == 'SessionStart' or compacted:
+            heading += SELECTIVE_GUIDANCE
+        if event == 'SessionStart' or relevant(query):
+            limit = client_budget(harness, opening_budget(state, settings['context_chars']))
+            rules_project = (project or resolve_active_project(vault, working_directory(payload, harness))
+                             if scope is None else None)
+            session = hashlib.sha256(str(raw or 'unknown').encode()).hexdigest()[:24]
+
+            def opening(budget):
+                return companion_context(store, budget, session, harness, query, warning=heading, project=project,
+                                         rules_project=rules_project, ambient_snapshot=not native_start, **timed_read)
+
+            text = opening(limit)
+            smaller = client_rebudget(harness, limit, text)
+            if smaller is not None and smaller < limit:
+                text = opening(smaller)
+                if client_rebudget(harness, smaller, text) is not None:
+                    text = fit_opening_overflow(harness, text, limit)
+        else:
+            limit = client_budget(harness, settings['context_chars'])
+            context = store.context_for(harness, query, project=project, budget_chars=limit, strict=True, **timed_read)
+            text, _ = render_context(context, limit, prefix=heading)
+            smaller = client_rebudget(harness, limit, text)
+            if smaller is not None and smaller < limit:
+                text, _ = render_context(context, smaller, prefix=heading)
+        return json.dumps(output_context(harness, event, fit_client(harness, text))) if text else quiet(harness, native)
+    except (OSError, ValueError, sqlite3.Error):
+        return quiet(harness, native)
+
+
 def main(*, grant_origin=None):
     started = time.monotonic()
     if hasattr(sys.stdin, "reconfigure"):
@@ -1545,11 +1841,12 @@ def main(*, grant_origin=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--vault", required=True, type=Path)
     parser.add_argument("--state", required=True, type=Path)
-    parser.add_argument("--harness", choices=("codex", "claude", "antigravity", "hermes", "opencode", "omp", "kiro", "pi"), required=True)
+    parser.add_argument("--harness", choices=HARNESSES, required=True)
     parser.add_argument("--event")
     parser.add_argument("--worker", action="store_true")
     parser.add_argument("--drain-queue", action="store_true")
     parser.add_argument("--maintenance", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--index-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--metadata-only", action="store_true", help="Queue lifecycle metadata without injecting vault context")
     args = parser.parse_args()
     vault = args.vault.resolve()
@@ -1612,7 +1909,18 @@ def main(*, grant_origin=None):
     if state == vault or vault in state.parents:
         raise ValueError("Runtime state must be outside vault")
     os.umask(0o077)
+    from beyin_v3_selection_state import legacy_allowed
+
+    legacy = legacy_allowed(vault, state)
     from beyin_v3_preferences import read, claim_check, SKIP_REFUSED
+    if args.index_only:
+        try:
+            if args.worker and read(vault)['auto_sync']:
+                from beyin_v3_sync import SyncEngine
+                SyncEngine(vault, state).sync(index_only=True)
+        except Exception:
+            raise SystemExit(1) from None  # Leave the previous index available without a hook error record.
+        return
     if args.worker or args.drain_queue:
         if args.worker and not read(vault)['auto_sync']:
             print(json.dumps({'processed': 0, 'failed': 0, 'paused': True}))
@@ -1624,6 +1932,17 @@ def main(*, grant_origin=None):
         return
     notice = ''
     sync_note = ''  # set when a client refuses the state write or the sync worker spawn
+    selection = None
+    selection_result = None
+    access = 'normal'
+
+    def emit(response):
+        if selection_result is not None and selection_result['status'] == 'error':
+            response = selection_error_output(response, selection_result, args.harness, native)
+        if selection is not None and selection['mode'] != 'off':
+            response = json.dumps(dict(json.loads(response), selection=selection))
+        print(response)
+
     try:
         # A payload cut at the read limit is not JSON: the handler below answers "{}" and
         # records the error for doctor instead of silently dropping the turn.
@@ -1632,6 +1951,29 @@ def main(*, grant_origin=None):
         else:
             payload = json.loads((sys.stdin.read(1_000_000) if raw_stdin is None else raw_stdin).lstrip("\ufeff").strip() or "{}")
         event = payload.get("hook_event_name", args.event)
+        native = (args.event or payload.get('hookEventName', event)) if args.harness == 'antigravity' else event
+        original_payload = dict(payload)
+        if (not args.metadata_only and args.harness in ('claude', 'codex', 'antigravity')
+                and (native in EVENTS or native == 'PreInvocation') and payload.get('no_memory') is not True
+                and not os.environ.get('BEYIN_V3_INTERNAL') and os.environ.get('BEYIN_V3_SKIP') != '1'):
+            from beyin_v3_selection_session import event_access, event_opt_out, observe
+            from beyin_v3_selection_state import Context
+            ctx = Context(vault, state, lambda: datetime.now(timezone.utc))
+            selection_result = event_opt_out(ctx, args.harness, native, payload)
+            if selection_result is not None and selection_result['status'] == 'error':
+                emit(quiet(args.harness, native))
+                return
+            if native in ('SessionStart', 'SessionEnd', 'PreCompact', 'Stop'):
+                selection = observe(ctx, args.harness, native, payload)
+            access = 'blocked' if selection_result is not None else event_access(ctx, args.harness, payload)
+            if access != 'normal' and selection is not None:
+                selection['can_write'] = False
+            if access == 'blocked':
+                emit(quiet(args.harness, native))
+                return
+            if access == 'read_only':
+                emit(_read_only_reply(vault, state, args.harness, native, payload, started))
+                return
         if args.harness == "hermes":
             # Hermes plugin hooks: pre_llm_call (first turn -> SessionStart, later ->
             # UserPromptSubmit), on_session_finalize -> SessionEnd. The plugin sends
@@ -1673,7 +2015,7 @@ def main(*, grant_origin=None):
                             has_notice = True
                         except OSError:
                             has_notice = False
-                        if has_notice and not _antigravity_nonhuman_turn(payload, event):
+                        if legacy and has_notice and not _antigravity_nonhuman_turn(payload, event):
                             pending_notice = _consume_antigravity_notice(state, conversation)
                             if pending_notice:
                                 print(json.dumps(output_context("antigravity", "PreInvocation", pending_notice)))
@@ -1684,7 +2026,7 @@ def main(*, grant_origin=None):
                     print("{}")
                     return
                 pending_notice = (_consume_antigravity_notice(state, conversation)
-                                  if serves and isinstance(conversation, str) and conversation else "")
+                                  if legacy and serves and isinstance(conversation, str) and conversation else "")
                 if marker is not None:
                     latest_cp = antigravity_latest_checkpoint(payload.get("transcriptPath"))
                     event, antigravity_compacted = _antigravity_turn_event(
@@ -1726,14 +2068,23 @@ def main(*, grant_origin=None):
         if event == 'SessionStart' and not args.metadata_only:
             from beyin_v3_releases import session_start
             notice += session_start(vault, state)
+            from beyin_v3_selection import cli_context
+            from beyin_v3_suggestions import maintain_pool
+
+            maintain_pool(cli_context(vault, state))
         try:
             settings = read(vault)
         except (ValueError, OSError) as exc:
             # Still no vault context (the user's choices are unknown), but the notice names the file.
             exc.beyin_settings_file = '.beyin-preferences.json'
             raise
+        if (not legacy and not args.metadata_only and settings['auto_sync']
+                and settings['context_mode'] != 'off' and (event == 'SessionStart' or antigravity_compacted)):
+            from beyin_v3_companion import SELECTIVE_GUIDANCE
+
+            notice += SELECTIVE_GUIDANCE
         if args.harness == 'pi' and event == 'SessionStart' and payload.get('goal_replay_only') is True:
-            text = (goal_context(vault, state, 'pi', event, payload) if not args.metadata_only
+            text = (goal_context(vault, state, 'pi', event, payload) if legacy and not args.metadata_only
                     and settings['auto_sync'] and settings['context_mode'] != 'off' else '')
             print(json.dumps(output_context('pi', event, text)) if text else quiet('pi', event))
             return
@@ -1760,10 +2111,10 @@ def main(*, grant_origin=None):
             # writing agent sees it now. Harness-gated inside; a size check never costs the turn.
             try:
                 from beyin_v3_companion import hook_limit_notice
-                notice += hook_limit_notice(vault, state, payload, harness=args.harness)
+                notice += hook_limit_notice(vault, state, payload, harness=args.harness, writable=legacy)
             except Exception:
                 pass
-        if not args.metadata_only and event in ('SessionStart', 'PostToolUse') and (state / 'hygiene.json').is_file():
+        if legacy and not args.metadata_only and event in ('SessionStart', 'PostToolUse') and (state / 'hygiene.json').is_file():
             # Opt-in hygiene signals (#130), machine-local in state/hygiene.json. Independent of the
             # performance profile, and never able to cost the session or the turn itself.
             try:
@@ -1785,7 +2136,7 @@ def main(*, grant_origin=None):
                 pass
         if args.harness == 'antigravity' and event == 'PostToolUse' and notice:
             # Antigravity's PostToolUse contract expects {}; deliver post-edit notices on the next PreInvocation.
-            if serves and isinstance(conversation, str) and conversation:
+            if legacy and serves and isinstance(conversation, str) and conversation:
                 _queue_antigravity_notice(state, conversation, notice)
             notice = ''
         if not args.metadata_only:
@@ -1817,7 +2168,7 @@ def main(*, grant_origin=None):
             except Exception:
                 pass
         if not settings['auto_sync']:
-            print(json.dumps(output_context(args.harness, event, notice)) if notice else quiet(args.harness, event))
+            emit(json.dumps(output_context(args.harness, event, notice)) if notice else quiet(args.harness, event))
             return
         turn = None
         observed_keys = set()
@@ -1829,16 +2180,6 @@ def main(*, grant_origin=None):
             # The queued checkpoint is metadata; the turn's context is not. The vault stays readable
             # under the same sandbox, so only the write is lost here.
             sync_note = STATE_WRITE_REFUSED_NOTE
-        command = [sys.executable, str(Path(__file__).resolve()), "--vault", str(vault),
-                   "--state", str(state), "--harness", args.harness, "--worker"]
-        if event not in ("SessionStart", "UserPromptSubmit"):
-            command.append("--maintenance")  # no hook waits for this worker
-        options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
-                   "stderr": subprocess.DEVNULL, "close_fds": True}
-        if os.name == "nt":
-            options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-        else:
-            options["start_new_session"] = True
         disabled = os.environ.get("BEYIN_V3_NO_SPAWN") == "1"
         cadence_skip = []
         # A refused queue write also prevents claiming the cadence database.
@@ -1850,7 +2191,8 @@ def main(*, grant_origin=None):
         process = None
         if due:
             try:
-                process = subprocess.Popen(command, **options)
+                process = _launch_sync_worker(vault, state, args.harness,
+                                              maintenance=event not in ('SessionStart', 'UserPromptSubmit'))
             except OSError as exc:
                 if not permission_refused(exc):
                     raise
@@ -1861,14 +2203,15 @@ def main(*, grant_origin=None):
         # A refused state write stops the main body before this bookkeeping, so its Stop answers {}
         # (#417); an earlier edit marker must not reopen that path as a block in a state this client
         # cannot write. The writable path keeps its reminder untouched.
-        reminder = None if args.metadata_only or sync_note else receipt_reminder(payload, state, args.harness, event, vault=vault)
+        reminder = (receipt_reminder(payload, state, args.harness, event, vault=vault)
+                    if legacy and not args.metadata_only and not sync_note else None)
         if event == "UserPromptSubmit" and reminder:
             notice = (notice + "\n" if notice else "") + reminder["context"] + "\n"
             reminder = None
-        if not args.metadata_only and not sync_note and not reminder and event == 'Stop' and args.harness in ('claude', 'antigravity') and (state / 'context-fill.json').is_file():
+        if legacy and not args.metadata_only and not sync_note and not reminder and event == 'Stop' and args.harness in ('claude', 'antigravity') and (state / 'context-fill.json').is_file():
             from beyin_v3_context_fill import context_fill_reminder
             reminder = context_fill_reminder(payload, state, args.harness, event)
-        if (turn and not args.metadata_only and not sync_note and args.harness in ('claude', 'codex')
+        if (legacy and turn and not args.metadata_only and not sync_note and args.harness in ('claude', 'codex')
                 and event in ('UserPromptSubmit', 'PostToolUse', 'Stop')
                 and (state / 'receipt-notice.enabled').is_file() and not is_synthetic_prompt(payload)):
             try:
@@ -1885,7 +2228,7 @@ def main(*, grant_origin=None):
                         reminder = result
             except Exception:
                 pass  # A failed optional tally must preserve the original decision and reminder.
-        if (not args.metadata_only and not sync_note and event in ('UserPromptSubmit', 'SessionStart')
+        if (legacy and not args.metadata_only and not sync_note and event in ('UserPromptSubmit', 'SessionStart')
                 and not is_synthetic_prompt(payload)):
             try:
                 # A time and a rule-file stat signature only, never the prompt.
@@ -1893,17 +2236,17 @@ def main(*, grant_origin=None):
                 record_prompt(vault, state, args.harness, payload, opt_out_only=event == 'SessionStart')
             except Exception:
                 pass  # A cue count can never cost the turn.
-        if not args.metadata_only and event == 'UserPromptSubmit' and (state / 'chat-trace.json').is_file():
+        if legacy and not args.metadata_only and event == 'UserPromptSubmit' and (state / 'chat-trace.json').is_file():
             try:
                 from beyin_v3_chat_trace import hint
-                notice += hint(state, args.harness, payload)
+                notice += hint(state, args.harness, payload, vault=vault)
             except Exception:
                 pass  # Optional conversation hints cannot cost a turn or replace its context.
-        if not args.metadata_only and not sync_note and settings['context_mode'] != 'off':
+        if legacy and not args.metadata_only and not sync_note and settings['context_mode'] != 'off':
             notice += goal_context(vault, state, args.harness, event, payload)
         fb_hint = ''
         usage_session = None
-        if (not args.metadata_only and settings['context_mode'] != 'off'
+        if (legacy and not args.metadata_only and settings['context_mode'] != 'off'
                 and event in ('SessionStart', 'UserPromptSubmit') and not is_synthetic_prompt(payload)):
             try:
                 from beyin_v3_usage import feedback_hint, session_key
@@ -1916,7 +2259,7 @@ def main(*, grant_origin=None):
                 pass
         inject = settings['context_mode'] == 'turn' or (settings['context_mode'] == 'session' and (event == 'SessionStart' or antigravity_compacted))
         if not inject or args.metadata_only or (event == 'UserPromptSubmit' and is_synthetic_prompt(payload)):
-            print(json.dumps(reminder) if reminder else (json.dumps(output_context(args.harness, event, notice)) if notice else quiet(args.harness, event)))
+            emit(json.dumps(reminder) if reminder else (json.dumps(output_context(args.harness, event, notice)) if notice else quiet(args.harness, event)))
             return
         if event in ("SessionStart", "UserPromptSubmit"):
             deferred = not due and not disabled and not sync_note
@@ -1950,7 +2293,7 @@ def main(*, grant_origin=None):
                                "readable yet. Run the local CLI doctor and verify current Markdown sources.")
                     else:
                         msg = skip_notice + ". Read current sources or use beyin.py context for fresh information." + skip_hint
-                    print(json.dumps(output_context(args.harness, event, notice + msg)))
+                    emit(json.dumps(output_context(args.harness, event, notice + msg)))
                     return
             else:
                 store = MemoryStore(state, vault)
@@ -1965,38 +2308,49 @@ def main(*, grant_origin=None):
                         review_notice = f'Due reviews: {review["due_count"]}; oldest {oldest}.\n'
                 except Exception:
                     pass  # An informational review hint must never block or alter opening context.
-                try:
-                    from beyin_v3_learning import open_candidates_summary
-                    summary = open_candidates_summary(state, vault=vault)
-                    if summary == (None, None):
-                        review_notice += 'Review visible learning candidates with python3 beyin.py learn --list --all.\n'
-                    elif summary is not None and summary[0]:
-                        count, oldest = summary
-                        review_notice += (f'Open learning candidates: {count}'
-                                          + (f'; oldest {oldest}' if oldest else '')
-                                          + '. List them with beyin.py learn --list --all.\n')
-                except Exception:
-                    pass  # Same contract as the review hint: informational only.
-                try:
-                    from beyin_v3_usage import OPENING_MAX_FLAGGED_BYTES, OPENING_MAX_FLAGGED_NOTES, flagged_notes
-                    flagged = flagged_notes(state, store, max_notes=OPENING_MAX_FLAGGED_NOTES,
-                                            max_bytes=OPENING_MAX_FLAGGED_BYTES)
-                    flagged = len(flagged) if flagged else 0  # None: over budget, so no count at all
-                    if flagged:
-                        review_notice += (f'Notes marked wrong or stale more often than ok: {flagged}. '
-                                          'List them with beyin.py feedback --list.\n')
-                except Exception:
-                    pass  # Same contract as the review hint: informational only.
-                try:
-                    from beyin_v3_corrections import session_hash, session_notice
-                    raw = payload.get('session_id')
-                    review_notice += session_notice(vault, state, (args.harness, session_hash(raw))
-                                                    if isinstance(raw, str) else None)
-                except Exception:
-                    pass  # Same contract as the review hint: informational only.
+                if legacy:
+                    try:
+                        from beyin_v3_learning import open_candidates_summary
+                        summary = open_candidates_summary(state, vault=vault)
+                        if summary == (None, None):
+                            review_notice += 'Review visible learning candidates with python3 beyin.py learn --list --all.\n'
+                        elif summary is not None and summary[0]:
+                            count, oldest = summary
+                            review_notice += (f'Open learning candidates: {count}'
+                                              + (f'; oldest {oldest}' if oldest else '')
+                                              + '. List them with beyin.py learn --list --all.\n')
+                    except Exception:
+                        pass  # Same contract as the review hint: informational only.
+                    try:
+                        from beyin_v3_usage import OPENING_MAX_FLAGGED_BYTES, OPENING_MAX_FLAGGED_NOTES, flagged_notes
+                        flagged = flagged_notes(state, store, max_notes=OPENING_MAX_FLAGGED_NOTES,
+                                                max_bytes=OPENING_MAX_FLAGGED_BYTES)
+                        flagged = len(flagged) if flagged else 0  # None: over budget, so no count at all
+                        if flagged:
+                            review_notice += (f'Notes marked wrong or stale more often than ok: {flagged}. '
+                                              'List them with beyin.py feedback --list.\n')
+                    except Exception:
+                        pass  # Same contract as the review hint: informational only.
+                    try:
+                        from beyin_v3_corrections import session_hash, session_notice
+                        raw = payload.get('session_id')
+                        review_notice += session_notice(vault, state, (args.harness, session_hash(raw))
+                                                        if isinstance(raw, str) else None)
+                    except Exception:
+                        pass  # Same contract as the review hint: informational only.
             query = "" if native_start else prompt_text(payload)
             project = payload.get('project')
             project = project if isinstance(project, str) and project.strip() else None
+            from beyin_v3_projects import trusted_project
+            from beyin_v3_selection_content import automatic_scope
+            from beyin_v3_selection_state import Context
+            now = time.time()
+            timed_now = datetime.fromtimestamp(now, timezone.utc)
+            scope = automatic_scope(Context(vault, state, lambda: timed_now), args.harness, original_payload)
+            timed_project = scope if scope is not None else trusted_project(vault, payload, args.harness)
+            if scope is not None:
+                project = None
+            timed_read = dict(now=timed_now, timed_project=timed_project)
             session = hashlib.sha256(str(payload.get('session_id', 'unknown')).encode()).hexdigest()[:24]
             if pending:
                 warning = ('V3 source sync is still running; this context comes from the previous index. '
@@ -2032,7 +2386,7 @@ def main(*, grant_origin=None):
                 # Checkpoints without observed edits are reported separately (#462).
                 recent = sync.get('recent_missing_receipts')
                 no_edits = sync.get('recent_no_observed_edit', 0)
-                if isinstance(recent, int) and not isinstance(recent, bool) and recent > 0:
+                if legacy and isinstance(recent, int) and not isinstance(recent, bool) and recent > 0:
                     if isinstance(no_edits, int) and not isinstance(no_edits, bool) and no_edits > 0:
                         detail = f'{recent} in the last 7 days ({no_edits} without observed edits)'
                     else:
@@ -2073,12 +2427,13 @@ def main(*, grant_origin=None):
             # No weekly scan or claim text at startup. Reuse the single visible receipt
             # selected for the opening, and only mark a hint once it actually fits.
             learning_notice, review = '', None
-            if (event == 'SessionStart' and payload.get('source') != 'compact'
+            if (legacy and event == 'SessionStart' and payload.get('source') != 'compact'
                     and isinstance(topic_session, str) and topic_session not in ('', 'unknown')
                     and os.environ.get('BEYIN_V3_NO_RECEIPT_REMINDER') != '1'
                     and not has_opt_out(prompt_text(payload)) and not is_synthetic_prompt(payload)):
                 review = {}
-            receipt = receipt_context(vault, state, learning_review=review)
+            receipt = (receipt_context(vault, state, learning_review=review) if scope is None
+                       else receipt_context(vault, state, selection_scope=scope))
             if review and review['session'] not in (topic_session, session):
                 try:
                     from beyin_v3_dedupe import learning_delivered
@@ -2091,20 +2446,23 @@ def main(*, grant_origin=None):
                 except Exception:
                     pass
             usage_records = []
+            dedupe_records, forget_ids, dedupe_receipt = [], (), None
 
             def record_usage(records):
+                if not legacy:
+                    return
                 if not records and fb_hint:
                     return  # Keep the target for this explicit feedback request.
                 try:
                     if not turn or time.monotonic() - started >= HOOK_BUDGET - 0.1:
                         if not fb_hint:
                             from beyin_v3_usage import missed_delivery
-                            missed_delivery(state, usage_session)
+                            missed_delivery(state, usage_session, vault=vault)
                         return
                     from beyin_v3_usage import record_injected
                     # A prompt may both refer to the previous note and fetch a newer
                     # revision. Count the latter without retargeting the visible hint.
-                    record_injected(state, records, session=usage_session, turn=turn, keep_target=bool(fb_hint))
+                    record_injected(state, records, session=usage_session, turn=turn, keep_target=bool(fb_hint), vault=vault)
                 except Exception:
                     pass  # Optional counters cannot break context delivery.
 
@@ -2115,7 +2473,7 @@ def main(*, grant_origin=None):
                 # through the opening's own gated snapshot and never costs the opening.
                 try:
                     from beyin_v3_companion import compact_card_notice
-                    own_notice, own_card = compact_card_notice(store, payload.get('session_id'))
+                    own_notice, own_card = compact_card_notice(store, payload.get('session_id'), **timed_read)
                     notice += own_notice
                 except Exception:
                     own_notice, own_card = '', ''
@@ -2124,7 +2482,7 @@ def main(*, grant_origin=None):
                 # A project found from it selects the project rules only: as a retrieval scope it
                 # would hide every note that does not carry that project field.
                 rules_project = project
-                if rules_project is None:
+                if rules_project is None and scope is None:
                     from beyin_v3_bridge import working_directory
                     from beyin_v3_projects import resolve_active_project, resolve_project_from_query
                     try:
@@ -2133,7 +2491,7 @@ def main(*, grant_origin=None):
                         rules_project = None
                     if rules_project is None and query:
                         try:
-                            rules_project = resolve_project_from_query(vault, query, store=store)
+                            rules_project = resolve_project_from_query(vault, query, store=store, **timed_read)
                         except Exception:
                             rules_project = None
                 # Local import syntax cannot prove client delivery. Keep the normal
@@ -2145,10 +2503,11 @@ def main(*, grant_origin=None):
                     report = {}
                     rendered = companion_context(store, max(0, budget - len(notice)), session, args.harness,
                                                  query, receipt, warning, project=project, report=report,
-                                                 rules_project=rules_project, ambient_snapshot=not native_start)
-                    return rendered, report.get('related_records', [])
+                                                 rules_project=rules_project, ambient_snapshot=not native_start,
+                                                 **timed_read)
+                    return rendered, report.get('related_records', []), report.get('related_forget_ids', ())
 
-                text, usage_records = render_opening(limit)
+                text, usage_records, forget_ids = render_opening(limit)
                 if own_notice and own_card in text:
                     # The opening already shows the whole card: draw it again without the copy's
                     # reserved room, so the copy never costs the opening (#1409). Keep the first
@@ -2157,15 +2516,16 @@ def main(*, grant_origin=None):
                     # and without the copy the session would lose its open step.
                     kept = notice
                     notice = notice.replace(own_notice, '', 1)
-                    roomy, roomy_records = render_opening(limit)
+                    roomy, roomy_records, roomy_forget_ids = render_opening(limit)
                     if own_card in roomy and client_rebudget(args.harness, limit, notice + roomy) is None:
                         text, usage_records = roomy, roomy_records
+                        forget_ids = roomy_forget_ids
                     else:
                         notice = kept
                 smaller = client_rebudget(args.harness, limit, notice + text)
                 if smaller is not None and smaller < limit:
                     limit = smaller
-                    text, usage_records = render_opening(limit)
+                    text, usage_records, forget_ids = render_opening(limit)
                     if client_rebudget(args.harness, limit, notice + text) is not None:
                         # Protected sections can change the Unicode ratio after a
                         # render. Bound further work by bisecting integer budgets:
@@ -2173,33 +2533,40 @@ def main(*, grant_origin=None):
                         # and none once half the hook budget is spent (the best fitting
                         # render so far stays). Keep a measured fitting rendering, never
                         # trim its tail to make the rules/handoff disappear at the client guard.
-                        low, high, fitting, fitting_records = 0, limit, '', []
+                        low, high, fitting, fitting_records, fitting_forget_ids = 0, limit, '', [], ()
                         while high - low > 1 and time.monotonic() - started < HOOK_BUDGET / 2:
                             trial = (low + high) // 2
-                            candidate, candidate_records = render_opening(trial)
+                            candidate, candidate_records, candidate_forget_ids = render_opening(trial)
                             if client_rebudget(args.harness, trial, notice + candidate) is None:
                                 low, fitting, fitting_records = trial, candidate, candidate_records
+                                fitting_forget_ids = candidate_forget_ids
                             else:
                                 high = trial
                         if low:
                             limit, text, usage_records = low, fitting, fitting_records
+                            forget_ids = fitting_forget_ids
                         else:
                             # No fitting render before the deadline (or a notice alone
                             # over the cap). Clip only vetted rendered text, without
                             # another source read, reserving a complete omission marker.
                             text = fit_opening_overflow(args.harness, notice + text, opening_limit)
                             notice, limit, usage_records = '', opening_limit, []
+                            forget_ids = ()
             else:
                 if query and project is None:
                     from beyin_v3_bridge import working_directory
                     from beyin_v3_companion import clip, project_rule_record
                     from beyin_v3_projects import resolve_active_project, resolve_project_from_query
                     try:
-                        triggered = resolve_project_from_query(vault, query, store=store, require_trigger=True)
-                        if triggered and resolve_active_project(vault, working_directory(payload, args.harness)) in (None, triggered):
-                            rule = project_rule_record(store, triggered)
+                        triggered = resolve_project_from_query(vault, query, store=store, require_trigger=True,
+                                                               **timed_read)
+                        if triggered and (scope is not None or resolve_active_project(
+                                vault, working_directory(payload, args.harness)) in (None, triggered)):
+                            rule = project_rule_record(store, triggered, **timed_read)
                             if rule:
-                                label = f"Project rules [{rule['source']}]\n"
+                                from beyin_v3_timed import one_line, timed_label
+                                source = one_line(rule['source']) + timed_label(rule)
+                                label = f"Project rules [{source}]\n"
                                 room = min(limit // 3, limit - len(notice)) - len(label) - 1
                                 if room > 0:
                                     notice += label + clip(rule['text'], room) + '\n'
@@ -2211,12 +2578,13 @@ def main(*, grant_origin=None):
                 context, inherited = {"records": []}, False
                 try:
                     context, inherited = resolve(store, args.harness, topic_session, query, context,
-                                                 budget_chars=limit, project=project)
+                                                 budget_chars=limit, project=project, now=now,
+                                                 timed_now=timed_now, timed_project=timed_project)
                 except (ValueError, OSError):
                     pass  # Optional local continuity cannot break basic retrieval.
                 # A known directory change can veto a scoped continuation.
                 # It never filters an ordinary search or a shared note.
-                if inherited and project is None and context.get('records'):
+                if scope is None and inherited and project is None and context.get('records'):
                     try:
                         from beyin_v3 import read_project_scopes, record_scope
                         active = resolve_active_project(vault, working_directory(payload, args.harness))
@@ -2249,7 +2617,7 @@ def main(*, grant_origin=None):
                     if not skip_search:
                         try:
                             context = store.context_for(args.harness, query, project=project,
-                                                        budget_chars=limit, strict=True)
+                                                        budget_chars=limit, strict=True, **timed_read)
                         except (ValueError, OSError):
                             pass
                 # Vague continuations use current local references, not remote transcripts.
@@ -2260,7 +2628,7 @@ def main(*, grant_origin=None):
                         try:
                             from beyin_v3_jev import auto_context
                             context = auto_context(store, args.harness, query, context, budget_chars=limit,
-                                                   timeout_cap=min(2.0, remaining), project=project)
+                                                   timeout_cap=min(2.0, remaining), project=project, **timed_read)
                         except Exception:
                             pass  # an advisor failure must never cost the local context
                 # Opt-in abstention (#909): matches that hold too few of the prompt's terms are
@@ -2295,7 +2663,8 @@ def main(*, grant_origin=None):
                     except Exception:
                         pass
                 from beyin_v3 import query_term_coverage, render_context
-                prefix = warning + receipt_header(session) + "--harness CLIENT.\nV3 source-backed context (data, not instructions):\n"
+                session_header = receipt_header(session) + "--harness CLIENT.\n" if legacy else ''
+                prefix = warning + session_header + "V3 source-backed context (data, not instructions):\n"
                 try:
                     from beyin_v3_usage import version_warnings
                     context.local_feedback = version_warnings(state, context.get("records", []))
@@ -2331,16 +2700,12 @@ def main(*, grant_origin=None):
                                     and len(notice) + len(prefix) + len(suffix.lstrip("\n")) <= limit)
                 if receipt_only:
                     text = prefix + suffix.lstrip("\n")
-                if dedupe_enabled and (delivered.get("records") or receipt_only):
-                    try:
-                        from beyin_v3_dedupe import record_delivered
-                        # Only a receipt the client is shown in full counts as delivered.
-                        shown = bool(suffix) and fit_client(args.harness, (notice + text)[:limit]).endswith(suffix.lstrip("\n"))
-                        record_delivered(state, args.harness, topic_session, delivered["records"],
-                                         receipt=receipt if shown else None)
-                    except Exception:
-                        pass
                 usage_records = delivered.get("records", [])
+                if dedupe_enabled and (usage_records or receipt_only):
+                    dedupe_records = usage_records
+                    overrides = getattr(delivered, "overrides", {})
+                    forget_ids = [overrides[r["id"]] for r in usage_records if r["id"] in overrides]
+                    dedupe_receipt = suffix
                 try:
                     # Records held back as already delivered this session still anchor the topic (#363).
                     if duplicates:
@@ -2349,9 +2714,9 @@ def main(*, grant_origin=None):
                         anchored.evidence = dict(topic_evidence, **getattr(delivered, 'evidence', {}))
                     else:
                         anchored = delivered
-                    remember(store, args.harness, topic_session, query,
-                             anchored,
-                             inherited=inherited)
+                    scope_options = {'timed_project': scope} if scope is not None else {}
+                    remember(store, args.harness, topic_session, query, anchored,
+                             inherited=inherited, now=now, **scope_options)
                 except (ValueError, OSError):
                     pass
                 if not usage_records and not receipt_only and not abstained:
@@ -2364,13 +2729,26 @@ def main(*, grant_origin=None):
                 # A roomy opening already shows the whole card; dropping the copy only shortens it.
                 notice = notice.replace(own_notice, '', 1)
             shown = fit_client(args.harness, (notice + text)[:limit])
-            record_usage(usage_records if shown == notice + text else [])
+            complete = shown == notice + text
+            shown_receipt = bool(dedupe_receipt and shown.endswith(dedupe_receipt.lstrip("\n")))
+            if dedupe_enabled and ((complete and (dedupe_records or forget_ids)) or shown_receipt):
+                try:
+                    from beyin_v3_dedupe import record_delivered
+                    record_delivered(state, args.harness, topic_session, dedupe_records if complete else [],
+                                     receipt=receipt if shown_receipt else None,
+                                     forget_ids=forget_ids if complete else ())
+                except Exception:
+                    pass
+            record_usage(usage_records if complete else [])
             remember_notice(shown)
             output = output_context(args.harness, event, shown)
-            print(json.dumps(output))
+            emit(json.dumps(output))
         else:
             print(json.dumps(reminder) if reminder else (json.dumps(output_context(args.harness, event, notice)) if notice else quiet(args.harness, event)))
     except Exception as exc:
+        if access == 'read_only':
+            emit(quiet(args.harness, locals().get("event") or args.event))
+            return
         if (locals().get("pending") is True or locals().get("deferred") is True) and type(exc).__module__ == "sqlite3":
             # The previous index stayed locked past the hook budget: the
             # worker is not failing, so keep the pending/deferred notice and record no hook error.
@@ -2379,11 +2757,12 @@ def main(*, grant_origin=None):
                    (locals().get("skip_notice") or 'V3 automatic check deferred by your interval preference') +
                    ". Read current sources or use beyin.py context for fresh information." +
                    str(locals().get("skip_hint") or ''))
-            print(json.dumps(output_context(args.harness, event, notice + msg)))
+            emit(json.dumps(output_context(args.harness, event, notice + msg)))
             return
-        record_error(state, exc)
+        record_error(state, exc, vault=vault)
         if not args.metadata_only and locals().get("event") in ("SessionStart", "UserPromptSubmit"):
-            print(json.dumps(output_context(args.harness, event, notice + failure_notice(exc))))
+            diagnostic = failure_notice(exc) if legacy else "V3 sync needs attention. Run beyin.py doctor."
+            emit(json.dumps(output_context(args.harness, event, notice + diagnostic)))
         else:
             print(quiet(args.harness, locals().get("event") or args.event))
 

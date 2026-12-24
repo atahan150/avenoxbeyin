@@ -306,6 +306,8 @@ def adopt_existing(engine):
     so it never repeats; an interrupted run leaves no file and repeats before the scan (on a
     volume without hard links a torn write leaves a malformed file, which selects nothing).
     Returns a warning, or None."""
+    if engine._legacy_writes_blocked():
+        return None
     path = Path(engine.state) / SELECTIONS
     if os.path.lexists(path):
         return None
@@ -426,6 +428,8 @@ def _validate_request(engine, request):
 
 def create(engine, request):
     """Create or attach one explicit selection using the ordinary CAS note writer."""
+    from beyin_v3_selection import require_legacy
+    require_legacy(engine.root, engine.state)
     _validate_request(engine, request)
     # Index newly added ordinary notes before checking their effective identities.
     # This scan does not reconcile or edit any existing homepage.
@@ -440,6 +444,8 @@ def create(engine, request):
 
 
 def _create_locked(engine, request):
+    from beyin_v3_selection import require_legacy
+    require_legacy(engine.root, engine.state)
     scopes = read_project_scopes(engine.root)
     superseded = engine.store._superseded_ids()
     page = request['source']
@@ -594,6 +600,10 @@ def _edit(engine, snapshot, old, new):
 
 def reconcile(engine, *, on_write=None):
     """Re-read live files for every cell; report only divergent fields for choice."""
+    result = dict(updated=0, conflicts=[], warnings=[])
+    if engine._legacy_writes_blocked():
+        return result
+
     def live_note(source):
         snapshot = engine.note_read(source)
         if snapshot['content'] is None:
@@ -610,7 +620,6 @@ def reconcile(engine, *, on_write=None):
         pages = [record['source'] for record in records if record.get('workspace_homepage') is True]
         if pages:
             indexed = {row[0] for row in db.execute('SELECT source FROM markdown_sources')}
-    result = dict(updated=0, conflicts=[], warnings=[])
     # Also when the last homepage is gone, so nothing is left at its path to inherit.
     try:
         if pages or _selects_anything(engine):

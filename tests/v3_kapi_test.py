@@ -526,6 +526,33 @@ class BridgeKapiTest(Base):
         self.assertEqual([(row['hooks'], row['skill']) for row in json.loads(again.stdout)['clients']],
                          [('kept', 'kept'), ('kept', 'kept')])
 
+    def test_linked_folder_unlink_hint_follows_selective_mode(self):
+        from beyin_v3_selection import cli_context
+        from beyin_v3_selection_state import inspect_state, set_mode
+
+        self.assertEqual(self.cli('kapi', 'kur', '--istemci', 'claude').returncode, 0)
+        kapi.link(self.vault, self.state, self.app, confirm=lambda text: 'yes')
+        links = kapi.read_links(self.state)
+        ctx = cli_context(self.vault, self.state)
+        for mode in ('legacy', 'on', 'off', 'config_error'):
+            with self.subTest(mode=mode):
+                if mode in ('on', 'off'):
+                    set_mode(ctx, inspect_state(ctx), mode)
+                elif mode == 'config_error':
+                    (self.state / 'selective/config.json').write_text('{}', encoding='utf-8')
+                self.assertEqual(inspect_state(ctx)['mode'], mode)
+                text = self.start_text(self.app, 'linked-' + mode)
+                self.assertEqual(kapi.read_links(self.state), links)
+                self.assertIn('Beyin bridge active. Linked folder', text)
+                self.assertIn('Beyin CLI:', text)
+                if mode in ('legacy', 'off'):
+                    self.assertIn('"Örnek app". The person can unlink it with the Beyin CLI below plus: ayir.', text)
+                    self.assertIn('Prefix commands with that CLI.', text)
+                else:
+                    self.assertIn('Use selective-write' if mode == 'on' else 'Recording is unavailable', text)
+                    self.assertNotIn('The person can unlink', text)
+                    self.assertNotIn('ayir', text)
+
     def test_a_linked_folder_gets_its_project_and_the_project_stays_untouched(self):
         self.assertEqual(self.cli('kapi', 'kur', '--istemci', 'claude').returncode, 0)
         start = self.hook_command('SessionStart')

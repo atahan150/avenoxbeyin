@@ -35,7 +35,9 @@ from beyin_v3_projections import (EXTERNAL_REASON_PREFIX, _receipt_harness, exte
                                   _record_excluded_dirs, _record_unreadable_sources, _stored_names,
                                   LAST_SYNC_WARNINGS_ROW, RECEIPT_VIEW_SOURCES_ROW, UNREADABLE_SOURCES_ROW)
 from beyin_v3_preferences import read as read_preferences
+from beyin_v3_selection_state import Context as SelectionContext, inspect_state as selection_mode
 from beyin_v3_secret_health import OutsideSecretRefused, record as record_redactions, refusal
+from beyin_v3_timed import contract_error
 from beyin_v3_note_metadata import NoteReplacementRefused, atomic_note, staged_note
 from beyin_v3_notes import (NoteConflict, locked as note_locked, _unlinked, _fsync_parent,
                             validate_source_name, refuse_unicode_alias,
@@ -702,6 +704,18 @@ class SyncEngine:
         engine.writes = None
         return engine
 
+    @classmethod
+    def source_reader(cls, ctx):
+        """Use source validation before a selective write can initialize the index."""
+        database = ctx.state / 'memory.sqlite3'
+        if database.is_symlink():
+            raise ValueError('redirected index')
+        if database.exists():
+            return cls.reader(MemoryStore(ctx.state, ctx.vault, read_only=True, busy_timeout=1))
+        engine = cls.__new__(cls)
+        engine.root, engine.state, engine.store = ctx.vault, ctx.state, None
+        return engine
+
     def snapshot_context(self, **kwargs):
         return self.store.snapshot_context(**kwargs)
 
@@ -1035,6 +1049,20 @@ class SyncEngine:
         dead = resolve_supersedes(records)[1]
         return {'dead_count': len(dead), 'dead': dead[:20], 'truncated': len(dead) > 20}
 
+    def timed_health(self) -> dict:
+        """Report invalid timed metadata from the current index."""
+        invalid = []
+        count = 0
+        with self.store._connect() as db:
+            for (payload,) in db.execute('SELECT payload FROM records ORDER BY id'):
+                record = json.loads(payload)
+                reason = contract_error(record)
+                if reason is not None:
+                    count += 1
+                    if len(invalid) < 20:
+                        invalid.append({'source': record.get('source'), 'reason': reason})
+        return {'invalid_count': count, 'invalid': invalid, 'truncated': count > len(invalid)}
+
     def _scan(self, cache=None, receipt_views=(), alias_identities=()):
         """Read every source. With sync's signature cache, an unchanged indexed source is not read
         and its value in the returned records is None: sync keeps that record as indexed."""
@@ -1166,11 +1194,15 @@ class SyncEngine:
                                          'write the intended character instead') from None
                     for reason in privacy_warnings:
                         warnings.append({'source': relative, 'kind': 'privacy_frontmatter', 'reason': reason})
+                    timed_reason = contract_error(record)
+                    if timed_reason is not None:
+                        warnings.append({'source': relative, 'kind': 'timed_preference', 'reason': timed_reason})
                     if record['id'] in records:
                         duplicate.add(record['id'])
                     source_ids[relative] = record['id']
                     records[record['id']] = record
-                    if cache is not None and not privacy_warnings:
+                    # Re-read these notes so every sync reports their frontmatter warnings.
+                    if cache is not None and not privacy_warnings and timed_reason is None:
                         cache.read(relative, st, record['id'])
                 except (ValueError, OSError, UnicodeError, RecursionError) as exc:
                     # Whatever this source's bytes cause stays this source's warning; deeply
@@ -1208,6 +1240,8 @@ class SyncEngine:
 
     def _recover(self, db, note_locks=None):
         completed, conflicts = [], []
+        if self._legacy_writes_blocked():
+            return completed, conflicts
         for entry in sorted(self.journal.glob('*.json')):
             try:
                 intent = json.loads(entry.read_text(encoding='utf-8'))
@@ -1330,6 +1364,21 @@ class SyncEngine:
             if not isinstance(session, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', session):
                 raise ValueError('invalid receipt session')
             event['session'] = session
+        if 'work_scope' in metadata:
+            from beyin_v3_selection_work import RECEIPT_FIELDS
+
+            scope = metadata['work_scope']
+            if (scope not in ('global', 'project') or 'created_at' not in event
+                    or not re.fullmatch('[0-9a-f]{24}', event.get('session', ''))
+                    or scope == 'global' and ('project' in metadata or 'project_id' in metadata)
+                    or scope == 'project' and (
+                        not isinstance(metadata.get('project_id'), str)
+                        or not re.fullmatch('[0-9a-f]{64}', metadata['project_id'])
+                        or not isinstance(metadata.get('project'), str) or not metadata['project'].strip())
+                    or 'next_step' in metadata and (
+                        not isinstance(metadata['next_step'], str) or not metadata['next_step'].strip())):
+                raise ValueError('invalid selective receipt metadata')
+            event.update({field: metadata[field] for field in RECEIPT_FIELDS if field in metadata})
         return event
 
     def _scan_receipts(self, db, *, full=False):
@@ -1378,6 +1427,10 @@ class SyncEngine:
                                                'from the local index; if nobody forgot it, delete the marker and '
                                                'keep or restore its source'})
         if forgotten and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                    "AND name='selective_receipt_checkpoints'").fetchone():
+            db.executemany('DELETE FROM selective_receipt_checkpoints WHERE digest=?',
+                           ((digest,) for digest in forgotten))
+        if forgotten and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                     "AND name='receipt_private_refs'").fetchone():
             db.executemany('DELETE FROM receipt_private_refs WHERE digest=?', ((digest,) for digest in forgotten))
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipt_ref_origins'").fetchone():
@@ -1407,7 +1460,10 @@ class SyncEngine:
                     # Indexed receipts stay authoritative, but a source that no longer matches them means
                     # another device wrote the same event_id and a merge kept its file (#205).
                     old = known[name]
-                    if (_receipt_lf(old['summary']), old['refs'], old.get('links')) != (_receipt_lf(event['summary']), event['refs'], event.get('links')):
+                    from beyin_v3_selection_work import RECEIPT_FIELDS
+                    if ((_receipt_lf(old['summary']), old['refs'], old.get('links')) !=
+                            (_receipt_lf(event['summary']), event['refs'], event.get('links'))
+                            or any(old.get(field) != event.get(field) for field in RECEIPT_FIELDS)):
                         conflicts.append({'source': rel, 'kind': 'receipt_divergence',
                                           'reason': 'receipt source differs from indexed receipt; event_id reused on another device'})
                     continue
@@ -1422,11 +1478,227 @@ class SyncEngine:
             db.execute("INSERT OR REPLACE INTO metadata VALUES ('receipt_scan_signature',?)", (signature,))
         return warnings, conflicts
 
+    def _selection_context(self):
+        return SelectionContext(self.root, self.state, lambda: datetime.now(timezone.utc))
+
+    def _legacy_write_reason(self):
+        from beyin_v3_selection import legacy_write_reason
+        return legacy_write_reason(self.root, self.state)
+
+    def _legacy_writes_blocked(self):
+        return self._legacy_write_reason() is not None
+
+    @classmethod
+    def import_existing(cls, ctx, value):
+        """Index only submitted records that exactly match current, eligible Markdown."""
+        from beyin_v3_selection import LegacyWriteDenied, _read_source, _scan, inspect_state
+        from beyin_v3_notes import refuse_unicode_alias, vault_locked
+
+        def check():
+            mode = inspect_state(ctx)['mode']
+            if mode != 'on':
+                raise LegacyWriteDenied('config_error' if mode == 'config_error' else 'invalid_request')
+            reader = cls.source_reader(ctx)
+            validator = reader.store
+            if validator is None:
+                validator = MemoryStore.__new__(MemoryStore)
+                validator.vault_root = ctx.vault
+            valid, ids, sources = [], set(), set()
+            for item in items:
+                if not isinstance(item, dict) or 'selection' in item:
+                    raise LegacyWriteDenied('invalid_request')
+                source = item.get('source')
+                validate_source_name(source)
+                parts = Path(source).parts
+                reader._refuse_excluded(source)
+                if (any(scan_skips_dir(part, sensitive_excluded) for part in parts[:-1])
+                        or scan_skips_file(parts[-1]) or stamped_copy(parts[-1])
+                        or is_receipt_view_source(source, proven=True)):
+                    raise LegacyWriteDenied('invalid_request')
+                path = reader._path(source, existing=True)
+                if path != ctx.vault / source or inside_nested_checkout(ctx.vault, path):
+                    raise LegacyWriteDenied('invalid_request')
+                refuse_unicode_alias(ctx.vault, source)
+                if reader.store is not None:
+                    from beyin_v3_notes import _refuse_tracked_view
+                    _refuse_tracked_view(reader, source)
+                raw = _read_source(ctx, source)
+                if raw is None:
+                    raise LegacyWriteDenied('invalid_request')
+                document = decode_utf8(raw)
+                metadata, body = parse(document)
+                if (_has_conflict_markers(document) or metadata.get('generated') is True
+                        or metadata.get('kind') == 'receipt' or _scan(ctx, document)):
+                    raise LegacyWriteDenied('invalid_request')
+                if metadata.get('kind') == 'task' and body.lstrip().startswith('---'):
+                    raise LegacyWriteDenied('invalid_request')
+                actual = dict(metadata, source=source, text=body)
+                actual.setdefault('id', 'md-' + _hash(source)[:24])
+                actual.setdefault('kind', 'note')
+                actual = validator._validate(actual)
+                submitted = validator._validate(item)
+                if (item.get('source_sha256', actual['source_sha256']) != actual['source_sha256']
+                        or actual['source_sha256'] != _hash(raw)):
+                    raise LegacyWriteDenied('conflict')
+                key = tuple(dir_key(part) for part in parts)
+                if actual['id'] in ids or key in sources:
+                    raise LegacyWriteDenied('conflict')
+                ids.add(actual['id'])
+                sources.add(key)
+                valid.append((submitted, actual))
+            return reader, valid
+
+        def verify(db, valid):
+            markdown_table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                        "AND name='markdown_sources'").fetchone()
+            prepared = []
+            for submitted, actual in valid:
+                ident, source = actual['id'], actual['source']
+                old = db.execute('SELECT payload FROM records WHERE id=?', (ident,)).fetchone()
+                owners = (db.execute('SELECT id,source FROM markdown_sources WHERE id=? OR source=?',
+                                     (ident, source)).fetchall() if markdown_table else [])
+                if owners and owners != [(ident, source)]:
+                    raise LegacyWriteDenied('conflict')
+                if old:
+                    prior = json.loads(old[0])
+                    if prior['source_sha256'] == actual['source_sha256'] and owners:
+                        actual = dict(actual, revision=max(prior['revision'], actual['revision']))
+                    if _json(actual) != old[0]:
+                        raise LegacyWriteDenied('conflict')
+                if _json(actual) != _json(submitted):
+                    raise LegacyWriteDenied('invalid_request')
+                prepared.append((actual, old is None))
+            return prepared
+
+        items = value if isinstance(value, list) else [value]
+        if not items or len(items) > 100:
+            raise LegacyWriteDenied('invalid_request')
+        try:
+            reader, valid = check()
+            if reader.store is not None:
+                with reader.store._connect() as db:
+                    verify(db, valid)
+            elif any(_json(submitted) != _json(actual) for submitted, actual in valid):
+                raise LegacyWriteDenied('invalid_request')
+            with vault_locked(ctx.vault):
+                reader, valid = check()
+                if reader.store is not None:
+                    with reader.store._connect() as db:
+                        verify(db, valid)
+                try:
+                    engine = cls(ctx.vault, ctx.state)
+                    with engine.store._connect() as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        prepared = verify(db, valid)
+                        for record, new in prepared:
+                            ident, payload = record['id'], _json(record)
+                            if new:
+                                db.execute('INSERT INTO records VALUES (?,?)', (ident, payload))
+                                db.execute("INSERT INTO events(event_type,record_id,revision,record) "
+                                           "VALUES ('ingest',?,?,?)", (ident, record['revision'], payload))
+                            db.execute('INSERT OR IGNORE INTO markdown_sources VALUES (?,?)',
+                                       (ident, record['source']))
+                except LegacyWriteDenied:
+                    raise
+                except TimeoutError:
+                    raise LegacyWriteDenied('lock_timeout') from None
+                except OSError:
+                    # Validation passed; only the index write failed (a full disk, a lost state).
+                    raise LegacyWriteDenied('storage_error') from None
+            records = [record for record, _ in prepared]
+            return records if isinstance(value, list) else records[0]
+        except LegacyWriteDenied:
+            raise
+        except (TimeoutError, NoteConflict):
+            # A busy vault lock (TimeoutError is an OSError) is a wait, not a bad request.
+            raise LegacyWriteDenied('lock_timeout') from None
+        except (OSError, ValueError, TypeError, RecursionError):
+            raise LegacyWriteDenied('invalid_request') from None
+
+    def index_existing(self, *, full=False) -> dict:
+        """Index existing Markdown without touching the old journal or publishing views."""
+        return self._sync(full, False, None, index_only=True, existing_only=True)
+
+    def sync_existing(self, *, full=False) -> dict:
+        """External selective sync, including recovery before the ordinary source scan."""
+        from beyin_v3_selection_publish import reconcile_pending
+
+        self.store._require_writable()
+        reconcile_pending(self._selection_context())
+        return self.index_existing(full=full)
+
+    def verify_publications(self, proven, *, local_rules, work_request=None, ctx=None):
+        """Read back this index's committed entries for exact source bytes."""
+        if local_rules:
+            # Hidden project rules have their own source reader and must stay out
+            # of normal search. The index can still attest their verified version.
+            from beyin_v3_selection import _read_source
+            from beyin_v3_selection_state import Context
+
+            ctx = Context(self.root, self.state, lambda: datetime.now(timezone.utc))
+            with self.store._connect() as db:
+                db.execute('CREATE TABLE IF NOT EXISTS selective_rule_sources ('
+                           'source_key TEXT PRIMARY KEY, proof TEXT NOT NULL) WITHOUT ROWID')
+                for source, (key, proof) in local_rules.items():
+                    raw = _read_source(ctx, source)
+                    if raw is not None and _hash(raw) == proven[source]['digest']:
+                        db.execute('INSERT OR REPLACE INTO selective_rule_sources VALUES (?, ?)', (key, proof))
+        verified, receipts = [], []
+        with self.store._connect() as db:
+            db.execute('BEGIN')
+            for source, state in proven.items():
+                if source in local_rules:
+                    key, proof = local_rules[source]
+                    row = db.execute('SELECT proof FROM selective_rule_sources WHERE source_key=?', (key,)).fetchone()
+                    matches = row == (proof,)
+                elif Path(source).parent == Path('receipts'):
+                    event = self._receipt_event(source)
+                    row = db.execute('SELECT payload FROM receipts WHERE id=?', (event['event_id'],)).fetchone()
+                    matches = row is not None and json.loads(row[0]) == event
+                    if matches and event.get('work_scope'):
+                        receipts.append((source, event))
+                else:
+                    rows = db.execute('SELECT payload FROM records JOIN markdown_sources USING(id) WHERE source=?',
+                                      (source,)).fetchall()
+                    matches = len(rows) == 1 and json.loads(rows[0][0]).get('source_sha256') == state['digest']
+                if matches:
+                    verified.append(source)
+        if work_request is not None:
+            import beyin_v3_projections as projections
+            from beyin_v3_selection import _lock_owner, _publication_target, evaluate
+            from beyin_v3_selection_publish import snapshot
+
+            selection, payload = work_request['selection'], work_request['payload']
+            if (ctx is None or self.root != ctx.vault or self.state != ctx.state
+                    or _lock_owner(ctx) is None or work_request['op'] != 'receipt'):
+                raise RevisionConflict('invalid_request')
+            source = _publication_target(ctx, 'receipt', payload, None, selection)
+            event = next((event for name, event in receipts if name == source), None)
+            decision = evaluate(ctx, selection, 'receipt', payload, check_freshness=False, report=False)
+            if not decision.get('accepted') or event is None or snapshot(ctx, source) != proven[source]:
+                raise RevisionConflict('conflict')
+            with self.store._connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                issues = projections.project_work_receipts(self, db, ctx, work_request, proven[source])
+                if issues:
+                    raise RevisionConflict('conflict')
+        return tuple(verified)
+
     def sync(self, full=False, recover_views=False, *, index_only=False):
         """Refresh the state index. Full scans ignore cached signatures.
 
         An index-only scan leaves journal replay and vault writes to an explicit sync.
         """
+        ctx = self._selection_context()
+        mode = selection_mode(ctx)['mode']
+        if mode not in ('legacy', 'off'):
+            if recover_views:
+                from beyin_v3_selection import cli_error
+                return cli_error('config_error' if mode == 'config_error' else 'invalid_request')
+            return (self.index_existing if index_only else self.sync_existing)(full=full)
+        if mode == 'off' and not index_only and not self.store.read_only:
+            from beyin_v3_selection_publish import reconcile_pending
+            reconcile_pending(ctx)
         adoption = self._adopt_homepages()
         with ExitStack() as note_locks:
             result = self._sync(full, recover_views, note_locks, index_only)
@@ -1488,10 +1760,16 @@ class SyncEngine:
             return [], aligned
         return resolve_supersedes(rows)[1], False
 
-    def _sync(self, full, recover_views, note_locks, index_only=False):
+    def _sync(self, full, recover_views, note_locks, index_only=False, *, existing_only=False):
+        if recover_views and (reason := self._legacy_write_reason()):
+            from beyin_v3_selection import cli_error
+            return cli_error(reason)
         # Serialize recovery, source scan and projection across local processes.
         with self.store._connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            if existing_only or self._legacy_writes_blocked():
+                existing_only = index_only = True
+                recover_views = False
             db.execute('CREATE TABLE IF NOT EXISTS learning_map_epoch('
                        'singleton INTEGER PRIMARY KEY CHECK(singleton=1), nonce BLOB NOT NULL, entries INTEGER NOT NULL)')
             import beyin_v3_projections as projections
@@ -1512,7 +1790,7 @@ class SyncEngine:
                 except (ValueError, TypeError):
                     pass
             db.execute("INSERT OR REPLACE INTO metadata VALUES ('last_sync_time', ?)", (str(now_sec),))
-            if index_only and any(self.journal.glob('*.json')):
+            if index_only and not existing_only and any(self.journal.glob('*.json')):
                 raise ValueError('pending source operation; run sync first')
             completed, recovery_conflicts = ([], []) if index_only else self._recover(db, note_locks)
             receipt_warnings, receipt_conflicts = self._scan_receipts(db, full=full)
@@ -1701,9 +1979,11 @@ class SyncEngine:
                 # summary refers to a private source is decided by this sync, not the previous one.
                 rendered = _receipt_view_contents(self, db)
                 desired_views = {path: rendered.get(path, content) for path, content in desired_views.items()}
-            view_issues = project_receipts(self, db, warnings, recover_views=recover_views,
-                                          recovered=recovered_views, desired=desired_views,
-                                          allow_view_writes=not index_only and provenance_durable and not layout_issue)
+            view_issues = []
+            if not existing_only:
+                view_issues = project_receipts(self, db, warnings, recover_views=recover_views,
+                                              recovered=recovered_views, desired=desired_views,
+                                              allow_view_writes=not index_only and provenance_durable and not layout_issue)
             for issue in view_issues:
                 if is_receipt_view_conflict(issue):
                     warnings.append(dict(issue, kind='receipt_view'))
@@ -1716,8 +1996,7 @@ class SyncEngine:
                 # A receipt hidden by a directory mtime that did not move surfaces as a view
                 # conflict; the next sync then rescans receipts/ in full.
                 db.execute("DELETE FROM metadata WHERE key='receipt_scan_signature'")
-            # Numbered copy, missing-receipt-source, and privacy-frontmatter normalization warnings are
-            # informational (the source is safely indexed as private); they don't degrade the sync status.
+            # Informational warnings describe sources that the scan could still index.
             degraded_warnings = [w for w in warnings if not is_informational_sync_warning(w)]
             sync_status = 'conflict' if conflicts else 'degraded' if degraded_warnings else 'succeeded'
             actionable_warnings = [w for w in degraded_warnings if is_actionable_sync_warning(w)]
@@ -1796,6 +2075,8 @@ class SyncEngine:
             prune_write_log(db, time.time(), PRUNE_BATCH)
 
     def _intent(self, relative, old_hash, content, kind, event=None):
+        if reason := self._legacy_write_reason():
+            raise RevisionConflict(reason)
         path = self._path(relative)
         entry = self.journal / (_hash(relative) + '.json')
         if entry.exists():
@@ -1834,6 +2115,8 @@ class SyncEngine:
         return entry
 
     def update_task(self, id, expected_revision, changes):
+        if reason := self._legacy_write_reason():
+            raise RevisionConflict(reason)
         allowed = {'title', 'status', 'project', 'visibility', 'facts', 'next_action', 'owner', 'priority', 'due_at', 'updated_at', 'supersedes', 'completion_contract', 'completion_criterion', 'evidence_refs'}
         if not isinstance(changes, dict) or set(changes) - allowed:
             raise ValueError('unsupported task metadata changes')
@@ -1845,7 +2128,9 @@ class SyncEngine:
                 changes = dict(changes, visibility=folded)
         _check_task_dates(changes)
         changes, redacted = self._protect_metadata(changes)
-        with self.store._connect() as db:
+        with note_locked(self), self.store._connect() as db:
+            if reason := self._legacy_write_reason():
+                raise RevisionConflict(reason)
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT payload FROM records WHERE id=?', (id,)).fetchone()
             if not row:
@@ -1889,7 +2174,10 @@ class SyncEngine:
                 if issue:
                     raise ValueError(issue)
                 self._canonical_refs(metadata)
-            self.store._validate(dict(metadata, source=record['source'], text=body))
+            from beyin_v3 import check_timed_write
+            candidate = dict(metadata, source=record['source'], text=body)
+            check_timed_write(candidate)
+            self.store._validate(candidate)
             intended = render(metadata, body)
             self._intent(record['source'], record['source_sha256'], intended, 'task')
         result = self.sync()
@@ -1912,6 +2200,11 @@ class SyncEngine:
         return note_read_source(self, source)
 
     def note_edit(self, request):
+        if isinstance(request, dict) and 'selection' in request:
+            from beyin_v3_selection import managed_ingress
+            return managed_ingress(self._selection_context(), 'note_update', request)
+        if reason := self._legacy_write_reason():
+            raise RevisionConflict(reason)
         if _MODULE_DIR not in sys.path:
             sys.path.insert(0, _MODULE_DIR)
         previous = getattr(self, '_homepage_busy', False)
@@ -2071,7 +2364,10 @@ class SyncEngine:
             'for other Markdown files use note-edit with expected_sha256: null and content'
         )
 
-    def note_create(self, source, text, metadata=None, idempotency_key=None, evidence_refs=None):
+    def note_create(self, source, text, metadata=None, idempotency_key=None, evidence_refs=None, *,
+                    until_today=False, now=None):
+        if reason := self._legacy_write_reason():
+            raise RevisionConflict(reason)
         if _MODULE_DIR not in sys.path:
             sys.path.insert(0, _MODULE_DIR)
         if not isinstance(text, str) or not text.strip() or (metadata is not None and not isinstance(metadata, dict)):
@@ -2121,14 +2417,29 @@ class SyncEngine:
             raise ValueError('supersedes must contain record ids')
         if metadata.get('id') in supersedes:
             raise ValueError('record cannot supersede itself')
+        # Refused before the note lock and any journal: an invalid timed contract writes nothing.
+        if 'until_today' in metadata:
+            raise ValueError('until_today is a command-line flag (--until-today)')
+        if until_today and 'preference_until' in metadata:
+            raise ValueError('--until-today cannot be combined with preference_until')
+
+        from beyin_v3 import check_timed_write
+        from beyin_v3_notes import (_idempotency_path, _journal_idempotency, _replay_idempotency,
+                                    _request_digest, _seal_idempotency)
+        request = {'operation': 'note-create', 'source': source, 'text': text, 'metadata': metadata}
+        fingerprint = None
+        if until_today:
+            # Bind the key to the flag. The clock-derived value may differ on a retry.
+            from beyin_v3_timed import next_local_day_start, utc_now
+            fingerprint = _request_digest(dict(request, until_today=True))
+            metadata['preference_until'] = next_local_day_start(now if now is not None else utc_now())
+        check_timed_write(dict(metadata, source=source, supersedes=supersedes))
         if metadata.get('kind') == 'task':
             raise ValueError('use task-create for new tasks')
         if metadata.get('generated') or metadata.get('kind') == 'receipt':
             raise ValueError('managed note kinds require their dedicated command')
-        from beyin_v3_notes import (_idempotency_path, _journal_idempotency, _replay_idempotency,
-                                    _request_digest, _seal_idempotency)
-        fingerprint = _request_digest({'operation': 'note-create', 'source': source,
-                                       'text': text, 'metadata': metadata})
+        if fingerprint is None:
+            fingerprint = _request_digest(request)
         text, redacted = self._protect(text)
         metadata, meta_redacted = self._protect_metadata(metadata)
         redacted += meta_redacted
@@ -2139,12 +2450,16 @@ class SyncEngine:
         # All participating note writers share this vault-local lock, even when
         # clients use different state roots. Acquire it before the DB transaction.
         with note_locked(self) as folder:
+            if reason := self._legacy_write_reason():
+                raise RevisionConflict(reason)
             self._refuse_excluded(source)
             self._check_note_create_source(source)
             refuse_unicode_alias(self.root, source)
             path = self._check_note_create_path(source)
             idempotency_file = None
             journal = {'status': 'succeeded', 'source': source, 'sha256': _hash(intended)}
+            if 'preference_until' in metadata:
+                journal['preference_until'] = metadata['preference_until']
             if idempotency_key is not None:
                 idempotency_file = _idempotency_path(folder, idempotency_key)
                 replay = _replay_idempotency(self, idempotency_file, source, fingerprint, path, refs)
@@ -2176,6 +2491,8 @@ class SyncEngine:
                                'warnings': warnings, 'conflicts': result['conflicts'],
                                'source_sync': {'status': result['status'], 'warnings': warnings,
                                                'conflicts': result['conflicts']}}
+            if 'preference_until' in journal:
+                created_details['preference_until'] = journal['preference_until']
             if withheld:
                 created_details['source_sync']['privacy_frontmatter_count'] = withheld
             if idempotency_file:
@@ -2185,6 +2502,8 @@ class SyncEngine:
             return created_details
 
     def task_create(self, source, text, metadata):
+        if reason := self._legacy_write_reason():
+            raise RevisionConflict(reason)
         if not isinstance(source, str) or not source.startswith('tasks/') or not source.endswith('.md'):
             raise ValueError('task-create source must be a tasks/ Markdown path')
         validate_source_name(source)
@@ -2233,7 +2552,9 @@ class SyncEngine:
         self._canonical_refs(metadata)
         path = self._path(source)
         intended = render(metadata, text+'\n')
-        with self.store._connect() as db:
+        with note_locked(self), self.store._connect() as db:
+            if reason := self._legacy_write_reason():
+                raise RevisionConflict(reason)
             db.execute('BEGIN IMMEDIATE')
             refuse_unicode_alias(self.root, source)
             if path.exists() or db.execute('SELECT 1 FROM records WHERE id=?', (metadata['id'],)).fetchone():
@@ -2331,6 +2652,8 @@ class SyncEngine:
                        (_hash(event['event_id']), _json(origins)))
 
     def receipt(self, event_id, summary, refs, harness, session=None, links=None, *, write_session=..., evidence=None, reason=None):
+        if denied := self._legacy_write_reason():
+            raise RevisionConflict(denied)
         if not isinstance(event_id, str) or not event_id.strip() or not isinstance(summary, str) or not summary.strip():
             raise ValueError('event id and summary required')
         source = 'receipts/' + _hash(event_id) + '.md'
@@ -2359,7 +2682,9 @@ class SyncEngine:
             if not isinstance(session, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', session):
                 raise ValueError('invalid receipt session')
             event['session'] = session
-        with self.store._connect() as db:
+        with note_locked(self), self.store._connect() as db:
+            if denied := self._legacy_write_reason():
+                raise RevisionConflict(denied)
             db.execute('BEGIN IMMEDIATE')
             if receipt_forgotten(self.root, _hash(event_id)):
                 raise ReceiptConflict('Receipt was explicitly forgotten')
@@ -2434,3 +2759,15 @@ class SyncEngine:
         except Exception:
             pass  # The durable receipt does not depend on machine-local counters.
         return receipt_res
+
+
+# A path-loaded copy must keep its lazily used selective gate importable after the
+# loader restores sys.path. Placed last because beyin_v3_selection imports this runtime.
+# A missing file or an import cycle that is still initializing (beyin_v3_projects imports
+# this module) leaves the later lazy import as before, where any real error still surfaces.
+for _adjacent in ('beyin_v3_notes', 'beyin_v3_selection'):
+    try:
+        __import__(_adjacent)
+    except ImportError:
+        pass
+del _adjacent

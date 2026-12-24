@@ -874,8 +874,16 @@ def scan_companion(vault: Path, state: Path | None = None, now: float | None = N
         if eligible(rules_file):
             try:
                 text = rules_file.read_text(encoding='utf-8')
+                if state is not None:
+                    from beyin_v3_selection_content import automatic_scope
+                    from beyin_v3_selection_state import Context
+                    from beyin_v3_timed import utc_now
+                    scope = automatic_scope(Context(vault, Path(state), utc_now))
+                    if scope is not None:
+                        from beyin_v3_companion import without_v2_window
+                        text = scope.rules(without_v2_window(text))
                 info['rules_count'] = sum(1 for line in text.splitlines() if re.match(r'^(?:[-*+]|\d+[.)])[ \t]', line.strip()))
-            except (OSError, UnicodeDecodeError):
+            except (OSError, ValueError):
                 unreadable.add(rules_file.name)
 
         threads_file = comp_dir / 'Threads.md'
