@@ -259,6 +259,24 @@ class Okunur(PanelTaban):
         b=self.istek('GET','/?gece=k2',cerez=self.giris())[2]
         self.assertIn('&lt;b&gt;x&lt;/b&gt;',b);self.assertNotIn('<b>',b);self.assertNotIn('x</b>',b)
         self.assertIn('Başlık düzeltildi',b);self.assertIn('Özet düzeltildi',b);self.assertIn('Metin değişti',b)
+    def test_eklenen_ve_silinen_kelimede_isaretleme_kacislanir(self):
+        eski,yeni='Eski metin burada','Eski <b>yeni</b> metin <script>x</script> burada'
+        c=self.giris()
+        for ad,(o,y) in dict(ekleme=(eski,yeni),silme=(yeni,eski)).items():
+            with self.subTest(ad):
+                yol=f'notes/{ad}.md'
+                n,s=self.satir(f'# T\n\n{o}\n',lambda m:m.replace(o,y),yol=yol,kosu=ad)
+                b=self.istek('GET','/?gece='+ad,cerez=c)[2]
+                self.assertNotIn('<b>',b);self.assertNotIn('<script>',b)
+                etiket='ins' if ad=='ekleme' else 'del'
+                self.assertRegex(b,rf'<{etiket}>[^<]*&lt;b&gt;yeni&lt;/b&gt;')
+                self.assertRegex(b,rf'<{etiket}>[^<]*&lt;script&gt;x&lt;/script&gt;')
+    def test_baslik_ve_ozet_onsonra_kacislanir(self):
+        x='<b>x</b><script>y</script>'
+        n,s=self.satir('# T\n\nGövde.\n',lambda m:m.replace('"title": "Eski başlık"',f'"title": "{x}"').replace('eski öz',x),ozet='eski öz')
+        b=self.sayfa()
+        self.assertNotIn('<b>',b);self.assertNotIn('<script>',b)
+        self.assertGreaterEqual(b.count('&lt;b&gt;x&lt;/b&gt;&lt;script&gt;y&lt;/script&gt;'),3)
     def test_bozuk_on_bilgi_eski_dugun_duz_farka_doner(self):
         n,s=self.satir('# T\n\nBirinci.\n',lambda m:m.replace('Birinci.','Kısa.'));self.ozet(kisalt=1,taranan=1)
         yol=self.root/s['eski_dosya']
