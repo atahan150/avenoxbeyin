@@ -1,4 +1,4 @@
-import sys, io, json, shutil, tempfile, unittest
+import sys, io, json, fcntl, shutil, tempfile, unittest
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 from unittest import mock
@@ -139,6 +139,38 @@ class BaglaSinavi(Taban):
         aktar.bagla_geri(self.hedef,Path(r['yedek']))
         self.assertEqual(self.dosyalar(),once)
         with self.assertRaises(aktar.BaglaHatasi):aktar.bagla_geri(self.hedef,self.tmp/'yok.tar.gz')
+    def test_yerinde_arsivlenen_ve_arsiv_klasorundeki_etkin_not_secilir(self):
+        self.yaz(f'notes/claude/{KLASOR}/z.md',dict(title='z',kapsam='genel',yukle='arandiginda',durum='arsiv'))
+        self.genel(f'arsiv/claude/{KLASOR}/e.md')
+        istemci.engine(self.hedef,['sync'],timeout=600)
+        r=self.bagla(uygula=True)
+        self.assertEqual(sorted(r['notlar']),sorted([f'notes/claude/{KLASOR}/z.md',f'arsiv/claude/{KLASOR}/e.md']))
+        z=self.oku(f'notes/claude/{KLASOR}/z.md')
+        self.assertEqual((z.kapsam,z.proje,z.durum),('proje',str(self.proje),'arsiv'))
+        self.assertEqual(self.oku(f'arsiv/claude/{KLASOR}/e.md').kapsam,'proje')
+    def test_bozuk_on_bilgi_basa_birakir(self):
+        self.kurulum()
+        (self.hedef/'vault'/f'notes/claude/{KLASOR}/bos.md').write_text('',encoding='utf-8')
+        once=self.snapshot()
+        with self.assertRaises(aktar.BaglaHatasi) as e:self.bagla(uygula=True)
+        self.assertIn(f'notes/claude/{KLASOR}/bos.md',str(e.exception))
+        self.assertEqual(self.snapshot(),once)
+        self.assertFalse(self.yedek.exists())
+    def test_kilit_icinde_donukluk_yeniden_denetlenir(self):
+        self.kurulum()
+        once=self.snapshot()
+        with mock.patch.object(kes,'donuk',side_effect=[False,True]):
+            with self.assertRaises(aktar.BaglaHatasi) as e:self.bagla(uygula=True)
+        self.assertEqual(str(e.exception),kes.DONDURMA_METNI)
+        self.assertEqual(self.snapshot(),once)
+        yedek=self.tmp/'y.tar.gz';yedek.write_bytes(b'x')
+        with mock.patch.object(kes,'donuk',side_effect=[False,True]):
+            with self.assertRaises(aktar.BaglaHatasi) as e:aktar.bagla_geri(self.hedef,yedek)
+        self.assertEqual(str(e.exception),kes.DONDURMA_METNI)
+    def test_bagla_geri_hatali_yedek_bagla_hatasi(self):
+        y=self.tmp/'bozuk.tar.gz';y.write_bytes(b'bozuk')
+        with self.assertRaises(aktar.BaglaHatasi):aktar.bagla_geri(self.hedef,y)
+
 
 class KomutSinavi(Taban):
     def calis(self,*a):
@@ -161,6 +193,22 @@ class KomutSinavi(Taban):
         kod,o,e=self.calis('bagla-geri',yedek,'--hedef',str(self.hedef))
         self.assertEqual((kod,e),(0,''))
         self.assertEqual(self.dosyalar(),once)
+    def test_kilit_baska_surecte_traceback_yok(self):
+        self.kurulum()
+        h=['--hedef',str(self.hedef),'--yedek-dizini',str(self.yedek)]
+        with (self.hedef/'write.lock').open('a') as l:
+            fcntl.flock(l,fcntl.LOCK_EX)
+            kod,o,e=self.calis('bagla',KLASOR,str(self.proje),'--uygula',*h)
+        self.assertEqual((kod,o),(1,''));self.assertIn('write.lock',e)
+    def test_esittir_bicimi_ve_acik_ayirici(self):
+        self.kurulum()
+        kod,o,e=self.calis('bagla',KLASOR,str(self.proje),'--hedef='+str(self.hedef),'--yedek-dizini='+str(self.yedek))
+        self.assertEqual((kod,e),(0,''));self.assertIn('Bağlanacak 3 not',o)
+        kod,o,e=self.calis('bagla','--hedef',str(self.hedef),'--',KLASOR,str(self.proje))
+        self.assertEqual((kod,e),(0,''));self.assertIn('Bağlanacak 3 not',o)
+    def test_bagla_argv(self):
+        self.assertEqual(aktar._bagla_argv(['bagla','--hedef=/x','-k','/p','--uygula']),['bagla','--hedef=/x','--uygula','--','-k','/p'])
+        self.assertEqual(aktar._bagla_argv(['bagla','--','-k','--uygula']),['bagla','--','-k','--uygula'])
     def test_not_yok_ve_hata(self):
         h=['--hedef',str(self.hedef),'--yedek-dizini',str(self.yedek)]
         self.assertEqual(self.calis('bagla',KLASOR,str(self.proje),'--uygula',*h),(0,'Bağlanacak not yok.\n',''))

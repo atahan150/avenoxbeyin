@@ -362,13 +362,14 @@ def bagla_plan(hedef_kok:Path,klasor:str,proje:Path,*,kok:Path=Path('/'))->list[
     proje=proje.resolve(strict=True)
     if ae.klasor_yolu(klasor,kok)!=proje:raise BaglaHatasi('Klasör adı bu proje yoluna çözülmüyor; yanlış eşleme olmasın diye durdum.')
     plan,reddedilecek=[],[]
-    for arsiv,ust in ((False,'notes'),(True,'arsiv')):
+    for arsiv in (False,True):
         for n in notlar.tara(hedef_kok/'vault',arsiv=arsiv):
             if n.kapsam!='genel' or n.proje:continue
             parcalar=n.kimlik.split('/')
-            if len(parcalar)!=4 or parcalar[:3]!=[ust,'claude',klasor]:continue
+            if len(parcalar)!=4 or parcalar[0] not in ('notes','arsiv') or parcalar[1:3]!=['claude',klasor]:continue
             raw=n.yol.read_bytes();metin=raw.decode('utf-8')
-            old,new=notlar.on_bilgi_farki(metin,dict(kapsam='proje',proje=str(proje)))
+            try:old,new=notlar.on_bilgi_farki(metin,dict(kapsam='proje',proje=str(proje)))
+            except ValueError as ex:raise BaglaHatasi('Ön bilgisi değiştirilemeyen not var, hiçbir şey yazılmadı: '+n.kimlik) from ex
             tam=metin.replace(old,new,1)
             if tasi.motor_reddeder(n.kimlik) or istemci.redact(tam,hedef_kok/'state')[1]>0:reddedilecek.append(n.kimlik)
             plan.append((n.kimlik,hashlib.sha256(raw).hexdigest(),old,new))
@@ -380,6 +381,7 @@ def bagla(hedef_kok:Path,klasor:str,proje:Path,yedek_dizin:Path,*,uygula:bool=Fa
     if kes.donuk(hedef_kok):raise BaglaHatasi(kes.DONDURMA_METNI)
     if not uygula:return dict(notlar=[p[0] for p in bagla_plan(hedef_kok,klasor,proje,kok=kok)],yedek=None)
     with _kilitler(hedef_kok):
+        if kes.donuk(hedef_kok):raise BaglaHatasi(kes.DONDURMA_METNI)
         plan=bagla_plan(hedef_kok,klasor,proje,kok=kok)
         kimlikler=[p[0] for p in plan]
         if not plan:return dict(notlar=[],yedek=None)
@@ -402,6 +404,7 @@ def bagla_geri(hedef_kok:Path,yedek:Path)->str:
     if kes.donuk(hedef_kok):raise BaglaHatasi(kes.DONDURMA_METNI)
     if not yedek.is_file():raise BaglaHatasi('Yedek dosyası bulunamadı: '+str(yedek))
     with _kilitler(hedef_kok):
+        if kes.donuk(hedef_kok):raise BaglaHatasi(kes.DONDURMA_METNI)
         try:tasi._geri_yukle(hedef_kok,yedek,_zaman())
         except Exception as ex:raise BaglaHatasi('Geri yükleme başarısız: '+str(ex)) from ex
     return str(yedek)
@@ -411,7 +414,7 @@ def _bagla_main(n)->int:
         if n.komut=='bagla-geri':
             print('Geri yüklendi: '+bagla_geri(n.hedef,n.yedek));return 0
         r=bagla(n.hedef,n.klasor,n.proje,n.yedek_dizini or n.hedef.parent/'yedekler',uygula=n.uygula)
-    except BaglaHatasi as e:
+    except (BaglaHatasi,KilitHatasi) as e:
         print(str(e),file=sys.stderr);return 1
     if not r['notlar']:print('Bağlanacak not yok.');return 0
     if not n.uygula:
@@ -426,8 +429,9 @@ def _bagla_argv(argv:list[str])->list[str]:
     sec,pos,i=[],[],1
     while i<len(argv):
         t=argv[i]
+        if t=='--':pos+=argv[i+1:];break
         if t in ('--hedef','--yedek-dizini') and i+1<len(argv):sec+=[t,argv[i+1]];i+=2;continue
-        if t in ('--uygula','-h','--help'):sec.append(t)
+        if t in ('--uygula','-h','--help') or t.startswith(('--hedef=','--yedek-dizini=')):sec.append(t)
         else:pos.append(t)
         i+=1
     return ['bagla']+sec+['--']+pos

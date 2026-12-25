@@ -51,6 +51,7 @@ def klasor_yolu(ad:str,kok:Path=Path('/'))->Path|None:
             if len(bulunan)>20:return
     kok=Path(kok)
     ara(kok,ad[1:])
+    if len(bulunan)>20:return None  # arama kesildi: belirsiz, kapalı başarısız
     if len(bulunan)==1:return bulunan[0]
     birebir=[b for b in bulunan if ('/'+b.relative_to(kok).as_posix()).replace('/','-')==ad]
     return birebir[0] if len(birebir)==1 else None

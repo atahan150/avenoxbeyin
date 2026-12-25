@@ -508,7 +508,7 @@ def _not_sayfasi(root,kayit,gece):
     bulunamadi=(404,_kabuk('Not bulunamadı',f'<h1>Not bulunamadı.</h1><p><a href="/">Panele dön</a></p>'))
     if not isinstance(kayit,str) or not kayit:return bulunamadi
     r=next((x for x in gece_kayit.satirlar(root) if isinstance(x,dict) and x.get('tur')!='ozet'
-            and x.get('id')==kayit and x.get('karar') in ('kisalt','arsiv') and isinstance(x.get('kimlik'),str)),None)
+            and x.get('id')==kayit and x.get('durum')!='geri_alindi' and x.get('karar') in ('kisalt','arsiv') and isinstance(x.get('kimlik'),str)),None)
     n=_not(root,r['kimlik']) if r else None
     if not n:return bulunamadi
     gecerli=isinstance(gece,str) and any(g['kosu']==gece for g in geceler(root))

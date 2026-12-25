@@ -39,6 +39,10 @@ class Envanter(Taban):
         (self.root/'t/a_b').mkdir(parents=True)
         (self.root/'t/a.b').mkdir(parents=True)
         self.assertIsNone(ae.klasor_yolu('-a-b',self.root/'t'))
+    def test_klasor_yolu_kesilirse_kapali_basarisiz(self):
+        (self.root/'t/a-b').mkdir(parents=True)
+        for c in '_.@ !#$%&+,;=~^`{}()[]'[:20]:(self.root/'t'/('a'+c+'b')).mkdir()
+        self.assertIsNone(ae.klasor_yolu('-a-b',self.root/'t'))
     def test_sir_sayilir(self):
         self.claude_not('-p','a.md','---\nname: a\n---\nanahtar '+SAHTE_ANAHTAR+'\n')
         self.assertGreater(self.bul('-p/a.md').sir,0)

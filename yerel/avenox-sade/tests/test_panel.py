@@ -771,6 +771,10 @@ class KaynakVeTamNot(PanelTaban):
         self.assertEqual(self.sayfa_al('/not?kayit='+s['id'])[0],404)
         gece_kayit.ekle(self.root,dict(kosu='k2',tur='ozet',sayilar={},id='ozetid1'))
         self.assertEqual(self.sayfa_al('/not?kayit=ozetid1')[0],404)
+    def test_not_geri_alindi_satiri_acilmaz(self):
+        self.kayit('notes/a.md')
+        g=gece_kayit.ekle(self.root,dict(kosu='k1',kimlik='notes/a.md',karar='arsiv',gerekce='g',durum='geri_alindi'))
+        self.assertEqual(self.sayfa_al('/not?kayit='+g['id'])[0],404)
     def test_not_private_satir_gizli_metin(self):
         s=self.kayit('notes/a.md',durum_satir='private')
         k,_,b=self.sayfa_al('/not?kayit='+s['id'])
