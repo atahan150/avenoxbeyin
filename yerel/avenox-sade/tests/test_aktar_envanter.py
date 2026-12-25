@@ -31,6 +31,14 @@ class Envanter(Taban):
         (self.root/'t/a/b/c').mkdir(parents=True)
         self.assertIsNone(ae.klasor_yolu('-a-b-c',self.root/'t'))
         self.assertIsNone(ae.klasor_yolu('-yok',self.root/'t'))
+    def test_klasor_yolu_birebir_aday_kazanir(self):
+        (self.root/'t/ghost-order').mkdir(parents=True)
+        (self.root/'t/ghost_order').mkdir(parents=True)
+        self.assertEqual(ae.klasor_yolu('-ghost-order',self.root/'t'),self.root/'t/ghost-order')
+    def test_klasor_yolu_birebir_aday_yoksa_belirsiz(self):
+        (self.root/'t/a_b').mkdir(parents=True)
+        (self.root/'t/a.b').mkdir(parents=True)
+        self.assertIsNone(ae.klasor_yolu('-a-b',self.root/'t'))
     def test_sir_sayilir(self):
         self.claude_not('-p','a.md','---\nname: a\n---\nanahtar '+SAHTE_ANAHTAR+'\n')
         self.assertGreater(self.bul('-p/a.md').sir,0)

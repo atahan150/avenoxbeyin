@@ -34,11 +34,12 @@ def _kodla(yol)->str:
     return re.sub(r'[^A-Za-z0-9-]','-',str(yol))
 
 def klasor_yolu(ad:str,kok:Path=Path('/'))->Path|None:
-    """Kodlanmış klasör adını dosya sisteminde derinlik öncelikli arar; tek eşleşme döner."""
+    """Kodlanmış klasör adını dosya sisteminde derinlik öncelikli arar; tek eşleşme döner.
+    Birden çok eşleşmede yalnız `/`→`-` çevrilince adla birebir aynı olan tek aday döner."""
     if not ad.startswith('-'):return None
     bulunan=[]
     def ara(dizin:Path,kalan:str):
-        if len(bulunan)>1:return
+        if len(bulunan)>20:return
         try:
             with os.scandir(dizin) as it:cocuklar=[e for e in it if e.is_dir(follow_symlinks=False)]
         except OSError:return
@@ -47,9 +48,12 @@ def klasor_yolu(ad:str,kok:Path=Path('/'))->Path|None:
             if not kalan.startswith(k):continue
             if len(kalan)==len(k):bulunan.append(Path(e.path))
             elif kalan[len(k)]=='-':ara(Path(e.path),kalan[len(k)+1:])
-            if len(bulunan)>1:return
-    ara(Path(kok),ad[1:])
-    return bulunan[0] if len(bulunan)==1 else None
+            if len(bulunan)>20:return
+    kok=Path(kok)
+    ara(kok,ad[1:])
+    if len(bulunan)==1:return bulunan[0]
+    birebir=[b for b in bulunan if ('/'+b.relative_to(kok).as_posix()).replace('/','-')==ad]
+    return birebir[0] if len(birebir)==1 else None
 
 def eleme_kosullari(k:Kaynak)->list[str]:
     cikti=[]
