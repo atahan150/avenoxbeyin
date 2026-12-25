@@ -6,8 +6,11 @@ from pathlib import Path
 from urllib.parse import urlsplit, parse_qs, quote
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import gece_kayit, gece, havuz, kes, notlar
+import aktar_envanter as ae
+from istemci import redact
 
 BOSTA_SN=1800
+KOK=Path('/')  # claude klasör adlarının çözüldüğü kök (sınavlarda değişir)
 GOVDE_SINIR=64*1024
 PANEL_GECE=7
 MESGUL='Bekçi meşgul, biraz sonra yeniden dene.'
@@ -91,6 +94,40 @@ def _geri_taze_mi(root,r):
     return simdi==r.get('sonuc_sha')
 
 # --- okunur metinler ---
+def _yol_kisalt(yol):
+    """Ev dizinini `~` ile kısaltır."""
+    y=str(yol);ev=str(Path.home()).rstrip('/')
+    if ev and y==ev:return '~'
+    return '~'+y[len(ev):] if ev and y.startswith(ev+'/') else y
+
+def _yer(n,onbellek):
+    """Notun geldiği yer: proje yolu, claude klasörü, ortak kasa ya da kimliğin klasörü."""
+    if n.proje:return _yol_kisalt(n.proje)
+    p=n.kimlik.split('/')
+    if len(p)>=4 and p[0] in ('notes','arsiv') and p[1]=='claude':
+        kod=p[2]
+        if kod not in onbellek:
+            try:y=ae.klasor_yolu(kod,KOK)
+            except Exception:y=None
+            onbellek[kod]=_yol_kisalt(y) if y else kod+' (klasör bulunamadı)'
+        return onbellek[kod]
+    if p[0]=='wiki':return 'Ortak kasa · wiki'+('/'+p[1] if len(p)>2 else '')
+    return '/'.join(p[:-1]) or n.kimlik
+
+def _kapsam_metni(n):
+    if n.kapsam=='proje':return f'Yalnız {_proje_adi(n.proje) if n.proje else "bir"} projesi'
+    if n.kapsam=='gun':return 'Yalnız bugün'
+    return 'Tüm projeler'
+
+def _kaynak_satiri(n,onbellek,kayit=None,kosu=None):
+    """Kartın ve not sayfasının soluk kaynak satırı; kayıt verilirse sonuna tam not bağlantısı eklenir."""
+    yukleme='Her oturumda yüklenir' if n.yukle=='her-zaman' else 'Aranınca bulunur'
+    metin=f'Geldiği yer: {ESC(_yer(n,onbellek))} · Kapsam: {ESC(_kapsam_metni(n))} · {ESC(yukleme)}'
+    if kayit:
+        url='/not?kayit='+quote(str(kayit),safe='')+('&gece='+quote(str(kosu),safe='') if kosu else '')
+        metin+=f' · <a href="{ESC(url)}">Notun tamamını gör</a>'
+    return f'<p class="soluk kaynak">{metin}</p>'
+
 def _proje_adi(proje,kapsam=None):
     """Projenin kısa adı: yolun son parçası; genel kapsam ya da proje yoksa 'Genel'."""
     if kapsam=='genel' or not proje:return 'Genel'
@@ -290,6 +327,8 @@ details{margin:8px 0}summary{cursor:pointer;color:var(--soluk);display:list-item
 .secenek{display:flex;align-items:center;gap:10px;min-height:44px;cursor:pointer}.secenek input{width:22px;height:22px;margin:0;accent-color:var(--limon)}
 .ret{border-top:1px solid var(--cizgi);margin-top:10px}.ret label{display:block;margin:4px 0}.ret form{margin-top:0}.ret p{margin:4px 0 10px}
 .tam summary{color:var(--mavi)}
+.kabuk.tek{display:block;max-width:60rem}
+.govde-tam{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--panel);border:1px solid var(--cizgi);border-radius:6px;padding:12px 14px;margin:10px 0}
 .yol{overflow-wrap:anywhere;font:13px/1.5 var(--mono);color:var(--soluk)}
 .oneri-metin{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0}
 .liste{list-style:none;padding:0;margin:0;display:grid;gap:6px}
@@ -408,6 +447,7 @@ def _degisiklikler(root,kosu,donuk,etiket=None,cumle='',eski_gece=False):
     if cumle:s.append(f'<p class="ozet-cumle">{ESC(etiket)} — {ESC(cumle)}</p>')
     dokunma={}
     kartlar={}
+    onbellek={}
     for r in satirlar:
         if r.get('kosu')!=kosu:continue
         n=_not(root,r.get('kimlik',''))
@@ -436,15 +476,49 @@ def _degisiklikler(root,kosu,donuk,etiket=None,cumle='',eski_gece=False):
                     for eski_ileti in ('Not sonradan değişti.','Not arşivde değil.','Fark okunamadı.','Not okunamadı.','Eski metin okunamadı.'):
                         icerik=icerik.replace(f'<p class="soluk">{eski_ileti}</p>','')
                     icerik+=f'<p class="soluk">{ESC(BAYAT)}</p>'
+        kaynak=_kaynak_satiri(n,onbellek,r.get('id') if isinstance(r.get('id'),str) and r['id'] else None,kosu) if n else ''
         rz=''.join(f'<span class="rozet {ESC(c)}">{ESC(m)}</span>' for c,m in rozet)
         kid=f' id="kart-{ESC(r["id"])}"' if isinstance(r.get('id'),str) and r['id'] else ''
-        kartlar.setdefault(grup,[]).append(f'<div class="kart"{kid}><div class="kart-ust"><strong>{ESC(baslik)}</strong>{rz}</div><p class="soluk">Neden: {ESC(r.get("gerekce",""))}</p>{icerik}</div>')
+        kartlar.setdefault(grup,[]).append(f'<div class="kart"{kid}><div class="kart-ust"><strong>{ESC(baslik)}</strong>{rz}</div>{kaynak}<p class="soluk">Neden: {ESC(r.get("gerekce",""))}</p>{icerik}</div>')
     if kartlar:s.append(_gruplar(kartlar,''.join))
     else:s.append('<p class="soluk">Bu gece düzeltme ya da arşiv yok.</p>')
     if dokunma:
         sayi=sum(len(v) for v in dokunma.values())
         s.append(f'<details class="dokunma"><summary>Dokunulmayan notlar ({sayi})</summary>{_gruplar(dokunma,lambda l:"<ul>"+"".join(l)+"</ul>","h4")}</details>')
     return '\n'.join(s)
+
+# --- tam not sayfası ---
+GIZLI_NOT='Bu not gizli bilgi içerdiği için panelde gösterilmiyor.'
+
+def _kabuk(baslik,ic):
+    return (f'<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{ESC(baslik)}</title>'
+            f'<style>{CSS}</style></head><body><div class="kabuk tek"><main>{ic}</main></div></body></html>')
+
+def _gizli_mi(root,r,n):
+    """Satır özel diye işaretliyse, ön bilgi gizli diyorsa ya da metinde sır varsa (kapalı başarısız) True."""
+    if r.get('durum')=='private':return True
+    try:
+        ob,_,celiski=ae.normalize_privacy_metadata(n.on_bilgi)
+        if celiski or ob.get('visibility')=='private':return True
+        return redact(n.yol.read_text(encoding='utf-8'),Path(root)/'state')[1]>0
+    except Exception:return True
+
+def _not_sayfasi(root,kayit,gece):
+    """(durum kodu, sayfa). Satır yalnız karar defterinden id ile bulunur; yol sorgudan alınmaz."""
+    bulunamadi=(404,_kabuk('Not bulunamadı',f'<h1>Not bulunamadı.</h1><p><a href="/">Panele dön</a></p>'))
+    if not isinstance(kayit,str) or not kayit:return bulunamadi
+    r=next((x for x in gece_kayit.satirlar(root) if isinstance(x,dict) and x.get('tur')!='ozet'
+            and x.get('id')==kayit and x.get('karar') in ('kisalt','arsiv') and isinstance(x.get('kimlik'),str)),None)
+    n=_not(root,r['kimlik']) if r else None
+    if not n:return bulunamadi
+    gecerli=isinstance(gece,str) and any(g['kosu']==gece for g in geceler(root))
+    geri=('/?gece='+quote(gece,safe='') if gecerli else '/')+'#kart-'+quote(kayit,safe='')
+    donus=f'<p><a href="{ESC(geri)}">Panele dön</a></p>'
+    if _gizli_mi(root,r,n):return 200,_kabuk('Not',f'<h1>Not</h1><p class="soluk">{ESC(GIZLI_NOT)}</p>{donus}')
+    ic=[f'<h1>{ESC(n.baslik)}</h1>',_kaynak_satiri(n,{})]
+    if n.ozet and n.ozet.strip():ic.append(f'<p class="ozet-cumle">{ESC(n.ozet)}</p>')
+    ic.append(f'<div class="govde-tam">{ESC(n.govde)}</div>')
+    return 200,_kabuk(n.baslik,''.join(ic)+donus)
 
 # --- yazan işlemler ---
 def _yaz(root,islem):
@@ -495,6 +569,11 @@ class Isleyici(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlsplit(self.path)
         q=parse_qs(u.query)
+        if u.path=='/not':
+            if not self._cerez_dogru():return self._red()
+            self.server.son=self.server.saat()
+            kod,sayfa=_not_sayfasi(self.server.root,q.get('kayit',[None])[0],q.get('gece',[None])[0])
+            return self._gonder(kod,sayfa.encode())
         if u.path!='/':
             if not self._cerez_dogru():return self._red()
             self.server.son=self.server.saat()

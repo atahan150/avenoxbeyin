@@ -238,6 +238,7 @@ class Okunur(PanelTaban):
         self.assertNotIn('Metin',b.split('id="onceki"')[0].split('id="son-gece"')[1]);self.assertNotIn('Özet düzeltildi',b)
         gorunen=re.sub(r'<form.*?</form>','',b,flags=re.S)
         gorunen=re.sub(r' id="kart-[^"]*"','',gorunen)  # bağlantı çıpası görünmez
+        gorunen=re.sub(r' href="/not\?[^"]*"','',gorunen)  # tam not bağlantısının adresi görünmez
         for yasak in ('@@','"title"',s['id'],'uygulandı'):self.assertNotIn(yasak,gorunen)
     def test_govde_kisaldi(self):
         n,s=self.satir('# Eski başlık\n\nSabit paragraf burada.\n\nBu cümle epey uzundu ve gereksizdi.\n',lambda m:m.replace('Bu cümle epey uzundu ve gereksizdi.','Bu cümle kısa.'));self.ozet(kisalt=1,taranan=1)
@@ -292,7 +293,7 @@ class Okunur(PanelTaban):
         b=self.sayfa()
         i=[b.index(f'<h3>{a}</h3>') for a in ('Genel','alfa-proje','zeta-proje')]
         self.assertEqual(i,sorted(i))
-        self.assertNotIn('/x/alfa-proje',b.split('id="onceki"')[0])
+        self.assertNotIn('<h3>/x/alfa-proje',b.split('id="onceki"')[0])  # grup başlığı tam yol göstermez (kaynak satırı gösterir)
     def test_dokunulmayanlar_gruplu_ve_katlanmis(self):
         self.gece_notu('notes/d.md','arandiginda','# D\n',title='Dokunulan',proje='/x/alfa-proje')
         gece_kayit.ekle(self.root,dict(kosu='k1',kimlik='notes/d.md',karar='dokunma',gerekce='iyi hâlde',durum='uygulandi'))
@@ -678,5 +679,115 @@ class Baslat(unittest.TestCase):
             with redirect_stdout(o):self.assertEqual(hafiza.run(self.root,['panel-kapat']),0)
             self.assertEqual(o.getvalue(),'Panel kapatıldı\n')
             c.assert_called_once_with(['systemctl','--user','stop','avenox-panel.service'],sessiz=True)
+
+class KaynakVeTamNot(PanelTaban):
+    SIR='sk-'+'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8'
+    def kayit(self,yol,karar='arsiv',govde='# Başlık\n\nGövde metni.\n',kosu='k1',**meta):
+        self.gece_notu(yol,meta.pop('yukle','arandiginda'),govde,**meta);self.esitle()
+        s=gece_kayit.ekle(self.root,dict(kosu=kosu,kimlik=yol,karar=karar,gerekce='yinelenen',durum=meta.pop('durum_satir','uygulandi')))
+        gece_kayit.ekle(self.root,dict(kosu=kosu,tur='ozet',sayilar={}))
+        return s
+    def cerez_al(self):
+        if not hasattr(self,'_cerez'):self._cerez=self.giris()
+        return self._cerez
+    def ana(self):
+        _,_,b=self.istek('GET','/',cerez=self.cerez_al());return b
+    def kaynak(self,b):
+        m=re.search(r'<p class="soluk kaynak">(.*?)</p>',b,re.S);self.assertTrue(m,'kaynak satırı yok');return m[1]
+    def sayfa_al(self,yol,cerez=True):
+        return self.istek('GET',yol,cerez=self.cerez_al() if cerez else None)
+    # --- Parça 3 ---
+    def test_kart_proje_notu(self):
+        s=self.kayit('notes/a.md')
+        k=self.kaynak(self.ana())
+        self.assertIn('Geldiği yer: ~/is/proje',k)
+        self.assertIn('Kapsam: Yalnız proje projesi',k);self.assertIn('Aranınca bulunur',k)
+        self.assertIn(f'href="/not?kayit={s["id"]}&amp;gece=k1"',k);self.assertTrue(k.rstrip().endswith('Notun tamamını gör</a>'))
+    def test_kart_kaynak_neden_ustunde_ve_her_zaman(self):
+        self.kayit('notes/a.md',yukle='her-zaman')
+        b=self.ana()
+        self.assertLess(b.index('Geldiği yer:'),b.index('Neden: yinelenen'))
+        self.assertIn('Her oturumda yüklenir',b)
+    def test_kart_kapsam_gun_ve_genel(self):
+        self.kayit('notes/a.md',kapsam='gun',proje=None)
+        self.assertIn('Kapsam: Yalnız bugün',self.kaynak(self.ana()))
+    def test_kart_claude_klasoru_genel_notu(self):
+        self.kayit('notes/claude/-home-is-proje/a.md',kapsam='genel',proje=None)
+        with mock.patch.object(panel,'KOK',self.tmp):
+            k=self.kaynak(self.ana())
+        self.assertIn('Geldiği yer: ~/is/proje ·',k);self.assertIn('Kapsam: Tüm projeler',k)
+    def test_kart_claude_klasoru_arsivde(self):
+        self.kayit('arsiv/claude/-home-is-proje/a.md',kapsam='genel',proje=None,durum='arsiv')
+        with mock.patch.object(panel,'KOK',self.tmp):
+            self.assertIn('Geldiği yer: ~/is/proje ·',self.kaynak(self.ana()))
+    def test_kart_cozulemeyen_kod(self):
+        self.kayit('notes/claude/-yok-yer/a.md',kapsam='genel',proje=None)
+        with mock.patch.object(panel,'KOK',self.tmp):
+            self.assertIn('Geldiği yer: -yok-yer (klasör bulunamadı) ·',self.kaynak(self.ana()))
+    def test_kart_wiki_notu(self):
+        self.kayit('wiki/entities/a.md',kapsam='genel',proje=None)
+        self.assertIn('Geldiği yer: Ortak kasa · wiki/entities ·',self.kaynak(self.ana()))
+    def test_kart_kod_onbellegi_bir_kez_cozer(self):
+        for i in range(3):self.kayit(f'notes/claude/-yok-yer/n{i}.md',kapsam='genel',proje=None)
+        with mock.patch.object(panel,'KOK',self.tmp),mock.patch.object(panel.ae,'klasor_yolu',return_value=None) as m:
+            self.ana()
+        self.assertEqual(m.call_count,1)
+    def test_kart_okunamayan_notta_kaynak_satiri_yok(self):
+        gece_kayit.ekle(self.root,dict(kosu='k1',kimlik='notes/yok.md',karar='arsiv',gerekce='g',durum='uygulandi'))
+        gece_kayit.ekle(self.root,dict(kosu='k1',tur='ozet',sayilar={}))
+        b=self.ana()
+        self.assertNotIn('Geldiği yer',b);self.assertNotIn('Notun tamamını gör',b)
+    def test_kaynak_satiri_kacislanir(self):
+        self.kayit('notes/claude/-<b>x/a.md',kapsam='genel',proje=None)
+        b=self.ana()
+        self.assertNotIn('<b>x',b)
+    # --- Parça 4 ---
+    def test_not_cerezsiz_reddedilir(self):
+        s=self.kayit('notes/a.md')
+        k,_,b=self.sayfa_al('/not?kayit='+s['id'],cerez=False)
+        self.assertEqual(k,403);self.assertNotIn('Gövde metni',b)
+    def test_not_gecerli_satir_govde_gorunur(self):
+        s=self.kayit('notes/a.md',ozet='Kısa özet')
+        k,h,b=self.sayfa_al('/not?kayit='+s['id']+'&gece=k1')
+        self.assertEqual(k,200)
+        for m in ('<h1>Eski başlık</h1>','Gövde metni.','Kısa özet','Geldiği yer: ~/is/proje'):self.assertIn(m,b)
+        self.assertIn('white-space:pre-wrap',b);self.assertNotIn('"title"',b)
+        self.assertIn(f'href="/?gece=k1#kart-{s["id"]}">Panele dön',b)
+        self.assertIn("default-src 'none'",h['Content-Security-Policy']);self.assertEqual(h['Referrer-Policy'],'same-origin')
+    def test_not_gece_dogrulanmamissa_yalniz_kart(self):
+        s=self.kayit('notes/a.md')
+        _,_,b=self.sayfa_al('/not?kayit='+s['id']+'&gece='+quote('"><script>x'))
+        self.assertIn(f'href="/#kart-{s["id"]}">Panele dön',b);self.assertNotIn('<script>x',b)
+        _,_,b=self.sayfa_al('/not?kayit='+s['id'])
+        self.assertIn(f'href="/#kart-{s["id"]}">Panele dön',b)
+    def test_not_bilinmeyen_ve_eksik_id_404(self):
+        self.kayit('notes/a.md')
+        for yol in ('/not?kayit=yok123','/not','/not?kayit=','/not?kayit=../../etc/passwd','/not?kayit='+quote('notes/a.md'),'/not?kayit=%2e%2e%2f%2e%2e%2fetc%2fpasswd'):
+            with self.subTest(yol=yol):
+                k,_,b=self.sayfa_al(yol)
+                self.assertEqual(k,404);self.assertIn('Not bulunamadı.',b);self.assertNotIn('Gövde metni',b)
+    def test_not_dokunma_ve_ozet_satiri_acilmaz(self):
+        s=self.kayit('notes/a.md',karar='dokunma')
+        self.assertEqual(self.sayfa_al('/not?kayit='+s['id'])[0],404)
+        gece_kayit.ekle(self.root,dict(kosu='k2',tur='ozet',sayilar={},id='ozetid1'))
+        self.assertEqual(self.sayfa_al('/not?kayit=ozetid1')[0],404)
+    def test_not_private_satir_gizli_metin(self):
+        s=self.kayit('notes/a.md',durum_satir='private')
+        k,_,b=self.sayfa_al('/not?kayit='+s['id'])
+        self.assertEqual(k,200);self.assertIn('Bu not gizli bilgi içerdiği için panelde gösterilmiyor.',b)
+        self.assertNotIn('Gövde metni',b);self.assertNotIn('Eski başlık',b.split('<main>')[1])
+    def test_not_on_bilgi_private_gizli(self):
+        s=self.kayit('notes/a.md',visibility='private')
+        _,_,b=self.sayfa_al('/not?kayit='+s['id'])
+        self.assertIn('panelde gösterilmiyor',b);self.assertNotIn('Gövde metni',b)
+    def test_not_sir_iceren_gizli(self):
+        s=self.kayit('notes/a.md',govde='# B\n\nanahtar '+self.SIR+'\n')
+        _,_,b=self.sayfa_al('/not?kayit='+s['id'])
+        self.assertIn('panelde gösterilmiyor',b);self.assertNotIn(self.SIR,b)
+    def test_not_script_kacislanir(self):
+        kotu='<script>alert(1)</script>'
+        s=self.kayit('notes/a.md',govde=f'# {kotu}\n\n{kotu} gövde\n',ozet=kotu)
+        _,_,b=self.sayfa_al('/not?kayit='+s['id'])
+        self.assertIn('&lt;script&gt;',b);self.assertNotIn('<script>alert',b)
 
 if __name__=='__main__':unittest.main()
