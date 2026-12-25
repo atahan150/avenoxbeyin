@@ -1,9 +1,10 @@
-"""Tek seferlik hafıza aktarımı. Alt komutlar: kuru (rapor ve plan üretir, hiçbir şey taşımaz), uygula, geri."""
+"""Tek seferlik hafıza aktarımı. Alt komutlar: kuru (rapor ve plan üretir, hiçbir şey taşımaz), uygula, geri;
+bagla (bir claude klasörünün kapsamı genel olan notlarını bir projeye bağlar, --uygula ile yazar), bagla-geri."""
 import fcntl,hashlib,json,os,re,subprocess,sys,tempfile,time
 from contextlib import ExitStack,contextmanager
 from datetime import datetime
 from pathlib import Path
-import aktar_envanter as ae,istemci,kes,notlar
+import aktar_envanter as ae,istemci,kes,notlar,tasi
 from aktar_envanter import Kaynaklar
 
 HEDEF_ALTLAR=('notes','wiki','arsiv','knowledge')
@@ -18,6 +19,7 @@ class RaporVarHatasi(Exception):pass
 class KilitHatasi(Exception):pass
 class ManifestVarHatasi(Exception):pass
 class SyncHatasi(Exception):pass
+class BaglaHatasi(Exception):pass
 class KaynakDegistiHatasi(Exception):
     def __init__(self,liste):
         self.liste=liste
@@ -347,8 +349,92 @@ def geri(hedef_kok:Path,parti:str)->list[str]:
         os.replace(manifest,hedef)
     return []
 
+def _zaman():
+    return time.strftime('%Y%m%d-%H%M%S')+'-%06d'%(time.time_ns()//1000%1000000)
+
+def bagla_plan(hedef_kok:Path,klasor:str,proje:Path,*,kok:Path=Path('/'))->list[tuple]:
+    """Seçilecek notlar: kimliği notes|arsiv/claude/<klasor>/ doğrudan çocuğu, kapsamı genel, projesi boş.
+    Dönen: (kimlik, sha256, eski parça, yeni parça). Hiçbir şey yazmaz."""
+    hedef_kok=Path(hedef_kok)
+    if not klasor.startswith('-') or '/' in klasor:raise BaglaHatasi('Klasör adı `-` ile başlamalı ve `/` içermemeli.')
+    proje=Path(proje)
+    if not proje.is_absolute() or not proje.is_dir():raise BaglaHatasi('Proje yolu mutlak ve var olan bir klasör olmalı.')
+    proje=proje.resolve(strict=True)
+    if ae.klasor_yolu(klasor,kok)!=proje:raise BaglaHatasi('Klasör adı bu proje yoluna çözülmüyor; yanlış eşleme olmasın diye durdum.')
+    plan,reddedilecek=[],[]
+    for arsiv,ust in ((False,'notes'),(True,'arsiv')):
+        for n in notlar.tara(hedef_kok/'vault',arsiv=arsiv):
+            if n.kapsam!='genel' or n.proje:continue
+            parcalar=n.kimlik.split('/')
+            if len(parcalar)!=4 or parcalar[:3]!=[ust,'claude',klasor]:continue
+            raw=n.yol.read_bytes();metin=raw.decode('utf-8')
+            old,new=notlar.on_bilgi_farki(metin,dict(kapsam='proje',proje=str(proje)))
+            tam=metin.replace(old,new,1)
+            if tasi.motor_reddeder(n.kimlik) or istemci.redact(tam,hedef_kok/'state')[1]>0:reddedilecek.append(n.kimlik)
+            plan.append((n.kimlik,hashlib.sha256(raw).hexdigest(),old,new))
+    if reddedilecek:raise BaglaHatasi('Bağlanamayan notlar var, hiçbir şey yazılmadı: '+', '.join(reddedilecek))
+    return plan
+
+def bagla(hedef_kok:Path,klasor:str,proje:Path,yedek_dizin:Path,*,uygula:bool=False,kok:Path=Path('/'))->dict:
+    hedef_kok=Path(hedef_kok)
+    if kes.donuk(hedef_kok):raise BaglaHatasi(kes.DONDURMA_METNI)
+    if not uygula:return dict(notlar=[p[0] for p in bagla_plan(hedef_kok,klasor,proje,kok=kok)],yedek=None)
+    with _kilitler(hedef_kok):
+        plan=bagla_plan(hedef_kok,klasor,proje,kok=kok)
+        kimlikler=[p[0] for p in plan]
+        if not plan:return dict(notlar=[],yedek=None)
+        yedek=tasi._yedekle(hedef_kok,yedek_dizin)
+        try:
+            for kimlik,sha,old,new in plan:
+                res=istemci.engine(hedef_kok,['note-edit','--file','-'],dict(source=kimlik,expected_sha256=sha,edits=[dict(old=old,new=new)]))
+                if res.get('status')!='written':raise BaglaHatasi('Motor notu yazmadı: '+kimlik)
+            sy=istemci.engine(hedef_kok,['sync'],timeout=600)
+            if sy.get('status')!='succeeded' or sy.get('conflicts'):raise BaglaHatasi('Eşitleme çakıştı.')
+        except Exception as ex:
+            try:tasi._geri_yukle(hedef_kok,yedek,_zaman())
+            except Exception as ex2:
+                raise BaglaHatasi('Bağlama yarım kaldı ve geri yükleme başarısız; yedekten elle geri yükle: '+yedek) from ex2
+            raise BaglaHatasi('Bağlama yarım kaldı, her şey yedekten geri yüklendi. Yedek: '+yedek) from ex
+    return dict(notlar=kimlikler,yedek=yedek)
+
+def bagla_geri(hedef_kok:Path,yedek:Path)->str:
+    hedef_kok=Path(hedef_kok);yedek=Path(yedek)
+    if kes.donuk(hedef_kok):raise BaglaHatasi(kes.DONDURMA_METNI)
+    if not yedek.is_file():raise BaglaHatasi('Yedek dosyası bulunamadı: '+str(yedek))
+    with _kilitler(hedef_kok):
+        try:tasi._geri_yukle(hedef_kok,yedek,_zaman())
+        except Exception as ex:raise BaglaHatasi('Geri yükleme başarısız: '+str(ex)) from ex
+    return str(yedek)
+
+def _bagla_main(n)->int:
+    try:
+        if n.komut=='bagla-geri':
+            print('Geri yüklendi: '+bagla_geri(n.hedef,n.yedek));return 0
+        r=bagla(n.hedef,n.klasor,n.proje,n.yedek_dizini or n.hedef.parent/'yedekler',uygula=n.uygula)
+    except BaglaHatasi as e:
+        print(str(e),file=sys.stderr);return 1
+    if not r['notlar']:print('Bağlanacak not yok.');return 0
+    if not n.uygula:
+        print('Kuru çalıştırma, hiçbir şey yazılmadı. Bağlanacak %d not:'%len(r['notlar']))
+        for k in r['notlar']:print('  '+k)
+        return 0
+    print('Bağlandı: %d not. Yedek: %s'%(len(r['notlar']),r['yedek']));return 0
+
+def _bagla_argv(argv:list[str])->list[str]:
+    """Klasör adı `-` ile başladığı için argparse seçenek sanar: seçenekler öne, konumsal değerler `--` sonrasına."""
+    if not argv or argv[0]!='bagla':return argv
+    sec,pos,i=[],[],1
+    while i<len(argv):
+        t=argv[i]
+        if t in ('--hedef','--yedek-dizini') and i+1<len(argv):sec+=[t,argv[i+1]];i+=2;continue
+        if t in ('--uygula','-h','--help'):sec.append(t)
+        else:pos.append(t)
+        i+=1
+    return ['bagla']+sec+['--']+pos
+
 def main(argv=None)->int:
     import argparse
+    argv=_bagla_argv(list(sys.argv[1:] if argv is None else argv))
     ev=Path.home()
     a=argparse.ArgumentParser(prog='aktar.py')
     alt=a.add_subparsers(dest='komut',required=True)
@@ -359,7 +445,16 @@ def main(argv=None)->int:
         q.add_argument('--kasa',type=Path,default=ev/'Genel/ikinci-beyin/kasa')
         q.add_argument('--hedef',type=Path,default=ev/'Genel/ikinci-beyin/bekci')
         q.add_argument('--rapor-dizini',type=Path,default=None)
+    for ad,yardim in (('bagla','bir claude klasörünün genel notlarını projeye bağlar (--uygula olmadan kuru)'),('bagla-geri','bağlamayı yedekten geri yükler')):
+        q=alt.add_parser(ad,help=yardim)
+        if ad=='bagla':
+            q.add_argument('klasor');q.add_argument('proje',type=Path)
+            q.add_argument('--uygula',action='store_true')
+        else:q.add_argument('yedek',type=Path)
+        q.add_argument('--hedef',type=Path,default=ev/'Genel/ikinci-beyin/bekci')
+        q.add_argument('--yedek-dizini',type=Path,default=None)
     n=a.parse_args(argv)
+    if n.komut in ('bagla','bagla-geri'):return _bagla_main(n)
     rapor=n.rapor_dizini or n.hedef/'rapor'
     try:
         if n.komut=='geri':

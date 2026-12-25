@@ -25,6 +25,7 @@ PATCH = re.compile(r'^\*\*\* (?:Add File|Update File|Delete File|Move to):[ \t]*
 HAFIZA = re.compile(r'(?:^|[|;&\n])\s*(?:(?:~|\$HOME|' + re.escape(str(HOME)) + r')/\.local/bin/)?'
                     + araclar.hafiza_deseni() + r'(?:\s|<|[;|&]|$)')
 SAHIP = re.compile(r'(?:^|[\s/;&|("\'`])hafiza\s+(?:tasi|oneri-ret|oneri-kabul|gece-geri|gece|panel-kapat|panel)\b')
+SAHIP_AKTAR = re.compile(r'(?:^|[\s/;&|("\'`])aktar\.py\s+(?:bagla|bagla-geri)\b')
 SAHIP_REASON = 'Bu komut yalnız sahibin. Sahip kendi kabuğunda ! ile çalıştırır.'
 SHELL_TOOLS = ('bash', 'shell', 'execcommand', 'runcommand', 'runshellcommand', 'shellcommand',
                'powershell', 'localshell', 'executecommand', 'terminal')
@@ -205,7 +206,7 @@ def denied(event):
 def owner_match(text):
     plain = re.sub(r'\\\n', '', text)
     plain = re.sub(r'[\'"\\]', '', plain).replace('`', ' ')
-    return bool(SAHIP.search(text) or SAHIP.search(plain))
+    return any(r.search(t) for r in (SAHIP, SAHIP_AKTAR) for t in (text, plain))
 
 
 def owner_only(event):
