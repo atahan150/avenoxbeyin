@@ -30,7 +30,7 @@ profile = Path(os.environ['CODEX_HOME'])
 import tomllib
 assert str(cwd)=='/work' and not list(cwd.iterdir())
 assert str(profile)=='/client' and not (profile/'auth.json').exists()
-assert not Path('/vault').exists() and not Path('/home/aorus').exists()
+assert not Path('/vault').exists() and not Path('HOSTHOME').exists()
 assert 'UNRELATED' not in os.environ
 cfg=tomllib.loads((profile/'config.toml').read_text())
 assert cfg['history']['persistence']=='none' and cfg['analytics']['enabled'] is False
@@ -251,7 +251,7 @@ class ReviewerTest(unittest.TestCase):
             root = Path(kwargs['cwd']).parent
             marker = root / 'marker'
             marker.mkdir()
-            fake = FAKE.replace('EXPECTED', sha256(json.dumps(self.view, sort_keys=True).encode()).hexdigest())
+            fake = FAKE.replace('EXPECTED', sha256(json.dumps(self.view, sort_keys=True).encode()).hexdigest()).replace('HOSTHOME', str(Path.home()))
             # Sadece bu sınamada sahte istemci ve hazır işareti için bağlar.
             args = args[:args.index('--remount-ro')] + [
                 '--ro-bind','/usr','/usr','--symlink','usr/lib','/lib64','--symlink','usr/lib','/lib',

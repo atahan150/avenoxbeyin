@@ -242,6 +242,78 @@ class Arama(Taban):
         self.assertEqual([x['scope'] for x in rows],['project'])
         self.assertTrue(rows[0]['match'])
 
+class Oturum(Taban):
+    def ayar(self,run,model='claude-opus-5-5'):
+        r=self.review()
+        cmd=(['/usr/bin/bwrap','--remount-ro','/','--','/cli'],{},'sid1')
+        gorulen=[]
+        def sahte(c,**k):
+            gorulen.append(c)
+            return run(r,c,model)
+        return r,cmd,sahte,gorulen
+    def cagir(self,r,cmd,sahte,manager):
+        with mock.patch.object(yonet,'command',return_value=cmd),mock.patch.object(yonet.subprocess,'run',side_effect=sahte):
+            return yonet.oturum(self.root,r,'sistem',{'a':1},manager=manager,tools=portal.TOOLS,arac=portal.tool)
+    def tamam(self,r,c,model):
+        r.decision=('keep',{})
+        adlar=['mcp__bekci__'+t['name'] for t in portal.TOOLS]
+        out=json.dumps(dict(type='system',subtype='init',tools=adlar,session_id='sid1',model=model))+'\n'
+        out+=json.dumps(dict(type='result',session_id='sid1',modelUsage={'claude-opus-5-5':{}},is_error=False))+'\n'
+        return mock.Mock(returncode=0,stdout=out,stderr='')
+    def test_oturum_kota(self):
+        r,cmd,sahte,_=self.ayar(lambda r,c,m:mock.Mock(returncode=1,stdout='',stderr='429 rate limit'))
+        self.assertEqual(self.cagir(r,cmd,sahte,Path('/x/m.py')),'quota')
+    def test_oturum_tamam(self):
+        r,cmd,sahte,gorulen=self.ayar(self.tamam)
+        yol=Path('/x/ozel-yonetici.py')
+        self.assertEqual(self.cagir(r,cmd,sahte,yol),'ok')
+        c=gorulen[0]
+        i=c.index('/manager.py')
+        self.assertEqual((c[i-2],c[i-1]),('--ro-bind',yol))
+        degerler=c[c.index('--allowedTools')+1]
+        self.assertEqual(degerler,','.join(sorted('mcp__bekci__'+t['name'] for t in portal.TOOLS)))
+    def test_oturum_yanlis_model_reddedilir(self):
+        r,cmd,sahte,_=self.ayar(self.tamam,model='baska')
+        with self.assertRaises(ValueError):
+            self.cagir(r,cmd,sahte,Path('/x/m.py'))
+    def test_notes_acik_cwd(self):
+        self.yaz('notes/p.md',ob(title='P',kapsam='proje',proje=str(self.cwd))+'alfa\n')
+        baska=self.home/'baska';baska.mkdir()
+        self.assertEqual([(s,n.kimlik) for s,n in yonet.notes(self.root,cwd=self.cwd)],[('project','notes/p.md')])
+        self.assertEqual(list(yonet.notes(self.root,cwd=baska)),[])
+        self.assertEqual([(s,n.kimlik) for s,n in yonet.notes(self.root)],[('project','notes/p.md')])
+        self.assertEqual(yonet.project_root(baska),baska)
+    def test_review_cwd_ve_yalniz_genel(self):
+        self.yaz('notes/a.md',ob(title='A',kapsam='proje',proje=str(self.cwd))+'alfa\n')
+        self.yaz('notes/b.md',ob(title='B',kapsam='genel')+'beta\n')
+        r=self.review()
+        r.yalniz_genel=True
+        rows=r.call('search',dict(query='',page='1'))['rows']
+        self.assertEqual([x['scope'] for x in rows],['global'])
+        r2=self.review();r2.cwd=self.home
+        rows=r2.call('search',dict(query='',page='1'))['rows']
+        self.assertEqual([x['scope'] for x in rows],['global'])
+    def test_tercih_denetle(self):
+        import beyin_v3_preferences
+        temiz=dict(secret_filter=True,auto_sync=False,context_mode='off')
+        with mock.patch.object(beyin_v3_preferences,'read',return_value=temiz):
+            self.assertIsNone(yonet.tercih_denetle(self.root))
+        kotu=dict(secret_filter=True,auto_sync=True,context_mode='off')
+        with mock.patch.object(beyin_v3_preferences,'read',return_value=kotu):
+            with self.assertRaises(ValueError):yonet.tercih_denetle(self.root)
+            with mock.patch.object(yonet,'tercih_denetle',side_effect=ValueError) as m:
+                with self.assertRaises(ValueError):yonet.manage(self.root,('x',),{})
+                m.assert_called_once_with(self.root)
+    def test_flip_modul_islevi(self):
+        self.yaz('notes/f.md',ob(title='F',kapsam='genel')+'# F\n\nmetin\n')
+        self.esitle()
+        import hashlib
+        sha=lambda:hashlib.sha256((self.v/'notes/f.md').read_bytes()).hexdigest()
+        yonet.flip(self.root,'archive',{'notes/f.md':sha()})
+        self.assertTrue(notlar.arsivde(notlar.oku(self.v,'notes/f.md')))
+        yonet.flip(self.root,'restore',{'notes/f.md':sha()})
+        self.assertFalse(notlar.arsivde(notlar.oku(self.v,'notes/f.md')))
+
 class Gerekce(unittest.TestCase):
     def test_gerekce_karardan_alinir(self):
         r=mock.Mock(decision=('reject',dict(reason='  Dayanak yok.  ')))

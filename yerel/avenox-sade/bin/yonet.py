@@ -74,18 +74,18 @@ def page(rows,n):
 
 import fihrist, notlar, ara
 
-def project_root():
-    cwd=Path.cwd().resolve()
+def project_root(cwd=None):
+    cwd=Path(cwd or Path.cwd()).resolve()
     project=next((p for p in (cwd,*cwd.parents) if (p/'.git').exists()),cwd)
     return project
 
 def project_key():
     return fihrist.key(project_root())
 
-def notes(root,inactive=False):
+def notes(root,inactive=False,cwd=None):
     """(kapsam etiketi, Not) çiftleri; yalnız bu klasör zincirinin ve genelin notları görünür."""
-    current=project_root()
-    levels=list(fihrist.levels(Path.cwd()))
+    current=project_root(cwd)
+    levels=list(fihrist.levels(Path(cwd or Path.cwd())))
     now=datetime.now().astimezone()
     for n in notlar.tara(Path(root)/'vault',arsiv=inactive):
         i=notlar.seviye_sirasi(n,levels)
@@ -145,6 +145,8 @@ class Review:
         self.parts=[dict(turn=i,part=j//4000+1,text=t[j:j+4000]) for i,t in enumerate(self.human,1) for j in range(0,len(t),4000)]
         self.seen=set()
         self.pages={}
+        self.cwd=None
+        self.yalniz_genel=False
     def call(self,name,a):
         require(not self.decision)
         self.calls.append(name)
@@ -162,11 +164,12 @@ class Review:
                 self.seen.update((x['turn'],x['part']) for x in rows)
                 return dict(rows=rows,more=n<len(pages))
             rows=[]
-            seen=dict((n.kimlik,(scope,n)) for scope,n in notes(self.root,inactive=name=='archived'))
+            seen=dict((n.kimlik,(scope,n)) for scope,n in notes(self.root,inactive=name=='archived',cwd=self.cwd))
+            if self.yalniz_genel:seen=dict((k,v) for k,v in seen.items() if v[0]=='global')
             if not q.strip() or q.strip()=='*':
                 found=[(k,n.yol.read_text()[:160]) for k,(_,n) in seen.items()]
             else:
-                found=[(r['kimlik'],r['parca']) for r in ara.ara(self.root,a['query'],Path.cwd(),arsiv=name=='archived',limit=32) if r['kimlik'] in seen]
+                found=[(r['kimlik'],r['parca']) for r in ara.ara(self.root,a['query'],self.cwd or Path.cwd(),arsiv=name=='archived',limit=32) if r['kimlik'] in seen]
             for kimlik,match in found:
                 scope,n=seen[kimlik]
                 if name=='archived':scope='archived-'+scope
@@ -213,7 +216,7 @@ class Review:
         ids=[i.strip() for i in a['ids'].split(',')]
         selected=ids+([a['keep']] if name=='merge' else [])
         require(len(set(selected))==len(selected) and all(selected))
-        allowed=dict((n.kimlik,scope) for scope,n in notes(self.root,inactive=name=='restore'))
+        allowed=dict((n.kimlik,scope) for scope,n in notes(self.root,inactive=name=='restore',cwd=self.cwd))
         sources={}
         scopes=set()
         keep=None
@@ -251,7 +254,7 @@ class Review:
         if name=='edit':
             scope,n=self.refs[a['id']]
             path=n.yol
-            require(n.kimlik in [x.kimlik for _,x in notes(root)] and scope in ('project','global'))
+            require(n.kimlik in [x.kimlik for _,x in notes(root,cwd=self.cwd)] and scope in ('project','global'))
             digest,_=self.opened[a['id']]
             orig=path.read_bytes()
             require(hashlib.sha256(orig).hexdigest()==digest and orig.decode().count(a['old'])==1)
@@ -275,28 +278,31 @@ class Review:
         return outcome
 
     def flip(self,name,sources):
-        """Hedef notların ön bilgisini motor note-edit ile değiştirir; ardından eşitler."""
-        vault=self.root/'vault'
-        plan=[]
-        for kimlik,digest in sources.items():
-            n=notlar.oku(vault,kimlik)
-            raw=n.yol.read_bytes()
-            require(hashlib.sha256(raw).hexdigest()==digest)
-            ob=n.on_bilgi
-            status=ob.get('status')
-            if name=='restore':
-                onceki=ob.get('onceki_status')
-                alanlar=dict(durum='etkin',onceki_status=None,
-                             status=onceki if onceki not in (None,'') and not notlar.emekli_mi(onceki) else None)
-            else:
-                alanlar=dict(durum='arsiv',status='arsiv',onceki_status=None if status in (None,'') else status)
-            old,new=notlar.on_bilgi_farki(raw.decode(),alanlar)
-            plan.append((kimlik,digest,old,new))
-        for kimlik,digest,old,new in plan:
-            res=engine(self.root,['note-edit','--file','-'],dict(source=kimlik,expected_sha256=digest,edits=[dict(old=old,new=new)]))
-            require(res['status']=='written' and res['sha256']==hashlib.sha256((vault/kimlik).read_bytes()).hexdigest())
-        synced=engine(self.root,['sync'])
-        require(synced['status']=='succeeded' and not synced['conflicts'])
+        flip(self.root,name,sources)
+
+def flip(root,name,sources):
+    """Hedef notların ön bilgisini motor note-edit ile değiştirir; ardından eşitler."""
+    vault=root/'vault'
+    plan=[]
+    for kimlik,digest in sources.items():
+        n=notlar.oku(vault,kimlik)
+        raw=n.yol.read_bytes()
+        require(hashlib.sha256(raw).hexdigest()==digest)
+        ob=n.on_bilgi
+        status=ob.get('status')
+        if name=='restore':
+            onceki=ob.get('onceki_status')
+            alanlar=dict(durum='etkin',onceki_status=None,
+                         status=onceki if onceki not in (None,'') and not notlar.emekli_mi(onceki) else None)
+        else:
+            alanlar=dict(durum='arsiv',status='arsiv',onceki_status=None if status in (None,'') else status)
+        old,new=notlar.on_bilgi_farki(raw.decode(),alanlar)
+        plan.append((kimlik,digest,old,new))
+    for kimlik,digest,old,new in plan:
+        res=engine(root,['note-edit','--file','-'],dict(source=kimlik,expected_sha256=digest,edits=[dict(old=old,new=new)]))
+        require(res['status']=='written' and res['sha256']==hashlib.sha256((vault/kimlik).read_bytes()).hexdigest())
+    synced=engine(root,['sync'])
+    require(synced['status']=='succeeded' and not synced['conflicts'])
 
 def _gerekce(review):
     return review.decision[1]['reason'].strip()
@@ -306,15 +312,13 @@ def _bitir(review,ayrinti):
     if isinstance(ayrinti,dict):ayrinti['gerekce']=_gerekce(review)
     return result
 
-def manage(root,human,proposal,ayrinti=None):
+def tercih_denetle(root):
     from beyin_v3_preferences import read
     cfg=read(root/'vault')
     require(cfg['secret_filter'] and not cfg['auto_sync'] and cfg['context_mode']=='off')
-    review=Review(root,human)
-    if not human:return 'no_context'
-    safe(root,human)
-    try:safe(root,proposal)
-    except Sensitive:return 'private'
+
+def oturum(root,review,system,payload,*,manager,tools,arac):
+    """Tek Opus oturumu; araç çağrıları soket üzerinden review'a gider. 'ok', 'quota' ya da 'private'."""
     stop=threading.Event()
     failures=[]
     with tempfile.TemporaryDirectory(dir='/dev/shm') as t, socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as server:
@@ -329,7 +333,7 @@ def manage(root,human,proposal,ayrinti=None):
                 with conn:
                     conn.settimeout(5)
                     try:
-                        name,a=portal.tool(portal.read(conn.recv(32769)))
+                        name,a=arac(portal.read(conn.recv(32769)))
                         response=safe(root,review.call(name,safe(root,a)))
                         encoded=json.dumps(response,ensure_ascii=False).encode()
                         require(len(encoded)<32768)
@@ -340,15 +344,15 @@ def manage(root,human,proposal,ayrinti=None):
                         except OSError:pass
         config=place/'config.json'
         config.write_text(json.dumps(dict(mcpServers=dict(bekci=dict(command='/usr/bin/python3',args=['-I','-B','/manager.py','mcp'])))))
-        cmd,env,sid=command(POLICY+'\n'+zaman_satiri(datetime.now().astimezone()))
+        cmd,env,sid=command(system)
         pos=cmd.index('--remount-ro')
-        cmd[pos:pos]=['--ro-bind',config,'/mcp.json','--ro-bind',Path(__file__).resolve(),'/manager.py','--ro-bind',Path(portal.__file__).resolve(),'/portal.py','--ro-bind',place/'channel','/channel']
-        names={'mcp__bekci__'+t['name'] for t in portal.TOOLS}
+        cmd[pos:pos]=['--ro-bind',config,'/mcp.json','--ro-bind',Path(manager),'/manager.py','--ro-bind',Path(portal.__file__).resolve(),'/portal.py','--ro-bind',place/'channel','/channel']
+        names={'mcp__bekci__'+t['name'] for t in tools}
         cmd+=['--mcp-config','/mcp.json','--allowedTools',','.join(sorted(names))]
         th=threading.Thread(target=serve)
         th.start()
         try:
-            p=subprocess.run(cmd,input=json.dumps(proposal,ensure_ascii=False),env=env,capture_output=True,text=True,timeout=100)
+            p=subprocess.run(cmd,input=json.dumps(payload,ensure_ascii=False),env=env,capture_output=True,text=True,timeout=100)
         finally:
             stop.set();th.join()
 
@@ -363,4 +367,14 @@ def manage(root,human,proposal,ayrinti=None):
         require(not failures and set(init['tools'])==names and init['session_id']==end['session_id']==sid)
         require(init['model'].split('[')[0]==OPUS and set(end['modelUsage'])=={OPUS} and not end['is_error'])
         require(not end.get('permission_denials') and review.decision)
-        return _bitir(review,ayrinti)
+        return 'ok'
+
+def manage(root,human,proposal,ayrinti=None):
+    tercih_denetle(root)
+    review=Review(root,human)
+    if not human:return 'no_context'
+    safe(root,human)
+    try:safe(root,proposal)
+    except Sensitive:return 'private'
+    sonuc=oturum(root,review,POLICY+'\n'+zaman_satiri(datetime.now().astimezone()),proposal,manager=Path(__file__).resolve(),tools=portal.TOOLS,arac=portal.tool)
+    return _bitir(review,ayrinti) if sonuc=='ok' else sonuc

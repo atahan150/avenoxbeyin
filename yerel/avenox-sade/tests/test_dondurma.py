@@ -60,6 +60,48 @@ class Dondurma(Taban):
         from datetime import datetime
         datetime.fromisoformat((self.root/'state/tasima.lock').read_text().strip())
 
+class GeceKomutlari(Taban):
+    def test_gece_donukken_kayit_yapmaz(self):
+        kes.dondur(self.root)
+        out=io.StringIO()
+        with mock.patch('gece.kos',side_effect=AssertionError),redirect_stdout(out):
+            code=hafiza.run(self.root,['gece'])
+        self.assertEqual((code,out.getvalue()),(2,kes.DONDURMA_METNI+'\n'))
+        self.assertFalse((self.root/'state/gece/kararlar.jsonl').exists())
+    def test_gece_geri_donukken_reddeder(self):
+        kes.dondur(self.root)
+        out=io.StringIO()
+        with mock.patch('gece.geri_al',side_effect=AssertionError),redirect_stdout(out):
+            code=hafiza.run(self.root,['gece-geri','abc'])
+        self.assertEqual((code,out.getvalue()),(2,kes.DONDURMA_METNI+'\n'))
+    def test_gece_geri_kullanim(self):
+        err=io.StringIO()
+        with mock.patch.object(sys,'stderr',err):
+            self.assertEqual(hafiza.run(self.root,['gece-geri']),2)
+            self.assertEqual(hafiza.run(self.root,['gece-geri','a','b']),2)
+        self.assertEqual(err.getvalue(),'Kullanım: hafiza gece-geri <kayıt>\n'*2)
+    def test_gece_cikti_satiri(self):
+        sayi=dict(taranan=5,dokunma=1,kisalt=2,arsiv=1,atlanan=3,kota=0,hata=4,private=6,durduruldu=0)
+        out=io.StringIO()
+        with mock.patch('gece.kos',return_value=sayi) as k,redirect_stdout(out):
+            code=hafiza.run(self.root,['gece'])
+        k.assert_called_once_with(self.root)
+        self.assertEqual((code,out.getvalue()),(0,'Gece bakımı: taranan 5, dokunma 1, kısaltma 2, arşiv 1, atlanan 3, kota 0, hata 4, gizli 6\n'))
+        out=io.StringIO()
+        with mock.patch('gece.kos',return_value=dict(sayi,durduruldu=1)),redirect_stdout(out):
+            hafiza.run(self.root,['gece'])
+        self.assertTrue(out.getvalue().endswith(' — durduruldu\n'))
+    def test_gece_geri_basari_ve_hata(self):
+        out=io.StringIO();err=io.StringIO()
+        with mock.patch('gece.geri_al',return_value={}) as g,redirect_stdout(out):
+            code=hafiza.run(self.root,['gece-geri','abc'])
+        g.assert_called_once_with(self.root,'abc')
+        self.assertEqual((code,out.getvalue()),(0,'Geri alındı: abc\n'))
+        import gece
+        with mock.patch('gece.geri_al',side_effect=gece.GeriHatasi('Kayıt bulunamadı.')),mock.patch.object(sys,'stderr',err):
+            code=hafiza.run(self.root,['gece-geri','abc'])
+        self.assertEqual((code,err.getvalue()),(2,'Kayıt bulunamadı.\n'))
+
 class OneriHatasi(Taban):
     def test_oner_oturum_hatasi_stderr_ve_cikis_2(self):
         import baglam

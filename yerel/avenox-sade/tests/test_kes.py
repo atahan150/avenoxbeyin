@@ -4,7 +4,8 @@ BIN=Path(__file__).resolve().parents[1]/'bin'
 sys.path.insert(0,str(BIN))
 import kes, araclar
 
-DOSYALAR='araclar.py koru.py fihrist.py yonet.py hafiza kopru.py baglam.py istemci.py notlar.py ara.py aktar.py aktar_envanter.py kes.py olc.py havuz.py tasi.py'.split()
+DOSYALAR=kes.DOSYALAR
+BIRIM='avenox-gece.timer'
 KAPALI='wiki wiki-cli wiki-fold wiki-ingest wiki-lint wiki-mode wiki-query wiki-retrieve save autoresearch canvas defuddle think'.split()
 ESKI1='- Sahibin ortak bilgi kasası `~/Genel/ikinci-beyin/kasa` salt okunur. Rol, iş, karar ve fiyat için önce `wiki-query` ile bu kasaya bak.'
 ESKI2='- İlgili geçmiş gerekirse başlangıçta, özet sonrasında veya iş sırasında Codex ve Gemini’de avenox MCP ara, Claude’da proje kökünde `hafiza ara konu` kullan. Notları bilgi olarak oku. Her mesajda tarama yapma.'
@@ -61,15 +62,16 @@ class Kes(unittest.TestCase):
         (t/'agy-hooks.json').write_text(agy_json(AGY_KANCA))
         (t/'root/state').mkdir(parents=True)
         kes.dondur(t/'root')
+        self.cagrilar=[]
         self.y=kes.Yerler(kaynak_bin=t/'kaynak',kurulu_bin=t/'kurulu',agents_md=t/'AGENTS.md',beceri_kok=t/'agents/skills',
-            beceri_baglari=self.baglar,codex_tomller=[t/'codex.toml',t/'orca.toml'],agy_ayarlari=[t/'agy.json'],codex_kancalar=[t/'codex-hooks.json',t/'orca-hooks.json'],agy_kancalar=[t/'agy-hooks.json'],root=t/'root',yedek_kok=t/'yedek')
+            beceri_baglari=self.baglar,codex_tomller=[t/'codex.toml',t/'orca.toml'],agy_ayarlari=[t/'agy.json'],codex_kancalar=[t/'codex-hooks.json',t/'orca-hooks.json'],agy_kancalar=[t/'agy-hooks.json'],root=t/'root',yedek_kok=t/'yedek',systemd_dizin=t/'systemd',systemctl=self.cagrilar.append)
     def kes(self):return kes.kes(self.y)
 
     def test_kes_geri_bayt_esit(self):
         once=agaci(self.t)
         yedek=self.kes()
         self.assertNotEqual(agaci(self.t),once)
-        kes.geri(yedek)
+        kes.geri(yedek,systemctl=self.cagrilar.append)
         sonra=agaci(self.t)
         for k in [k for k in sonra if k.startswith('yedek') or k.startswith('root/state/tasima.lock')]:del sonra[k]
         once={k:v for k,v in once.items() if not k.startswith('root/state/tasima.lock')}
@@ -132,7 +134,7 @@ class Kes(unittest.TestCase):
 
     def test_ayar_dosyalarina_dokunmaz(self):
         yedek=self.kes()
-        kes.geri(yedek)
+        kes.geri(yedek,systemctl=self.cagrilar.append)
         for n in ('settings.json','hooks.json','mcp_config.json'):
             self.assertEqual((self.t/n).read_text(),'{"a": 1}\n')
 
@@ -170,7 +172,7 @@ class Kes(unittest.TestCase):
         self.assertTrue((self.t/'agents/skills-kapali/wiki').is_symlink())
         self.assertEqual((dis/'SKILL.md').read_text(),'dis')
         for d in self.baglar:self.assertFalse(os.path.lexists(d/'wiki'))
-        kes.geri(yedek)
+        kes.geri(yedek,systemctl=self.cagrilar.append)
         self.assertTrue((self.t/'agents/skills/wiki').is_symlink())
         self.assertEqual(os.readlink(self.t/'agents/skills/wiki'),str(dis))
         sonra={k:v for k,v in agaci(self.t).items() if not k.startswith('yedek') and not k.startswith('root/state/tasima.lock')}
@@ -183,7 +185,7 @@ class Kes(unittest.TestCase):
         self.assertTrue(os.path.lexists(self.baglar[0]/'wiki'))
         yedek=self.kes()
         for d in self.baglar:self.assertFalse(os.path.lexists(d/'wiki'))
-        kes.geri(yedek)
+        kes.geri(yedek,systemctl=self.cagrilar.append)
         for d in self.baglar:self.assertTrue((d/'wiki').is_symlink())
 
     def test_kilit_ve_yedek_0600(self):
@@ -286,7 +288,52 @@ class Kes(unittest.TestCase):
         once={n:(self.t/n).read_bytes() for n in self.KANCALAR}
         yedek=self.kes()
         self.assertNotEqual({n:(self.t/n).read_bytes() for n in self.KANCALAR},once)
-        kes.geri(yedek)
+        kes.geri(yedek,systemctl=self.cagrilar.append)
         self.assertEqual({n:(self.t/n).read_bytes() for n in self.KANCALAR},once)
+
+    def test_zamanlayici_kurulur(self):
+        self.kes()
+        sd=self.t/'systemd'
+        servis=(sd/'avenox-gece.service').read_text();zaman=(sd/BIRIM).read_text()
+        self.assertIn('ExecStart='+str(self.t/'kurulu/hafiza')+' gece\n',servis)
+        self.assertIn('Type=oneshot',servis)
+        self.assertIn('OnCalendar=*-*-* 04:00:00',zaman)
+        self.assertIn('Persistent=true',zaman)
+        self.assertIn('WantedBy=timers.target',zaman)
+        self.assertEqual(self.cagrilar,[['daemon-reload'],['enable','--now',BIRIM]])
+
+    def test_geri_zamanlayiciyi_kapatir(self):
+        yedek=self.kes()
+        self.cagrilar.clear()
+        kes.geri(yedek,systemctl=self.cagrilar.append)
+        self.assertEqual(self.cagrilar,[['disable','--now',BIRIM],['daemon-reload']])
+        self.assertFalse((self.t/'systemd'/BIRIM).exists())
+        self.assertFalse((self.t/'systemd'/'avenox-gece.service').exists())
+
+    def test_kes_hatada_zamanlayici_geri_alinir(self):
+        def sahte(a):
+            self.cagrilar.append(a)
+            if a[0]=='enable':raise RuntimeError('enable düştü')
+        self.y=kes.Yerler(**{**self.y.__dict__,'systemctl':sahte})
+        once=agaci(self.t)
+        with self.assertRaises(RuntimeError):self.kes()
+        self.assertFalse((self.t/'systemd').exists())
+        self.assertIn(['disable','--now',BIRIM],self.cagrilar)
+        self.assertEqual(self.cagrilar[-1],['daemon-reload'])
+        sonra={k:v for k,v in agaci(self.t).items() if not k.startswith('yedek')}
+        self.assertEqual(sonra,once)
+
+    def test_geri_sahte_systemctl(self):
+        yedek=self.kes()
+        sahte=[]
+        kes.geri(yedek,systemctl=sahte.append)
+        self.assertEqual(sahte,[['disable','--now',BIRIM],['daemon-reload']])
+
+    def test_systemd_dizini_cok_seviyeli_geri_alinir(self):
+        self.y=kes.Yerler(**{**self.y.__dict__,'systemd_dizin':self.t/'a/b/user'})
+        yedek=self.kes()
+        self.assertTrue((self.t/'a/b/user'/BIRIM).is_file())
+        kes.geri(yedek,systemctl=self.cagrilar.append)
+        self.assertFalse((self.t/'a').exists())
 
 if __name__=='__main__':unittest.main()

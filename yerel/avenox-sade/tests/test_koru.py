@@ -48,11 +48,30 @@ class KoruTest(unittest.TestCase):
                       '`hafiza tasi /a /b`', '"hafiza" tasi /a /b', "'hafiza' tasi /a /b",
                       '"/x/bin/hafiza" tasi /a /b', 'hafiza "tasi" /a /b',
                       "hafiza 'oneri-ret' 1a2b3c4d x", 'hafiza \\tasi /a /b',
-                      '\\hafiza tasi /a /b', 'hafiza \\\ntasi /a /b'):
+                      '\\hafiza tasi /a /b', 'hafiza \\\ntasi /a /b',
+                      'hafiza gece', 'hafiza gece-geri ab12cd34', 'hafiza panel', 'hafiza panel-kapat',
+                      'bash -c "hafiza gece"'):
             with self.subTest(komut=komut):
                 cikti = self.calistir(command=komut)
                 self.assertEqual(cikti['permissionDecision'], 'deny')
                 self.assertEqual(cikti['permissionDecisionReason'], SEBEP)
+
+    def test_aktar_baglama_komutlari_reddedilir(self):
+        for komut in ('python3 aktar.py bagla -home-u-p /home/u/p', 'python3 bin/aktar.py bagla -x /a --uygula',
+                      'python3 ~/x/bin/aktar.py bagla-geri /y/yedek.tar.gz', 'cd /x && ./aktar.py bagla -x /a',
+                      'bash -c "python3 aktar.py bagla -x /a"', '"aktar.py" bagla -x /a', 'aktar.py "bagla-geri" y',
+                      'aktar.py \\\nbagla -x /a'):
+            with self.subTest(komut=komut):
+                cikti = self.calistir(command=komut)
+                self.assertEqual(cikti['permissionDecision'], 'deny')
+                self.assertEqual(cikti['permissionDecisionReason'], SEBEP)
+        self.assertTrue(self.reddedildi(command=['python3', 'aktar.py', 'bagla', '-x', '/a']))
+
+    def test_aktar_baglama_disi_serbest(self):
+        for komut in ('python3 aktar.py kuru t1', 'python3 aktar.py uygula t1', 'python3 aktar.py geri t1',
+                      'git add bin/aktar.py', 'cat bin/aktar.py', 'grep bagla bin/aktar.py'):
+            with self.subTest(komut=komut):
+                self.assertFalse(self.reddedildi(command=komut))
 
     def test_sahip_liste_bicimi(self):
         for liste in (['hafiza', 'oneri-ret', '1a2b3c4c', 'gerekce'], ['hafiza', 'tasi', '/a/c', '/b']):
@@ -70,7 +89,8 @@ class KoruTest(unittest.TestCase):
 
     def test_sahip_komutu_olmayan_serbest(self):
         for komut in ('hafiza oneriler', 'hafiza durum', 'git status', 'git add bin/hafiza bin/tasi.py',
-                      'sed -n 1,40p bin/hafiza bin/tasi.py', 'hafiza ara tasi', 'cat bin/tasi.py'):
+                      'sed -n 1,40p bin/hafiza bin/tasi.py', 'hafiza ara tasi', 'cat bin/tasi.py',
+                      'hafiza ara gece', 'hafiza ara panel'):
             with self.subTest(komut=komut):
                 self.assertFalse(self.reddedildi(command=komut))
 
